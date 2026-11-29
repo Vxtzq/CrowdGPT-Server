@@ -1206,6 +1206,7 @@ def _infer_compute_cap(gpu_name: str, backend: str) -> str:
     X-Client-Compute-Cap. Client header (when present) is authoritative."""
     b = (backend or "").upper()
     if b == "ROCM": return "gfx_unknown"
+    if b == "XPU": return _infer_xpu_family(gpu_name)
     g = (gpu_name or "").lower().strip()
     if not g: return ""
     if any(x in g for x in ("gb10","dgx spark")):                          return "sm_121"
@@ -1222,6 +1223,19 @@ def _infer_compute_cap(gpu_name: str, backend: str) -> str:
     if "v100" in g:                                                         return "sm_70"
     if any(x in g for x in ("1080","1070","1060","1050","titan x")):        return "sm_61"
     return ""
+
+def _infer_xpu_family(gpu_name: str) -> str:
+    """Intel GPU generation for an XPU client. Clients send no compute cap for
+    XPU, and bf16 pools in "arch"/"strict" mode reject an empty one, so without
+    this every bf16 XPU client sat alone in its own pool."""
+    g = (gpu_name or "").lower()
+    if "max" in g and "data center" in g:            return "xe_hpc"
+    if "flex" in g and "data center" in g:           return "xe_hpg"
+    if re.search(r"\barc\D*\bb\d{2,3}\b", g):        return "xe2_hpg"   # Battlemage: B570, B580, Pro B60
+    if re.search(r"\barc\D*\ba\d{2,3}m?\b", g):      return "xe_hpg"    # Alchemist: A380, A770, Pro A60
+    if re.search(r"\b1[34]0v\b", g):                 return "xe2_lpg"   # Lunar Lake iGPU
+    if "arc" in g:                                   return "xe_lpg"    # Meteor/Arrow Lake iGPU "Arc Graphics"
+    return "xpu_unknown"
 
 def _compute_cap_for(client_key: str) -> str:
     return (client_hardware.get(client_key) or {}).get("compute_cap") or ""
