@@ -267,6 +267,40 @@ ADMIN_SECRET = ""
 os.environ.setdefault("CROWDGPT_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
 HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
 
+# ============ AGGREGATION MODE ============
+# "round"  : one update per round, the N deltas of the round are token-averaged into it
+#            (the historical behaviour).  With ~117 deltas x 500 optimizer steps per round
+#            that collapses ~58 500 AdamW steps into a single update.
+# "online" : one update per completed pool, so the same deltas become ~117 updates.  Each
+#            pool is scaled by tokens_pool / TARGET_TOKENS_PER_ROUND, so SERVER_LR keeps the
+#            same meaning in both modes and the per-round distance stays comparable.
+CROWDGPT_AGG_MODE = "online"
+
+# Outer momentum is a SUBSTITUTE for many updates, not a complement: the Nesterov carry is
+# applied once per update, so N updates per round would apply it N/2 more often and multiply
+# the effective step by ~(1+beta)/(1-beta) * N/2.  The value that preserves the round-mode
+# carry is 2*beta/N ~= 0.015, which does nothing, so it is simply off.
+CROWDGPT_OUTER_MOMENTUM = 0.0
+
+# Denominator for the online per-pool scale.  A pool contributing this many tokens gets
+# weight 1.0, i.e. "one round's worth of work".  It starts from a guess and is then replaced
+# at every round end by the round's real token count, so the number is never magic.
+TARGET_TOKENS_PER_ROUND = 200_000_000
+_ROUND_TOKENS = {"est": float(TARGET_TOKENS_PER_ROUND), "seen": 0}
+
+# How many online updates a client's ticket may lag behind before it is refused.  Without
+# this, advancing global_step per update invalidates every in-flight ticket and the whole
+# fleet gets 403 "base_weights_changed".
+CROWDGPT_MAX_STALE_STEPS = 64
+
+# In online mode handle_checkpoints() would otherwise write 4 GB per update.
+AGG_CHECKPOINT_EVERY = 10
+
+# What an unmeasured round does with its deltas. "accept" = historical behaviour, every delta
+# in and nothing rejected (the log now says UNVERIFIED instead of pretending it passed).
+# "legacy" = run the geometric gate, which needs no model and rejects no-op/colluding deltas.
+CROWDGPT_GATE_FALLBACK = "accept"
+
 # ============ MODEL ============
 MODEL_CONFIG = {
     "vocabSize": 151669, "dim": 1536, "nLayers": 24, "nHeads": 16,
@@ -333,6 +367,40 @@ def flat_ln_slices(cfg: dict):
     out.append((off, d, 0.0)); off += d              # ln.bias
     assert off == calculate_model_size(cfg), (off, calculate_model_size(cfg))
     return out
+def flat_residual_out_slices(cfg: dict):
+    """(offset, numel) of the two projections that write back into the residual stream.
+
+    Same walk as flat_ln_slices, but returning `wo` (attention out-proj) and `w3` (MLP
+    out-proj).  These are the two places where GPT-2 applies 1/sqrt(2*n_layers), and the
+    omission is why Crowd-v1.5's residual stream grows 1.24 -> 166 over 24 blocks: with
+    every matrix at N(0, 0.02), a projection with d=1536 inputs has gain 0.02*sqrt(1536) =
+    0.784 of the LayerNorm-pinned input norm (sqrt(d) = 39.2), so each block ADDS ~30 to
+    ||x||.  Measured on the shipped init: 127.7x growth embed->block 23, against 134x
+    measured on the published checkpoint.  With the scaling the profile is flat
+    (39.9 -> 40.3 across 20 blocks).
+    """
+    d = cfg["dim"]; h = cfg.get("mlpHidden", 4 * d)
+    hd = cfg["headDim"]; nh = cfg["nHeads"]; nkv = cfg["nKvHeads"]
+    out = []
+    off = cfg["vocabSize"] * d
+    for _ in range(cfg["nLayers"]):
+        off += d + d                       # ln1.weight, ln1.bias
+        off += d * nh * hd + d * nkv * hd * 2      # q, k, v
+        out.append((off, d * d)); off += d * d     # o
+        off += d + d                       # ln2.weight, ln2.bias
+        off += d * h * 2                   # w1, w2
+        out.append((off, h * d)); off += h * d     # w3
+    # the walk stops before the final ln.weight/ln.bias, which flat_ln_slices covers
+    assert off + 2 * d == calculate_model_size(cfg), (off, calculate_model_size(cfg))
+    assert len(out) == 2 * cfg["nLayers"]
+    return out
+
+
+def residual_init_gain(cfg: dict) -> float:
+    """1/sqrt(2*n_layers): the residual-output scale that keeps ||x|| flat across depth."""
+    return 1.0 / math.sqrt(2.0 * cfg["nLayers"])
+
+
 def expected_init_norm(cfg: dict, mode: Optional[str] = None) -> float:
     """‖W‖ a fresh run should report from its initialisation (G0)."""
     mode = (mode or INIT_MODE)
@@ -341,7 +409,13 @@ def expected_init_norm(cfg: dict, mode: Optional[str] = None) -> float:
     total = calculate_model_size(cfg)
     if mode == "flat":
         return math.sqrt(4e-4 * total)
-    return math.sqrt(4e-4 * (total - 2 * ones) + ones)
+    var = 4e-4 * (total - 2 * ones)
+    if mode == "ln_identity":
+        # the residual out-projections no longer carry the full 4e-4 variance
+        g = residual_init_gain(cfg)
+        scaled = sum(n for _o, n in flat_residual_out_slices(cfg))
+        var += 4e-4 * (g * g - 1.0) * scaled
+    return math.sqrt(var + ones)
 
 
 _WN_CACHE = {"step": None, "t": 0.0, "v": 0.0}
@@ -399,6 +473,9 @@ def build_init_weights(cfg: Optional[dict] = None, mode: Optional[str] = None):
     torch.manual_seed(42)
     w = (torch.randn(total) * 0.02).float()
     if mode == "ln_identity":
+        g = residual_init_gain(cfg)
+        for off, n in flat_residual_out_slices(cfg):
+            w[off:off + n] *= g
         for off, n, fill in flat_ln_slices(cfg):
             w[off:off + n] = fill
     return w
@@ -734,7 +811,14 @@ def _ticket_rejection(client_key: str, task_id: Optional[str] = None,
         if t is None: return "ticket_missing" if HARDEN["REQUIRE_TASK_TICKET"] else None
         if ticket_id and t.ticket_id != ticket_id: return "ticket_mismatch"
         if task_id and t.task_id != task_id: return "ticket_task_mismatch"
-        if t.base_weights and t.base_weights != f"step:{global_step}": return "base_weights_changed"
+        if t.base_weights:
+            _bs = None
+            try: _bs = int(str(t.base_weights).split(":")[-1])
+            except (TypeError, ValueError): _bs = None
+            # Equality would refuse every ticket the moment global_step advances, and in online
+            # mode it advances once per pool.  Refuse only training that is genuinely stale.
+            if _bs is not None and global_step - _bs > CROWDGPT_MAX_STALE_STEPS:
+                return "base_weights_changed"
         if t.expires_at < time.time(): return "ticket_expired"
         if t.consumed: return "ticket_consumed"
         return None
@@ -762,8 +846,14 @@ def _check_receipt(client_key: str, init_meta: Optional[dict]) -> Optional[str]:
     if ticket is None: return "receipt_ticket_missing"
     if receipt.get("ticket_id") != ticket.ticket_id: return "receipt_ticket_mismatch"
     if int(receipt.get("round", -1)) != round_state["current_round"]: return "receipt_round_mismatch"
-    expected_base = hashlib.sha256(f"step:{global_step}".encode()).hexdigest()
-    if receipt.get("base_weights") != expected_base: return "receipt_base_mismatch"
+    # The receipt carries sha256("step:N"), not N, so a staleness window means hashing the
+    # recent steps.  ~64 short hashes, microseconds, and it keeps the anti-staleness check
+    # alive while global_step advances per pool in online mode.
+    _claimed = receipt.get("base_weights")
+    _lo = max(0, global_step - CROWDGPT_MAX_STALE_STEPS)
+    _ok_base = any(hashlib.sha256(f"step:{s}".encode()).hexdigest() == _claimed
+                   for s in range(_lo, global_step + 1))
+    if not _ok_base: return "receipt_base_mismatch"
     fr = receipt.get("fingerprint_root")
     if fr is not None and (not isinstance(fr, str) or len(fr) != 64):
         return "receipt_fingerprint_invalid"
@@ -870,7 +960,13 @@ FL_CONFIG = {
     "CONSENSUS_REQUIRED": 1, "CHECKPOINT_INTERVAL": 1,
     "MAX_CHECKPOINTS": int(os.getenv("CROWDGPT_MAX_CHECKPOINTS", "1")),
     "DELTA_NORM_BASE": 500.0, "DELTA_NORM_ABSOLUTE_MAX": 5000.0,
-    "SERVER_LR": 1.0, "WEIGHT_DECAY": 0.00,
+    # In online mode a pool is scaled by tokens_pool / tokens_per_round, so the weights of a
+    # round sum to 1 exactly as they do in round mode: the movement per round is proportional
+    # to this LR in BOTH modes, and the LR therefore has the same meaning.  What online buys is
+    # ~N updates instead of 1, at a gradient ~sqrt(N) times noisier; the small-batch scaling
+    # that turns that into faster convergence is to go UP by up to sqrt(N) ~ 10.  Start at 3
+    # (3x the per-round movement of the old lr=1.0), and read `moved=` before pushing further.
+    "SERVER_LR": 3.0, "WEIGHT_DECAY": 0.00,
     "MAX_WEIGHT_NORM": 10000000000.0,
     # A3: per-delta clip is a tripwire, not a routine nonlinearity (~10x the norm a normal
     # round produces).  When it fires it is logged; tune it from the sweep's measured ‖Δ‖.
@@ -880,7 +976,7 @@ FL_CONFIG = {
     "SHUFFLE_CHUNKS": True,
 }
 ROUND_CONFIG = {
-    "MAX_ROUND_HOURS": 4.0, "TARGET_SUBMISSION_HOURS": 1.0,
+    "MAX_ROUND_HOURS": 3.0, "TARGET_SUBMISSION_HOURS": 1.0,
     "MIN_CLIENTS_TO_AGGREGATE": 1, "CLIENT_TIMEOUT_HOURS": 2.5,
     "AGGREGATION_COOLDOWN_SEC": 120, "ULTIMATUM_THRESHOLD": 0.90, "ULTIMATUM_TIMEOUT_MIN": 30,
 }
@@ -971,7 +1067,7 @@ CROSS_CHECK = {
     "COHORT_SIZE": _env_int("CROWDGPT_COHORT_SIZE", 3),
     "MAX_OVERFLOW": _env_int("CROWDGPT_COHORT_MAX_OVERFLOW", 1),
     "TARGET_BATCH_SIZE": _env_int("CROWDGPT_TARGET_BATCH_SIZE", 2),
-    "TARGET_ACCUM_STEPS": _env_int("CROWDGPT_TARGET_ACCUM_STEPS", 32),
+    "TARGET_ACCUM_STEPS": _env_int("CROWDGPT_TARGET_ACCUM_STEPS", 8),
     "TARGET_LOCAL_STEPS": _env_int("CROWDGPT_TARGET_LOCAL_STEPS", 500),
     "TARGET_AUTOCAST": os.getenv("CROWDGPT_TARGET_AUTOCAST", "any").strip().lower(),
     "TARGET_OPTIMIZER": os.getenv("CROWDGPT_TARGET_OPTIMIZER", "any").strip().lower(),
@@ -1087,6 +1183,29 @@ client_last_submit: Dict[str, float] = {}
 upload_slots = threading.BoundedSemaphore(max(1, HARDEN["MAX_CONCURRENT_UPLOADS"]))
 _commit_lock = threading.Lock()
 shard_lock = threading.RLock()
+# In online mode apply_round_aggregation is called from the per-pool completion threads, so
+# several can be in flight at once.  shard_lock only serialises individual writes: pre_norm and
+# norm are taken in separate locked blocks, so two interleaved aggregations would compare the
+# norm across each other's writes and trip the sanity gate at random.  One serialisation point.
+_apply_lock = threading.Lock()
+# Weight streams in flight.  In round mode the base never moved during a round, so a stream
+# could not be torn; online, an update landing mid-stream would give a client half-old,
+# half-new weights.  An online update waits for this to reach zero (bounded, see below).
+_SERVING = {"n": 0}
+
+
+def _wait_no_serving(timeout_s: float = 30.0) -> None:
+    """Wait, bounded, for weight streams to finish.
+
+    A generator that is abandoned without being closed would leak the counter, so the wait is
+    short and says so: better one torn update than every update stalling behind a dead stream.
+    """
+    t0 = time.time()
+    while _SERVING["n"] > 0 and time.time() - t0 < timeout_s:
+        time.sleep(0.25)
+    if _SERVING["n"] > 0:
+        log.warning(f"⚠️ Aggregating with {_SERVING['n']} weight stream(s) still open "
+                    f"after {timeout_s:.0f}s")
 _cross_check_lock = threading.Lock()
 
 pools: Dict[str, dict] = {}
@@ -2348,18 +2467,21 @@ def _stream_task_weights(metadata: dict, fmt: str = "bf16"):
     metadata_json = json.dumps(metadata).encode('utf-8')
     metadata_length = struct.pack('<I', len(metadata_json))
     def gen():
-        yield metadata_length + metadata_json
-        cs = 10_000_000
-        for i in range(0, MODEL_SIZE, cs):
-            chunk = global_weights[i:i + cs].cpu()
-            if fmt == "bf16": yield chunk.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-            else: yield chunk.float().numpy().astype(np.float16).tobytes()
-            del chunk
-        for i in range(0, ENG_PARAMS, cs):
-            chunk = global_engram_weights[i:i + cs].cpu()
-            if fmt == "bf16": yield chunk.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-            else: yield chunk.float().numpy().astype(np.float16).tobytes()
-            del chunk
+        _SERVING["n"] += 1
+        try:
+            yield metadata_length + metadata_json
+            cs = 10_000_000
+            for src, n in ((global_weights, MODEL_SIZE), (global_engram_weights, ENG_PARAMS)):
+                for i in range(0, n, cs):
+                    # global_weights is a CPU tensor, so a slice is a view: clone it under the
+                    # lock, otherwise an online update tears the chunk being serialised.
+                    with shard_lock:
+                        chunk = src[i:i + cs].clone()
+                    if fmt == "bf16": yield chunk.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+                    else: yield chunk.float().numpy().astype(np.float16).tobytes()
+                    del chunk
+        finally:
+            _SERVING["n"] -= 1
     return gen()
 
 def _maybe_complete_pool(pool: dict) -> bool:
@@ -2639,6 +2761,7 @@ def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int) -
 
 def _complete_pool_sync(pool: dict):
     pool_id = pool["pool_id"]
+    out_entry = None
     try:
         _persist_pool_status(pool, "completing")
         survivors = _run_pool_cross_check(pool)
@@ -2646,33 +2769,56 @@ def _complete_pool_sync(pool: dict):
         # read the A3 metadata before taking the pool lock (it touches the delta headers on disk)
         stats = _pool_delta_stats(survivors) if survivors else {"tokens": 0, "optimizerSteps": None}
         power_solo = bool(survivors) and pool.get("power") and len(pool["clients"]) == 1
+        online = (CROWDGPT_AGG_MODE == "online")
         # The merge reads and writes several GB; do it before taking pool_lock so
         # matchmaking, heartbeats and round status are not stalled behind it.
+        # Online mode never merges: apply_round_aggregation already applies each delta with its
+        # own weight, so averaging first is the same arithmetic for a third of the I/O.
         merged = None
-        if survivors and not power_solo and len(survivors) > 1:
+        if survivors and not power_solo and len(survivors) > 1 and not online:
             merged = _merge_pool_deltas(pool_id, survivors)
         with pool_lock:
             if power_solo:
-                _merge_power_solo(pool, survivors)
+                if online:
+                    out_entry = {"pool_id": POWER_POOL_ID, "chunk_idx": pool.get("chunk_idx"),
+                                 "deltas": [(p, POWER["SOLO_WEIGHT"]) for p, _w in survivors],
+                                 "target_steps": pool.get("target_steps"), **stats}
+                else:
+                    _merge_power_solo(pool, survivors)
             elif survivors:
-                if len(survivors) > 1:
+                if online:
+                    out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
+                                 "deltas": survivors,
+                                 "target_steps": pool.get("target_steps"), **stats}
+                elif len(survivors) > 1:
                     if merged:
-                        ready_pools.append({"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
-                                            "deltas": [(merged, 1.0)],
-                                            "target_steps": pool.get("target_steps"), **stats})
+                        out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
+                                     "deltas": [(merged, 1.0)],
+                                     "target_steps": pool.get("target_steps"), **stats}
                         log.info(f"📦 Pool {pool_id}: merged {len(survivors)} deltas into 1 "
                                  f"(tokens={stats['tokens']:,}, optSteps={stats['optimizerSteps'] or 'legacy'})")
                     else:
                         log.warning(f"⚠️ Pool {pool_id}: merge failed, keeping {len(survivors)} deltas")
-                        ready_pools.append({"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
-                                            "deltas": survivors,
-                                            "target_steps": pool.get("target_steps"), **stats})
+                        out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
+                                     "deltas": survivors,
+                                     "target_steps": pool.get("target_steps"), **stats}
                 else:
-                    ready_pools.append({"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
-                                        "deltas": survivors,
-                                        "target_steps": pool.get("target_steps"), **stats})
+                    out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
+                                 "deltas": survivors,
+                                 "target_steps": pool.get("target_steps"), **stats}
             pools.pop(pool_id, None)
             _persist_pool_removed(pool_id)
+        if out_entry is not None:
+            if online:
+                # One update for this pool, now, instead of waiting for the round to end.
+                # _apply_lock serialises the whole call: the norm sanity check reads pre and post
+                # in two separate locked blocks and would otherwise straddle another aggregation.
+                with _apply_lock:
+                    _wait_no_serving()
+                    apply_round_aggregation([out_entry])
+            else:
+                with pool_lock:
+                    ready_pools.append(out_entry)
     except Exception as e:
         log.error(f"❌ Pool {pool_id} completion failed: {e}")
         with pool_lock: pools.pop(pool_id, None)
@@ -2761,6 +2907,14 @@ def _pool_cleanup_tick():
 def initialize_model():
     global global_weights, global_engram_weights
     global_weights = build_init_weights()
+    # Deterministic: a fresh run must reproduce the published engram checksum.
+    # Without this the table was a different draw on every cold start, so the
+    # "verify against the SHA-256" promise in the README could never hold, and two
+    # servers booted from the same empty state disagreed on the engram base its
+    # clients compute their sparse deltas against.
+    # NOTE: this only affects a cold start. load_engram_weights() replaces it from
+    # the checkpoint right after, so a live run is untouched.
+    torch.manual_seed(42)
     global_engram_weights = (torch.randn(ENG_PARAMS) * 0.02).float()
     wn = flat_norm(global_weights)
     exp = expected_init_norm(MODEL_CONFIG)
@@ -3450,15 +3604,26 @@ def round_watchdog():
                     if ready:
                         step_before = global_step
                         if HARDEN["LOSS_CHECK_MODE"] == "enforce": _ensure_rollback_point()
-                        apply_round_aggregation(ready)
+                        with _apply_lock:
+                            apply_round_aggregation(ready)
                         success = global_step > step_before
                         if not success: log.warning("⚠️ Aggregation was a no-op; chunk will NOT advance")
                         elif HARDEN["LOSS_CHECK_MODE"] != "off":
                             if not _finish_with_loss_check(step_before):
                                 loss_rejected = True; success = False
+                    elif CROWDGPT_AGG_MODE == "online":
+                        # Every pool already applied itself when it completed; this round still
+                        # did work, so the chunk is consumed and must not be replayed on restart.
+                        success = _ROUND_TOKENS["seen"] > 0
+                        if not success: log.warning("⚠️ Round ended with no completed pools")
                     else: log.warning("⚠️ Round ended with no completed pools")
                     ended_round_started_at = round_state["round_start_time"]
                     with shard_lock:
+                        # Next round's per-pool scale uses this round's real token count, so
+                        # TARGET_TOKENS_PER_ROUND is measured, never guessed.
+                        if _ROUND_TOKENS["seen"] > 0:
+                            _ROUND_TOKENS["est"] = float(_ROUND_TOKENS["seen"])
+                        _ROUND_TOKENS["seen"] = 0
                         if success or loss_rejected:
                             current_data_shard["consumed"] = True
                             if data_position.get("permutation"):
@@ -4064,29 +4229,63 @@ def anchor_state_now() -> dict:
 def outer_momentum() -> float:
     """Configured outer momentum for the round, re-read each time.
 
-    ``CROWDGPT_OUTER_MOMENTUM`` defaults to 0.0 = off, which is what every
+    ``CROWDGPT_OUTER_MOMENTUM`` is pinned to 0.0 by default, which is what every
     deployment before DiLoCo shipped with: plain weighted-mean SGD. Turning it on
     multiplies each round's update by (1 + momentum) and adds the carried term,
     so it must be an explicit choice.
     """
-    return _resolve_outer_momentum(os.getenv("CROWDGPT_OUTER_MOMENTUM"))
+    return _resolve_outer_momentum(CROWDGPT_OUTER_MOMENTUM)
+
+
+OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
 
 
 def _outer_grad_buffer():
-    """The carried gradient vector, allocated on first use and reused.
+    """The carried gradient, memory-mapped to disk instead of held in RAM.
 
-    float32 to match ``global_weights``: a bf16 buffer would need a full-size
-    float32 temporary per accumulation, which costs more peak memory than it saves.
+    Same vector and same algebra as before, but file-backed: the kernel keeps its
+    pages in cache while memory is free and evicts them after writeback when it is
+    not, so holding it costs reclaimable page cache rather than 2.45 GiB of
+    anonymous resident memory. The old version allocated a full fp32 tensor that
+    was never released, which could starve the per-round ``_mem_guard(1.5)`` on the
+    *following* rounds and silently skip aggregation ("Round advances WITHOUT model
+    update"). Because ``available`` counts file-backed pages as available, that
+    failure mode disappears.
+
+    Access is one sequential read and one sequential write per round, inside an
+    aggregation that already streams tens of GB of deltas, so the I/O is noise.
+    Side effect: the momentum now survives a restart, which the in-memory tensor
+    did not.
     """
     g = _OUTER.get("grad")
-    if g is None:
-        needed = _outer_buffer_bytes(MODEL_SIZE, 4)
-        if not _mem_guard(needed + 1.0, "outer momentum buffer"):
-            log.warning(f"⚠️ Outer momentum disabled this round: {needed:.2f} GB "
-                        f"buffer does not fit under the memory guard")
+    if g is not None:
+        return g
+    size_bytes = MODEL_SIZE * 4
+    need = size_bytes / (1024 ** 3)
+    if not _mem_guard(0.3, "outer momentum buffer (disk-backed)"):
+        return None
+    if _free_disk_bytes() < size_bytes + HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]:
+        log.warning(f"⚠️ Outer momentum disabled this round: {need:.2f} GB buffer "
+                    f"would eat into the disk reserve")
+        return None
+    if not OUTER_MOMENTUM_FILE.exists() or OUTER_MOMENTUM_FILE.stat().st_size != size_bytes:
+        try:
+            # truncate() leaves a sparse file: logical zeros, no 2.45 GB of writes
+            with open(OUTER_MOMENTUM_FILE, "wb") as f:
+                f.truncate(size_bytes)
+        except Exception as e:
+            log.warning(f"⚠️ Outer momentum disabled this round: cannot create "
+                        f"{OUTER_MOMENTUM_FILE.name}: {e}")
             return None
-        g = torch.zeros(MODEL_SIZE, dtype=torch.float32)
-        _OUTER["grad"] = g
+        log.info(f"💾 Outer momentum buffer: {OUTER_MOMENTUM_FILE.name} "
+                 f"({need:.2f} GiB on disk, zeroed)")
+    try:
+        g = torch.from_numpy(np.memmap(OUTER_MOMENTUM_FILE, dtype=np.float32,
+                                       mode="r+", shape=(MODEL_SIZE,)))
+    except Exception as e:
+        log.warning(f"⚠️ Outer momentum disabled this round: mmap failed: {e}")
+        return None
+    _OUTER["grad"] = g
     return g
 _LAST_OBJECTIVE_CHECK = {}
 # SOLO module declarations per client, so a round can be checked as a whole
@@ -4203,18 +4402,34 @@ def _objective_cross_check_cohort(paths: List[str], model_size: int):
         log.warning(f"⚠️ Cross-check: {len(rejected)} delta(s) rejected on a measured "
                     f"held-out regression (max {summary['max_regression']}, margin {margin})")
     if kept:
-        log.info(f"✅ Cross-check: {summary['accepted']}/{summary['submissions']} accepted by replay"
-                 + (" (no evaluator wired: accepted unmeasured, no rejection possible)"
-                    if evaluate is None else f", margin {margin}"))
+        if evaluate is None:
+            # "PASSED" used to be printed here even though nothing was measured, which made a
+            # no-op gate look exactly like a healthy one in the operator's log. Say what happened.
+            log.warning(f"⚠️ Cross-check: {summary['accepted']}/{summary['submissions']} kept — "
+                        f"UNVERIFIED, no replay evaluator is wired, nothing was measured "
+                        f"(CROWDGPT_GATE_FALLBACK={CROWDGPT_GATE_FALLBACK})")
+        else:
+            log.info(f"✅ Cross-check: {summary['accepted']}/{summary['submissions']} accepted by replay"
+                     f", margin {margin}")
     return kept, weights, rejected, unreadable
 
 
 def _cross_check_cohort(paths: List[str], model_size: int):
-    """Dispatch: objective acceptance (default) or the legacy geometry gate."""
+    """Dispatch: objective acceptance, the legacy geometry gate, or the configured fallback.
+
+    ``CROWDGPT_GATE_FALLBACK`` decides what an *unmeasured* round does. "accept" keeps the
+    historical behaviour (every delta in, nothing rejected) and only renames the log line;
+    "legacy" runs the geometric Krum-style gate instead, which rejects no-op / colluding
+    deltas without needing a model. It is a module constant, not an env var: this deployment
+    has no shell, so the file is the configuration.
+    """
     mode = (os.environ.get("CROWDGPT_CROSS_CHECK", "objective") or "objective").strip().lower()
-    if mode != "legacy":
-        return _objective_cross_check_cohort(paths, model_size)
-    return _legacy_cross_check_cohort(paths, model_size)
+    if mode == "legacy":
+        return _legacy_cross_check_cohort(paths, model_size)
+    if _REPLAY.get("evaluate") is None and CROWDGPT_GATE_FALLBACK == "legacy":
+        log.info("🔍 Objective gate has no evaluator → using the geometric gate for this pool")
+        return _legacy_cross_check_cohort(paths, model_size)
+    return _objective_cross_check_cohort(paths, model_size)
 
 
 def _legacy_cross_check_cohort(paths: List[str], model_size: int):
@@ -4329,7 +4544,13 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     # A3: weight pools by the tokens their merged delta represents instead of 1/n_pools.
     # Unknown counts count as one average pool so a pool is never silently dropped.
     raw_tokens = [_pool_token_count(pr) for pr in ready_pool_list]
-    if sum(raw_tokens) > 0:
+    if CROWDGPT_AGG_MODE == "online":
+        # One pool per update, so normalising across "the pools present" would give every pool
+        # weight 1.0 and multiply the round's movement by N.  Normalise by the round's token
+        # total instead, which also stops a 1-token delta from weighing as much as a 20 M one.
+        _denom = max(1.0, _ROUND_TOKENS["est"])
+        pool_w = [(t / _denom) if t > 0 else (1.0 / _denom) for t in raw_tokens]
+    elif sum(raw_tokens) > 0:
         known = [t for t in raw_tokens if t > 0]
         fill = max(1, int(sum(known) / len(known)))
         w = [t if t > 0 else fill for t in raw_tokens]
@@ -4339,6 +4560,11 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         pool_w = [1.0 / n_pools] * n_pools if n_pools else []
     if len(pool_w) != n_pools:            # never silently drop a pool
         pool_w = [1.0 / n_pools] * n_pools if n_pools else []
+    # The engram step below is written per *call*, not per delta, and `avg` is already
+    # normalised, so it does not carry the pool weight.  Without this factor an online round
+    # would move the engram once per pool instead of once per round — ~N times too fast.
+    # In round mode sum(pool_w) == 1.0 exactly, so this is a no-op there.
+    pw_total = float(sum(pool_w)) if pool_w else 0.0
     log.info(f"🧮 Merging {n_pools} pool result(s) "
              f"(lr={lr:.4f}, pool_w={[round(x, 4) for x in pool_w]}, wd={wd}, "
              f"delta_cap={cap}, max_norm={mxn}, targetOptSteps={n_ref or 'legacy'})")
@@ -4510,7 +4736,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                     trust = min(1.0, ws / ftw) if ftw > 0 else 1.0
                     avg = vs / weff
                     sp = idx * MODEL_CONFIG["dim"]; ep = sp + MODEL_CONFIG["dim"]
-                    global_engram_weights[sp:ep] += avg * (lr * trust)   # pool_w/step_scale/trust folded into avg
+                    global_engram_weights[sp:ep] += avg * (lr * trust * pw_total)   # pool_w/step_scale/trust folded into avg
             del engram_accumulator
             gc.collect(); _trim_heap()
         every = anchor_every()
@@ -4538,11 +4764,21 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
               poolNRefs=pool_n_refs,
               stepScaled=step_scaled, legacySteps=legacy_steps, maxDeltaApplyNorm=cap,
               outerMomentum=mom)
+    # The single number that decides whether learning is fast or slow: how much of ||W|| the
+    # update actually moved. 0.3%/round over 3h is what v1.5 was doing; the LR is the knob.
+    drel = ((norm - pre_norm) / pre_norm) if pre_norm > 0 else 0.0
+    _ROUND_TOKENS["seen"] += total_tokens
     log.info(f"✅ SGD step {global_step}: applied {total_applied}, rejected {rejected_count}, "
-             f"tokens={total_tokens:,}, norm={norm:.2f}, lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
+             f"tokens={total_tokens:,}, norm={norm:.2f}, moved={drel * 100:+.4f}% of ||W||, "
+             f"lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
              f"step_scaled={step_scaled}, legacy_steps={legacy_steps}"
              + (f", outer_momentum={mom} (x{1.0 + mom:.2f} update)" if mom > 0 else ""))
-    if HARDEN["LOSS_CHECK_MODE"] == "off": handle_checkpoints()
+    if HARDEN["LOSS_CHECK_MODE"] == "off":
+        # A checkpoint is 2.6 GB of model + 1.4 GB of engram.  Writing it per update would be
+        # ~4 GB every few minutes in online mode; every AGG_CHECKPOINT_EVERY updates keeps the
+        # rollback point fresh without thrashing the disk.
+        if CROWDGPT_AGG_MODE != "online" or global_step % AGG_CHECKPOINT_EVERY == 0:
+            handle_checkpoints()
     gc.collect(); _trim_heap()
 
 # ============ FASTAPI + /fl/* ENDPOINTS ============
@@ -5495,6 +5731,7 @@ def _reset_weights_to_init():
     """Same initialisation as startup (initialize_model): mode-aware base init + N(0, 0.02) engram."""
     global global_weights, global_engram_weights, global_step, global_stats, lora_stats
     global_weights = build_init_weights()
+    torch.manual_seed(42)          # same stream as initialize_model: must match it
     global_engram_weights = (torch.randn(ENG_PARAMS) * 0.02).float()
     global_step = 0
     _OUTER.update(grad=None, rounds=0)
@@ -5502,6 +5739,14 @@ def _reset_weights_to_init():
     global_stats = {"totalTokens": 0, "totalSteps": 0, "lastLoss": 0.0, "lossHistory": []}
     lora_stats = {"total_submissions": 0, "rank_distribution": {}, "avg_effective_rank": 0, "last_update": None}
     _WN_CACHE.update(step=None, t=0.0, v=0.0)
+    # A reset must not resurrect the momentum from before the reset: the carried gradient
+    # belongs to a weight trajectory that no longer exists.
+    _OUTER["grad"] = None
+    _OUTER["rounds"] = 0
+    try:
+        if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
+    except Exception as e:
+        log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name}: {e}")
 
 @app.post("/api/admin/reset")
 def admin_reset(request: Request = None, secret: str = "", push: int = 1):
@@ -6098,6 +6343,13 @@ async def startup():
     _load_user_countries() 
     initialize_dataset(); _ensure_permutation(); _crash_recovery()
     restored = _restore_orchestrator_state()
+    # The round duration is configuration, not saved state.  MAX_ROUND_HOURS has no other
+    # executable consumer: the live value is round_state["round_duration_hours"], which the
+    # restore above overwrites from SQLite and every round end re-persists — so a persisted
+    # 4.0 would otherwise survive this edit forever.  One operator edit must win.
+    round_state["round_duration_hours"] = ROUND_CONFIG["MAX_ROUND_HOURS"]
+    if restored:
+        _persist_round_state()
     if not restored:
         with pool_lock:
             pools.clear(); client_pool_map.clear(); ready_pools.clear()
