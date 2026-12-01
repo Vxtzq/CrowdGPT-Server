@@ -94,6 +94,8 @@ _dg_log("=" * 72)
 
 import os, sys, io, json, zlib, gzip, time, struct, secrets, threading, requests
 import math, random, hashlib, uuid, shutil, tempfile, gc, atexit, re
+import asyncio, functools
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Optional, Dict, List, Tuple
@@ -143,7 +145,7 @@ def read_exact(file_obj, num_bytes):
 
 from krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
                           read_engram_tail, open_delta, streaming_pairwise_sq_l2,
-                          _parse_sparse as _parse_sparse_block)
+                          Unmeasurable, _parse_sparse as _parse_sparse_block)
 from anchor_step import (anchor_state as _anchor_state, resolve_every as _resolve_anchor_every,
                          should_anchor as _should_anchor)
 from outer_step import nesterov_update as _outer_nesterov_update, resolve_momentum as _resolve_outer_momentum, \
@@ -300,6 +302,16 @@ AGG_CHECKPOINT_EVERY = 10
 # in and nothing rejected (the log now says UNVERIFIED instead of pretending it passed).
 # "legacy" = run the geometric gate, which needs no model and rejects no-op/colluding deltas.
 CROWDGPT_GATE_FALLBACK = "accept"
+
+# ---- what the clients should ship -------------------------------------------------
+# Announced in every task payload (`crossCheck.targetDeltaCodec`), so a 100-volunteer fleet
+# does not each need CROWDGPT_DELTA_CODEC set on the machine.  This is the difference between
+# fitting and not fitting: a dense bf16 delta is 1.26 GB, and the server used to write it twice
+# (2.5 GB per submission).  At 2% of coordinates the same delta is ~79 MB, written once.
+# A client whose own env sets CROWDGPT_DELTA_CODEC keeps that value — the operator of a box
+# with a poor uplink is the one who knows.  "off" makes the fleet ship dense again.
+CLIENT_CODEC = "sparse"
+CLIENT_SPARSE_FRAC = 0.02
 
 # ============ MODEL ============
 MODEL_CONFIG = {
@@ -590,6 +602,64 @@ def _decode_delta_chunk(buf: bytearray, fmt: str) -> torch.Tensor:
     return torch.frombuffer(buf, dtype=torch.uint16).view(torch.bfloat16).to(torch.float32)
 
 def _encode_float32_to_bf16_bytes(t: torch.Tensor) -> bytes: return t.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+
+# ---- sparse (SPK1) delta container -------------------------------------------------
+# The client's `crowd_sparse` sends top-k entries carrying GLOBAL indices into the flat
+# server vector.  Storing them as-is is what makes a 100-client, 150 GB deployment fit:
+# a dense bf16 delta is MODEL_SIZE * 2 = 1.26 GB, and the old path wrote it twice (a temp
+# expansion, then the final copy) — 2.5 GB of disk per submission, per client.  At 2% of
+# coordinates the same delta is ~79 MB, written once, and the aggregation scatters it with
+# `index_add_` into the weights it already holds.
+SPARSE_MAGIC = b"SPK1"
+SPARSE_HEADER_BYTES = 12          # magic(4) + uint32 entry count + uint32 flat length
+SPARSE_ENTRY_BYTES = 6            # uint32 index + bf16 value
+
+
+def _encode_sparse_block(idx: torch.Tensor, vals: torch.Tensor, model_size: int) -> bytes:
+    """Serialise (indices, values) back to the client's `SPK1` layout."""
+    i = idx.detach().to("cpu", torch.int64).numpy().astype(np.uint32)
+    v = vals.detach().to("cpu", torch.bfloat16).view(torch.int16).numpy().astype(np.uint16)
+    return (SPARSE_MAGIC + struct.pack('<II', int(i.size), int(model_size))
+            + i.tobytes() + v.tobytes())
+
+
+def _canonical_sparse(idx: torch.Tensor, vals: torch.Tensor):
+    """Sort by index and sum repeats → strictly ascending, duplicate-free.
+
+    Done once, on the write path, so every later reader may assume order and uniqueness:
+    the cross-check's `searchsorted` needs ascending, and the norm of the entry list then
+    *is* the norm of the scattered vector.  Summing repeats matters for more than tidiness:
+    `index_add_` adds them, so a peer that shipped one coordinate k times would otherwise
+    pass a per-delta norm cap computed from the entry list while writing k× the value.
+
+    Returns ``(idx, vals, was_already_canonical)``.
+    """
+    n = idx.numel()
+    if n <= 1: return idx, vals, True
+    if bool((idx[1:] > idx[:-1]).all()): return idx, vals, True
+    order = torch.argsort(idx)
+    i = idx[order]; v = vals[order]
+    first = torch.ones(n, dtype=torch.bool); first[1:] = i[1:] != i[:-1]
+    seg = torch.cumsum(first.to(torch.int64), 0) - 1
+    i_u = i[first]
+    v_u = torch.zeros(int(i_u.numel()), dtype=torch.float32).index_add_(0, seg, v)
+    return i_u, v_u, False
+
+
+def _write_engram_tail(out_f, engram_indices, engram_values, scale: float = 1.0) -> None:
+    """The sparse-engram trailer every delta ends with. One implementation, so a delta
+    written by the sparse path and one written by the dense path are byte-identical.
+
+    ``scale`` is the norm-clip factor: a clipped delta has always clipped its engram rows
+    by the same amount, so the two parts stay in proportion.
+    """
+    if engram_indices is not None and len(engram_indices) > 0:
+        out_f.write(struct.pack('<I', len(engram_indices)))
+        out_f.write(engram_indices.tobytes())
+        ev = engram_values if scale == 1.0 else engram_values.float().mul(scale).to(engram_values.dtype)
+        out_f.write(ev.contiguous().view(torch.uint16).numpy().tobytes())
+    else:
+        out_f.write(struct.pack('<I', 0))
 
 # ============ DISK-BASED DELTA STORAGE ============
 def save_delta_to_disk(client_ip, delta, engram_indices, engram_values, metadata):
@@ -1182,6 +1252,57 @@ submit_counts_subnet: Dict[tuple, int] = {}
 client_last_submit: Dict[str, float] = {}
 upload_slots = threading.BoundedSemaphore(max(1, HARDEN["MAX_CONCURRENT_UPLOADS"]))
 _commit_lock = threading.Lock()
+
+# ---- execution lanes ---------------------------------------------------------------
+# Two very different requests share this process and must not share a thread pool.  A
+# volunteer parsing a delta occupies a worker for minutes; a heartbeat is a dict read that
+# must answer in milliseconds.  With one pool, ~20 concurrent uploads starve every control
+# request, the fleet times out, and its retries starve the pool further — which is exactly
+# how a 100-client deployment locks up while the CPU sits idle.
+#
+#   control plane  anyio's default pool (CROWDGPT_REQUEST_THREADS, default 24)
+#                  /fl/task, /fl/heartbeat, /fl/round_status, /api/*    — milliseconds
+#   upload lane    own ThreadPoolExecutor, sized to the disk concurrency the coordinator
+#                  allows.  Waiting for a slot now costs a queue entry, not a held thread.
+#   bulk lane      own pool for weight-stream chunk encoding, so 100 downloads do not each
+#                  pin a worker for the length of a 1.3 GB response.
+_UPLOAD_WORKERS = max(2, int(HARDEN["MAX_CONCURRENT_UPLOADS"]))
+_BULK_WORKERS = 8
+_UPLOAD_EXEC: Optional[ThreadPoolExecutor] = None
+_BULK_EXEC: Optional[ThreadPoolExecutor] = None
+_stream_lock = threading.Lock()
+
+
+def _upload_executor() -> ThreadPoolExecutor:
+    global _UPLOAD_EXEC
+    with _stream_lock:
+        if _UPLOAD_EXEC is None:
+            _UPLOAD_EXEC = ThreadPoolExecutor(max_workers=_UPLOAD_WORKERS,
+                                              thread_name_prefix="crowd-upload")
+        return _UPLOAD_EXEC
+
+
+def _bulk_executor() -> ThreadPoolExecutor:
+    global _BULK_EXEC
+    with _stream_lock:
+        if _BULK_EXEC is None:
+            _BULK_EXEC = ThreadPoolExecutor(max_workers=_BULK_WORKERS,
+                                            thread_name_prefix="crowd-bulk")
+        return _BULK_EXEC
+
+
+async def _run_upload(fn, *args):
+    """Heavy delta work (decompress, parse, store) — never on the request pool."""
+    return await asyncio.get_running_loop().run_in_executor(
+        _upload_executor(), functools.partial(fn, *args))
+
+
+async def _run_bulk(fn, *args):
+    """A weight-stream chunk encode: one chunk of work, then the thread is released."""
+    return await asyncio.get_running_loop().run_in_executor(
+        _bulk_executor(), functools.partial(fn, *args))
+
+
 shard_lock = threading.RLock()
 # In online mode apply_round_aggregation is called from the per-pool completion threads, so
 # several can be in flight at once.  shard_lock only serialises individual writes: pre_norm and
@@ -1686,6 +1807,28 @@ def _version_gate(request: Request):
                                         "message": f"Client {hdr or 'unknown'} is too old; update to {_min_client_version}+"}).encode(),
                     status_code=426, media_type="application/json", headers={"X-Status": "update"})
 
+# ============ DELTA CODEC GATE ============
+def _delta_codec_gate(request: Request):
+    """Refuse a client that cannot ship the codec this deployment now needs.
+
+    A dense delta is 1.26 GB and used to be written twice; at 100 clients that is 367 GB per
+    round of in-flight disk against a 150 GB budget.  So a client that has not updated is told
+    at `/fl/task` time, before it spends half an hour training and twenty minutes uploading
+    1.3 GB that would be thrown away.  Set `CLIENT_CODEC = "off"` to accept dense again.
+    """
+    if CLIENT_CODEC != "sparse": return None
+    got = str(request.headers.get("X-Client-Delta-Codec") or "").strip().lower()
+    if got == "sparse": return None
+    log.info(f"🚫 refusing a client without sparse support (X-Client-Delta-Codec={got or 'absent'})")
+    return Response(content=json.dumps({
+        "status": "update_required",
+        "reason": "sparse_delta_required",
+        "detail": ("This deployment only accepts sparse (SPK1) deltas: update client.py, "
+                   "which then sends X-Client-Delta-Codec: sparse."),
+        "requires": {"deltaCodec": "sparse", "sparseFrac": CLIENT_SPARSE_FRAC}}).encode(),
+        status_code=426, media_type="application/json",
+        headers={"X-Status": "update", "X-Required-Codec": "sparse"})
+
 # ============ SUBNET HELPERS ============
 def get_subnet(ip: str) -> str:
     if not ip or ip == "unknown": return "unknown"
@@ -2163,10 +2306,32 @@ def _merge_meta_bytes(meta: dict) -> bytes:
     b = json.dumps(meta).encode("utf-8")
     return b + b" " * (_MERGE_META_PAD - len(b))     # JSON tolerates trailing spaces
 
+def _any_sparse(survivors) -> bool:
+    """True if any survivor is a SPK1 delta.
+
+    Checked before merging because `_merge_pool_deltas_locked` reads every delta densely:
+    one fp32 delta is 2.6 GB, so merging four sparse peers would need ~10 GB of RAM to
+    produce a file that is *larger* than the blocks it replaces. Skipping the merge is not
+    an approximation — the caller keeps each delta with its token weight, and the
+    aggregation's `eff = pool_w * weight` sums to exactly the merged result.
+    """
+    for path, _w in survivors:
+        try:
+            if getattr(open_delta(path, MODEL_SIZE), "base_codec", "dense") == "sparse":
+                return True
+        except Exception:
+            return True      # unreadable: never assume it is dense
+    return False
+
+
 def _merge_pool_deltas(pool_id: str, survivors: list, chunk_size: int = 10_000_000) -> Optional[str]:
     """Merge multiple delta files into one weighted-average delta to save disk space."""
     if len(survivors) <= 1:
         return survivors[0][0] if survivors else None
+    if _any_sparse(survivors):
+        log.info(f"📦 Pool {pool_id}: {len(survivors)} sparse blocks kept separate "
+                 f"(a dense merge would need {len(survivors) * MODEL_SIZE * 4 / 2**30:.1f} GB RAM)")
+        return None
     with _merge_lock:
         return _merge_pool_deltas_locked(pool_id, survivors, chunk_size)
 
@@ -2448,6 +2613,10 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
             "targetAutocast": pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"],
             "targetOptimizer": pool.get("target_optimizer") or CROSS_CHECK["TARGET_OPTIMIZER"],
+            # The transfer cut, decided by the coordinator: every client gets the same codec
+            # without a per-machine env var. The server accepts both encodings either way.
+            "targetDeltaCodec": CLIENT_CODEC,
+            "targetSparseFrac": CLIENT_SPARSE_FRAC,
             "harmonizeMode": "strict" if CROSS_CHECK["TARGET_BATCH_SIZE"] > 0 else "per_client_bs",
             "instruction": ("Train on the assigned shard with EXACTLY: "
                 "seed=targetSeed, micro_steps=targetLocalSteps, "
@@ -2455,7 +2624,10 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
                 "Use accum_steps=targetAccumSteps; report the actual optimizerSteps and accum in "
                 "the submit body. "
                 "If targetOptimizer is set (adamw_fp32/adamw8bit), use that optimizer. "
-                "Report actualOptimizer in submit body.")},
+                "Report actualOptimizer in submit body. "
+                "If targetDeltaCodec is 'sparse', send the base delta as a top-k SPK1 block "
+                "(crowd_sparse) at targetSparseFrac of the coordinates, with error feedback; "
+                "omit the field to keep the local codec.")},
     }
     ticket = _ticket_info(client_key, pool["task_id"])
     if ticket: metadata["ticket"] = ticket
@@ -2466,20 +2638,31 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
 def _stream_task_weights(metadata: dict, fmt: str = "bf16"):
     metadata_json = json.dumps(metadata).encode('utf-8')
     metadata_length = struct.pack('<I', len(metadata_json))
-    def gen():
+
+    def _encode_chunk(src, start, count, fmt):
+        # global_weights is a CPU tensor, so a slice is a view: clone it under the lock,
+        # otherwise an online update tears the chunk being serialised.
+        with shard_lock:
+            chunk = src[start:start + count].clone()
+        try:
+            if fmt == "bf16": return chunk.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+            return chunk.float().numpy().astype(np.float16).tobytes()
+        finally:
+            del chunk
+
+    async def gen():
+        """Async on purpose.  A sync generator handed to StreamingResponse is driven by
+        `iterate_in_threadpool`, which pins one request-pool thread for the whole 1.3 GB —
+        so 24 concurrent downloads starve every heartbeat.  Yielding through the bulk lane
+        releases the thread between chunks instead."""
         _SERVING["n"] += 1
         try:
             yield metadata_length + metadata_json
-            cs = 10_000_000
+            cs = 4_000_000        # 8 MB of bf16: the per-stream buffer 100 peers hold at once
             for src, n in ((global_weights, MODEL_SIZE), (global_engram_weights, ENG_PARAMS)):
+                if src is None: continue
                 for i in range(0, n, cs):
-                    # global_weights is a CPU tensor, so a slice is a view: clone it under the
-                    # lock, otherwise an online update tears the chunk being serialised.
-                    with shard_lock:
-                        chunk = src[i:i + cs].clone()
-                    if fmt == "bf16": yield chunk.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-                    else: yield chunk.float().numpy().astype(np.float16).tobytes()
-                    del chunk
+                    yield await _run_bulk(_encode_chunk, src, i, min(cs, n - i), fmt)
         finally:
             _SERVING["n"] -= 1
     return gen()
@@ -2535,7 +2718,15 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
                      "(declaration, not verified: the wire is one flat vector)", pool_id, len(pdecls), name)
 
     with _cross_check_lock:
-        if not _mem_guard(0.8, f"pool {pool_id} cross-check"):
+        # A sparse cohort is compared through its index arrays (~150 MB per 13 M entries),
+        # not through a 2.6 GB fp32 vector per peer, so it does not need the dense budget.
+        # Demanding it anyway makes a small VPS discard every pool it could have measured.
+        try:
+            _cc_all_sparse = all(
+                getattr(open_delta(p, MODEL_SIZE), "base_codec", "dense") == "sparse" for p in paths)
+        except Exception:
+            _cc_all_sparse = False
+        if not _mem_guard(0.4 if _cc_all_sparse else 0.8, f"pool {pool_id} cross-check"):
             log.error(f"❌ Pool {pool_id}: memory pressure — cross-check MANDATORY, DISCARDING all")
             for p in paths:
                 try: os.remove(p)
@@ -2775,7 +2966,12 @@ def _complete_pool_sync(pool: dict):
         # Online mode never merges: apply_round_aggregation already applies each delta with its
         # own weight, so averaging first is the same arithmetic for a third of the I/O.
         merged = None
-        if survivors and not power_solo and len(survivors) > 1 and not online:
+        # Sparse pools are never merged: `_merge_pool_deltas_locked` reads each delta densely
+        # and would produce a file larger than the blocks it consumes. Keeping them separate
+        # is the same arithmetic — `eff = pool_w * weight` over deltas whose weights sum to 1.
+        sparse_pool = (bool(survivors) and not online and len(survivors) > 1
+                       and _any_sparse(survivors))
+        if survivors and not power_solo and len(survivors) > 1 and not online and not sparse_pool:
             merged = _merge_pool_deltas(pool_id, survivors)
         with pool_lock:
             if power_solo:
@@ -2798,7 +2994,12 @@ def _complete_pool_sync(pool: dict):
                         log.info(f"📦 Pool {pool_id}: merged {len(survivors)} deltas into 1 "
                                  f"(tokens={stats['tokens']:,}, optSteps={stats['optimizerSteps'] or 'legacy'})")
                     else:
-                        log.warning(f"⚠️ Pool {pool_id}: merge failed, keeping {len(survivors)} deltas")
+                        if sparse_pool:
+                            log.info(f"📦 Pool {pool_id}: {len(survivors)} sparse blocks kept separate "
+                                     f"— same weighted mean as a merge, at "
+                                     f"{sum(os.path.getsize(p) for p, _w in survivors) / 2**20:.0f} MB of disk")
+                        else:
+                            log.warning(f"⚠️ Pool {pool_id}: merge failed, keeping {len(survivors)} deltas")
                         out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
                                      "deltas": survivors,
                                      "target_steps": pool.get("target_steps"), **stats}
@@ -3221,6 +3422,34 @@ def hf_status_loop():
         try: update_and_save_status(push_hf=True)
         except Exception as e: log.error(f"❌ hf_status_loop error: {e}")
         time.sleep(300)
+
+# ---- debounced status writer -------------------------------------------------------
+# `update_and_save_status` serialises users.json, leaderboard.json, status.json and the
+# public log.  It used to run on every submission under a global lock: with 100 peers that
+# is 100 full rewrites of a users.json that keeps growing, on the submit path, and every
+# status/admin read waited behind it.  A submission now only marks the state dirty; one
+# thread writes at most once per interval, so the cost is constant in the fleet size.
+STATUS_MIN_INTERVAL_S = 2.0
+_STATUS = {"dirty": False, "last_write": 0.0}
+
+
+def _mark_status_dirty() -> None:
+    _STATUS["dirty"] = True
+
+
+def status_writer_loop():
+    while True:
+        time.sleep(1.0)
+        try:
+            if not _STATUS["dirty"]: continue
+            now = time.time()
+            if now - _STATUS["last_write"] < STATUS_MIN_INTERVAL_S: continue
+            _STATUS["dirty"] = False
+            _STATUS["last_write"] = now
+            update_and_save_status(push_hf=False)
+        except Exception as e:
+            log.error(f"❌ status writer: {e}")
+            time.sleep(5)
 
 def emergency_save():
     # Registered from startup() only: an import (tests, tools) must never overwrite real state with defaults.
@@ -3670,6 +3899,7 @@ def round_watchdog():
 threading.Thread(target=cleanup_loop, daemon=True).start()
 threading.Thread(target=round_watchdog, daemon=True).start()
 threading.Thread(target=hf_status_loop, daemon=True).start()
+threading.Thread(target=status_writer_loop, daemon=True).start()
 
 # ============ SUBMISSION PROCESSING ============
 def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
@@ -3715,47 +3945,71 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             if delta_codec not in ("off", "sparse") or base_codec not in ("dense", "sparse"):
                 # Rejected before any norm check so an unreadable codec is never mistaken for a huge delta.
                 raise HTTPException(status_code=400, detail=f"Unsupported delta codec: {delta_codec}/{base_codec}")
+            if CLIENT_CODEC == "sparse" and base_codec != "sparse":
+                # Authoritative refusal: /fl/task already tells an un-updated client this is
+                # coming, so a dense delta arriving here means a script or a client that ignored
+                # it. Refusing after the upload wastes only this one; accepting it silently
+                # means 2.5 GB of disk per submission and no way to fit 100 clients.
+                log.warning(f"🚫 {client_key}: dense delta refused (this deployment requires sparse)")
+                raise HTTPException(status_code=426, detail={
+                    "reason": "sparse_delta_required",
+                    "detail": "dense deltas are refused: update client.py (deltaCodec=sparse, baseCodec=sparse)",
+                    "requires": {"deltaCodec": "sparse", "sparseFrac": CLIENT_SPARSE_FRAC}})
             sparse_idx = sparse_vals = None
+            sparse_block: Optional[bytes] = None
+            temp_delta_path = None
             if base_codec == "sparse":
-                # The client sends top-k entries (crowd_sparse SPK1). Expand them to the dense bf16
-                # layout here so the norm checks, normalisation and merge see one format.
+                # Keep the SPK1 block.  Expanding it to a dense bf16 file (the previous
+                # behaviour) is what cost 2.5 GB of disk per submission and 2.6 GB of RAM
+                # per peer during the cross-check; every reader downstream understands the
+                # sparse layout, so nothing has to be materialised at all.
                 if fmt != "bf16":
                     raise HTTPException(status_code=400, detail="Sparse deltas must be bf16")
                 try: base_bytes = int(body.get("baseBytes") or 0)
                 except (TypeError, ValueError): base_bytes = 0
-                if base_bytes < 12 or base_bytes > 12 + MODEL_SIZE * 6:
+                if base_bytes < SPARSE_HEADER_BYTES or base_bytes > SPARSE_HEADER_BYTES + MODEL_SIZE * SPARSE_ENTRY_BYTES:
                     raise HTTPException(status_code=400, detail="Invalid baseBytes")
-                try: sparse_idx, sparse_vals = _parse_sparse_block(bytes(read_exact(dec_f, base_bytes)), MODEL_SIZE)
+                try:
+                    sparse_block = bytes(read_exact(dec_f, base_bytes))
+                    sparse_idx, sparse_vals = _parse_sparse_block(sparse_block, MODEL_SIZE)
                 except ValueError as e: raise HTTPException(status_code=400, detail=f"Invalid sparse delta: {e}")
-                if sparse_idx.numel() and int(sparse_idx.max()) >= MODEL_SIZE:
+                if sparse_idx.numel() and (int(sparse_idx.min()) < 0 or int(sparse_idx.max()) >= MODEL_SIZE):
                     raise HTTPException(status_code=400, detail="Sparse index out of range")
-                sparse_idx, order = torch.sort(sparse_idx)
-                sparse_vals = sparse_vals[order]
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".delta") as tdf:
-                temp_delta_path = tdf.name
-            norm_sq = 0.0; offset = 0; has_nan_inf = False
-            with open(temp_delta_path, 'wb') as td:
-                while offset < MODEL_SIZE:
-                    read_params = min(10_000_000, MODEL_SIZE - offset)
-                    if sparse_idx is not None:
-                        lo, hi = torch.searchsorted(sparse_idx, torch.tensor([offset, offset + read_params])).tolist()
-                        dense = torch.zeros(read_params, dtype=torch.float32)
-                        dense.index_add_(0, sparse_idx[lo:hi] - offset, sparse_vals[lo:hi])
-                        chunk_bytes = _encode_float32_to_bf16_bytes(dense); del dense
-                    else:
+                if not bool(torch.isfinite(sparse_vals).all()):
+                    ban_subnet(client_ip, "submitted NaN/Inf delta")
+                    raise HTTPException(status_code=400, detail="Invalid delta (NaN/Inf)")
+                if sparse_vals.numel() == 0:
+                    raise HTTPException(status_code=400, detail="Empty sparse delta")
+                # No dense scatter on the hot path: `index_add_` does not care about order.
+                # Canonicalising (sort + sum repeats) is done once here, so the block on disk
+                # is what every later reader wants and its entry-list norm is already the norm
+                # of the vector that will be applied.
+                sparse_idx, sparse_vals, _canon = _canonical_sparse(sparse_idx, sparse_vals)
+                if not _canon:
+                    log.info(f"🔀 {client_key}: sparse block canonicalised "
+                             f"({base_bytes}B → {SPARSE_HEADER_BYTES + sparse_idx.numel() * SPARSE_ENTRY_BYTES}B)")
+                    sparse_block = _encode_sparse_block(sparse_idx, sparse_vals, MODEL_SIZE)
+                delta_norm = float(sparse_vals.norm().item())
+            else:
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".delta") as tdf:
+                    temp_delta_path = tdf.name
+                norm_sq = 0.0; offset = 0; has_nan_inf = False
+                with open(temp_delta_path, 'wb') as td:
+                    while offset < MODEL_SIZE:
+                        read_params = min(10_000_000, MODEL_SIZE - offset)
                         chunk_bytes = dec_f.read(read_params * bpp)
-                    if not chunk_bytes or len(chunk_bytes) < read_params * bpp:
-                        raise HTTPException(status_code=400, detail="Incomplete base delta payload")
-                    td.write(chunk_bytes)
-                    chunk_t = _decode_delta_chunk(bytearray(chunk_bytes), fmt)
-                    if torch.isnan(chunk_t).any() or torch.isinf(chunk_t).any():
-                        has_nan_inf = True; break
-                    norm_sq += torch.sum(chunk_t * chunk_t).item()
-                    offset += read_params; del chunk_t
-            if has_nan_inf:
-                ban_subnet(client_ip, "submitted NaN/Inf delta")
-                raise HTTPException(status_code=400, detail="Invalid delta (NaN/Inf)")
-            delta_norm = math.sqrt(norm_sq)
+                        if not chunk_bytes or len(chunk_bytes) < read_params * bpp:
+                            raise HTTPException(status_code=400, detail="Incomplete base delta payload")
+                        td.write(chunk_bytes)
+                        chunk_t = _decode_delta_chunk(bytearray(chunk_bytes), fmt)
+                        if torch.isnan(chunk_t).any() or torch.isinf(chunk_t).any():
+                            has_nan_inf = True; break
+                        norm_sq += torch.sum(chunk_t * chunk_t).item()
+                        offset += read_params; del chunk_t
+                if has_nan_inf:
+                    ban_subnet(client_ip, "submitted NaN/Inf delta")
+                    raise HTTPException(status_code=400, detail="Invalid delta (NaN/Inf)")
+                delta_norm = math.sqrt(norm_sq)
             engram_indices = None; engram_values = None
             if has_engram and engram_sparse_count > 0:
                 idx_bytes_len = engram_sparse_count * 4
@@ -3919,7 +4173,26 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 "paradigm": cc_paradigm, "dilocoInner": cc_diloco_inner,
                 "expected_optimizer": _norm_opt(task_meta.get("targetOptimizer")),   # ← add this
             }
-            if delta_norm > max_allowed:
+            if sparse_block is not None:
+                # The header is fully known at this point (norm, tokens, steps), so a sparse
+                # delta is written exactly once: no temp expansion, no second copy.
+                _scale = 1.0
+                if delta_norm > max_allowed:
+                    _scale = max_allowed / delta_norm
+                    delta_metadata["normalized"] = True
+                    log.warning(f"⚠️ {client_key}: sparse delta ‖δ‖={delta_norm:.1f} > "
+                                f"{max_allowed:.1f}; rescaling entry values by {_scale:.4f}")
+                    sparse_vals = sparse_vals.mul(_scale)
+                    sparse_block = _encode_sparse_block(sparse_idx, sparse_vals, MODEL_SIZE)
+                delta_metadata.update({"baseCodec": "sparse", "baseBytes": len(sparse_block),
+                                       "baseCount": int(sparse_idx.numel())})
+                with open(final_delta_path, 'wb') as out_f:
+                    mb = json.dumps(delta_metadata).encode('utf-8')
+                    out_f.write(struct.pack('<I', len(mb))); out_f.write(mb)
+                    out_f.write(sparse_block)
+                    _write_engram_tail(out_f, engram_indices, engram_values, _scale)
+                del sparse_block, sparse_idx, sparse_vals
+            elif delta_norm > max_allowed:
                 scale_factor = max_allowed / delta_norm
                 delta_metadata["normalized"] = True
                 with open(temp_delta_path, 'rb') as in_f, open(final_delta_path, 'wb') as out_f:
@@ -3932,12 +4205,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                         if not cb or len(cb) < rp * bpp: raise HTTPException(status_code=400, detail="Incomplete delta during normalization")
                         ct = _decode_delta_chunk(bytearray(cb), fmt); ct.mul_(scale_factor)
                         out_f.write(_encode_float32_to_bf16_bytes(ct)); offset += rp; del ct
-                    if engram_indices is not None and len(engram_indices) > 0:
-                        out_f.write(struct.pack('<I', len(engram_indices)))
-                        out_f.write(engram_indices.tobytes())
-                        es = (engram_values.float() * scale_factor).to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
-                        out_f.write(es)
-                    else: out_f.write(struct.pack('<I', 0))
+                    _write_engram_tail(out_f, engram_indices, engram_values, scale_factor)
             else:
                 with open(temp_delta_path, 'rb') as in_f, open(final_delta_path, 'wb') as out_f:
                     mb = json.dumps(delta_metadata).encode('utf-8')
@@ -3952,11 +4220,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                             ct = _decode_delta_chunk(bytearray(cb), fmt)
                             out_f.write(_encode_float32_to_bf16_bytes(ct)); del ct
                         offset += rp
-                    if engram_indices is not None and len(engram_indices) > 0:
-                        out_f.write(struct.pack('<I', len(engram_indices)))
-                        out_f.write(engram_indices.tobytes())
-                        out_f.write(engram_values.contiguous().view(torch.uint16).numpy().tobytes())
-                    else: out_f.write(struct.pack('<I', 0))
+                    _write_engram_tail(out_f, engram_indices, engram_values)
             if temp_delta_path and os.path.exists(temp_delta_path): os.unlink(temp_delta_path)
             temp_delta_path = None
             submitted_path = None
@@ -4028,7 +4292,11 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                         _credit_daily(ur["stats"], delta_metadata["tokensProcessed"], local_steps)
                         save_users_db()
             with _commit_lock:
-                save_global_state(); update_and_save_status(push_hf=False)
+                # The crash-recovery record only; the display files (status.json,
+                # leaderboard.json, public log) are debounced by the status writer, so a
+                # submission's latency no longer scales with the size of users.json.
+                save_global_state()
+            _mark_status_dirty()
             return {"status": "success", "globalStep": global_step, "normalized": delta_metadata["normalized"],
                 "round": round_state["current_round"], "loss": loss_float, "savedPath": submitted_path}
     finally:
@@ -4461,12 +4729,23 @@ def _legacy_cross_check_cohort(paths: List[str], model_size: int):
             if d > 0.10 * min_norm:
                 log.warning(f"⚠️ Cross-check: 2-client divergence {d:.2e} > 10% of norm {min_norm:.2e} — DISCARDING BOTH")
                 return [], [], [], [d.path for d in dfs] + unreadable
+        except Unmeasurable as e:
+            log.warning(f"⚠️ Cross-check: {e} — accepting all {len(dfs)} deltas on token weights; "
+                        f"a cohort the coordinator cannot measure must not be discarded on a "
+                        f"distance it never computed")
+            toks = [max(1, d.tokens) for d in dfs]; tot = sum(toks)
+            return [d.path for d in dfs], [t / tot for t in toks], [], unreadable
         except Exception as e:
             log.error(f"n=2 distance check failed: {e}")
             return [], [], [], [d.path for d in dfs] + unreadable
         return [d.path for d in dfs], weights, [], unreadable
     try:
         dist_sq, bad, sq_norms = streaming_pairwise_sq_l2(dfs, max_ram_bytes=HARDEN["KRUM_RAM_BYTES"])
+    except Unmeasurable as e:
+        log.warning(f"⚠️ Cross-check: {e} — falling back to token weights")
+        toks = [max(1, d.tokens) for d in dfs]
+        total = sum(toks)
+        return [d.path for d in dfs], [t/total for t in toks], [], unreadable
     except Exception as e:
         log.error(f"Cross-check distance computation failed: {e}; falling back to token-weight")
         toks = [max(1, d.tokens) for d in dfs]
@@ -4513,8 +4792,29 @@ def _legacy_cross_check_cohort(paths: List[str], model_size: int):
 _prev_weight_norm = {"v": 0.0}
 
 def _compute_norm_server(path: str, model_size: int) -> float:
+    """‖δ‖ of a stored delta, exactly as it will be applied.
+
+    The old version always read `model_size * 2` bytes. For a sparse block that walks into
+    the engram tail, or hits EOF and returns 0.0 — which the caller reads as "unreadable"
+    and rejects. So a sparse delta could be stored and never aggregated.
+    """
     try: df = open_delta(path, model_size)
     except Exception: return 0.0
+    if getattr(df, "base_codec", "dense") == "sparse":
+        try:
+            with open(path, 'rb') as f:
+                f.seek(df.base_offset)
+                raw = f.read(df.base_bytes)
+            if len(raw) != df.base_bytes: return 0.0
+            idx, vals = _parse_sparse_block(raw, model_size)
+            if vals.numel() == 0 or not bool(torch.isfinite(vals).all()): return 0.0
+            if bool((idx[1:] > idx[:-1]).all()):
+                # canonical (ascending, unique) → the entry-list norm is the vector norm
+                return math.sqrt(float(torch.sum(vals.double() ** 2).item()))
+            _, v_u, _ = _canonical_sparse(idx, vals)
+            return math.sqrt(float(torch.sum(v_u.double() ** 2).item()))
+        except Exception:
+            return 0.0
     try:
         with open(path, 'rb') as f:
             f.seek(df.base_offset)
@@ -4568,7 +4868,12 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     log.info(f"🧮 Merging {n_pools} pool result(s) "
              f"(lr={lr:.4f}, pool_w={[round(x, 4) for x in pool_w]}, wd={wd}, "
              f"delta_cap={cap}, max_norm={mxn}, targetOptSteps={n_ref or 'legacy'})")
-    if not _mem_guard(1.5, "pool aggregation"):
+    # A sparse delta is scattered straight into the resident weights, so the aggregation needs
+    # a buffer for one 8 MB block, not for a 1.3 GB fp32 vector per peer.  Asking for 1.5 GB
+    # anyway turns a healthy small VPS into "Round advances WITHOUT model update" — the one
+    # failure this guard causes more often than it prevents.
+    _dense_present = any(pr.get("deltas") and not _any_sparse(pr["deltas"]) for pr in ready_pool_list)
+    if not _mem_guard(1.5 if _dense_present else 0.4, "pool aggregation"):
         log.error("❌ Skipping aggregation — memory pressure. Round advances WITHOUT model update.")
         for pool_result in ready_pool_list:
             for path, _weight in pool_result.get("deltas", []):
@@ -4960,6 +5265,7 @@ def get_round_status(request: Request):
         "is_aggregating": round_state.get("is_aggregating", False),
         "force_end_at": round_state.get("force_end_at"),
         "hfDirectDownloads": bool(_build_hf_weights_metadata("bf16")),
+        "requiredDeltaCodec": CLIENT_CODEC, "sparseFrac": CLIENT_SPARSE_FRAC,
         "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
         "objectiveGate": objective_gate_state(), "anchor": anchor_state_now()}
@@ -4973,6 +5279,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     if _reason: raise HTTPException(status_code=403, detail=_reason)
     _gate = _version_gate(request)
     if _gate is not None: return _gate
+    _codec_gate = _delta_codec_gate(request)
+    if _codec_gate is not None: return _codec_gate
     client_ip = get_client_ip(request)
     client_key = get_client_key(request)
     _capture_client_key(client_key, request)
@@ -5107,7 +5415,7 @@ async def submit_delta(request: Request):
         except ClientDisconnect:
             raise HTTPException(status_code=499, detail="Client disconnected during upload")
         if size == 0: raise HTTPException(status_code=400, detail="Empty upload")
-        return await run_in_threadpool(_guarded_process, temp_compressed, client_ip, client_key, request, None)
+        return await _run_upload(_guarded_process, temp_compressed, client_ip, client_key, request, None)
     finally:
         if temp_compressed and os.path.exists(temp_compressed):
             try: os.unlink(temp_compressed)
@@ -5130,7 +5438,7 @@ async def submit_init(request: Request):
     except ClientDisconnect: raise HTTPException(status_code=499, detail="Client disconnected before init body")
     except Exception: raise HTTPException(status_code=400, detail="Invalid JSON")
     # Validation takes pool_lock and uploads_lock (threading locks); keep them off the event loop.
-    return await run_in_threadpool(_init_upload, request, data, client_ip, client_key)
+    return await _run_upload(_init_upload, request, data, client_ip, client_key)
 
 def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
     required = ["taskId", "totalBytes", "chunkSize", "chunks", "checksum", "weightFormat", "hasEngram", "engramSparseCount"]
@@ -5301,7 +5609,7 @@ async def submit_finalize(request: Request):
     upload_id = data.get("uploadId")
     if not _valid_upload_id(upload_id): raise HTTPException(400, "Invalid uploadId")
     # Assembling and hashing the upload reads up to several GB; do it in a worker thread.
-    return await run_in_threadpool(_finalize_upload, request, data, upload_id)
+    return await _run_upload(_finalize_upload, request, data, upload_id)
 
 def _finalize_upload(request: Request, data: dict, upload_id: str):
     if ORCH is not None:

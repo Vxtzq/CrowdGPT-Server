@@ -32,10 +32,10 @@ def _sparse_block(entries, total=MODEL_SIZE):
             + idx.tobytes() + vals.view(torch.int16).numpy().astype(np.uint16).tobytes())
 
 
-def _delta_file(tmpdir, entries, *, engram=(), codec="sparse"):
+def _delta_file(tmpdir, entries, *, engram=(), codec="sparse", total=MODEL_SIZE):
     """Write a delta exactly like the client does: header, base block, engram tail."""
     if codec == "sparse":
-        block = _sparse_block(entries)
+        block = _sparse_block(entries, total=total)
     else:                                        # dense: plain bf16 values, no indices
         t = torch.tensor([float(v) for v in entries], dtype=torch.float32).to(torch.bfloat16)
         block = t.view(torch.int16).numpy().astype(np.uint16).tobytes()
@@ -126,6 +126,72 @@ class SparseReadTest(unittest.TestCase):
     def test_a_dense_block_is_not_parsed_as_sparse(self):
         with self.assertRaises(ValueError):
             K._parse_sparse(b"\x00" * 20, MODEL_SIZE)
+
+
+class SparseCrossCheckTest(unittest.TestCase):
+    """The geometric gate must keep its *exact* meaning on sparse deltas.
+
+    The dense path computes ‖a−b‖² directly. The sparse path uses
+    ‖a−b‖² = ‖a‖² + ‖b‖² − 2⟨a,b⟩ over the union of two index arrays, which is the same
+    number in exact arithmetic — so thresholds tuned on dense deltas need no retuning, and
+    an honest peer is not flagged for a coordinate the encoding never carried.
+    """
+
+    def setUp(self):
+        import tempfile
+        self.dirs = [tempfile.mkdtemp() for _ in range(4)]
+
+    def test_the_dot_product_matches_a_dense_dot(self):
+        torch.manual_seed(0)
+        a, b = torch.randn(64), torch.randn(64)
+        ia = torch.nonzero(a.abs() > 0.5).reshape(-1)
+        ib = torch.nonzero(b.abs() > 0.5).reshape(-1)
+        # the sparse vectors ARE the truncations, so the dense comparison is on those, not on
+        # the untouched `a` and `b` — otherwise the test would be measuring the truncation
+        a_sp, b_sp = torch.zeros(64), torch.zeros(64)
+        a_sp[ia] = a[ia]; b_sp[ib] = b[ib]
+        self.assertAlmostEqual(K.sparse_dot(ia, a[ia], ib, b[ib]),
+                               float((a_sp * b_sp).sum()), places=5)
+
+    def test_pairwise_l2_matches_the_dense_computation(self):
+        torch.manual_seed(1)
+        # compare on the values that actually go on the wire (bf16), so the only difference
+        # between the two paths is the encoding, not the rounding
+        a = torch.randn(64).to(torch.bfloat16).float()
+        b = torch.randn(64).to(torch.bfloat16).float()
+        ia = torch.nonzero(a.abs() > 0.3).reshape(-1)
+        ib = torch.nonzero(b.abs() > 0.3).reshape(-1)
+        a_sp, b_sp = torch.zeros(64), torch.zeros(64)
+        a_sp[ia] = a[ia]; b_sp[ib] = b[ib]
+        pa, _ = _delta_file(self.dirs[0], [(int(i), float(a[i])) for i in ia], total=64)
+        pb, _ = _delta_file(self.dirs[1], [(int(i), float(b[i])) for i in ib], total=64)
+        dfs = [K.open_delta(pa, 64), K.open_delta(pb, 64)]
+        dist, bad, sq = K.streaming_pairwise_sq_l2(dfs, max_ram_bytes=1 << 30)
+        self.assertEqual(bad, [False, False])
+        self.assertAlmostEqual(float(dist[0, 1]), float(((a_sp - b_sp) ** 2).sum()), places=3)
+        self.assertAlmostEqual(float(sq[0]), float((a_sp * a_sp).sum()), places=3)
+
+    def test_a_repeated_index_is_summed_before_comparison(self):
+        """`index_add_` adds repeats when the delta is applied, so the gate must too."""
+        path, _ = _delta_file(self.dirs[0], [(3, 1.0), (3, 2.0)])
+        idx, vals = K.load_sparse_vec(K.open_delta(path, MODEL_SIZE))
+        self.assertEqual(idx.tolist(), [3])
+        self.assertAlmostEqual(float(vals[0]), 3.0, places=3)
+
+    def test_a_mixed_cohort_falls_back_to_the_dense_path(self):
+        sp, _ = _delta_file(self.dirs[0], [(1, 2.0)])
+        dn, _ = _delta_file(self.dirs[1], [0.5] * MODEL_SIZE, codec="dense")
+        dist, bad, sq = K.streaming_pairwise_sq_l2(
+            [K.open_delta(sp, MODEL_SIZE), K.open_delta(dn, MODEL_SIZE)])
+        self.assertEqual(bad, [False, False])
+        self.assertGreater(float(dist[0, 1]), 0.0)
+
+    def test_a_cohort_over_budget_is_unmeasurable_not_silently_discarded(self):
+        """Raising lets the caller accept on tokens; returning a fake distance would not."""
+        path, _ = _delta_file(self.dirs[0], [(1, 2.0), (5, -1.0)])
+        dfs = [K.open_delta(path, MODEL_SIZE), K.open_delta(path, MODEL_SIZE)]
+        with self.assertRaises(K.Unmeasurable):
+            K.streaming_pairwise_sq_l2(dfs, max_ram_bytes=1)
 
 
 if __name__ == "__main__":

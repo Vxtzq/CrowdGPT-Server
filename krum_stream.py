@@ -79,7 +79,100 @@ def _read_base(df):
         return v
     return torch.from_numpy(np.frombuffer(raw, dtype=np.int16).copy()).view(torch.bfloat16).to(torch.float32)
 
+
+class Unmeasurable(RuntimeError):
+    """The cohort cannot be compared inside the caller's RAM budget.
+
+    Raised instead of returning a distance that was computed from something other than the
+    deltas. The caller is expected to *accept* on what it can still check (tokens, norms):
+    a coordinator that cannot measure a cohort must not invent a distance and discard on it.
+    """
+
+
+def load_sparse_vec(df):
+    """``(indices, values)`` of a SPK1 delta, ascending and duplicate-free.
+
+    Canonicalised on read as well as on write: a file may predate the server's
+    canonicalisation, and a repeated index changes every dot product unless the repeats are
+    summed first (which is what `index_add_` does when the delta is applied).
+    """
+    idx, vals = _parse_sparse(_read_block(df), df.model_size)
+    if idx.numel() > 1 and not bool((idx[1:] > idx[:-1]).all()):
+        order = torch.argsort(idx)
+        i = idx[order]; v = vals[order]
+        first = torch.ones(i.numel(), dtype=torch.bool); first[1:] = i[1:] != i[:-1]
+        seg = torch.cumsum(first.to(torch.int64), 0) - 1
+        idx = i[first]
+        vals = torch.zeros(int(idx.numel()), dtype=torch.float32).index_add_(0, seg, v)
+    return idx, vals
+
+
+def sparse_dot(i, vi, j, vj):
+    """⟨a,b⟩ from two ascending, duplicate-free index vectors — a merged walk, not a scatter."""
+    if i.numel() == 0 or j.numel() == 0:
+        return 0.0
+    pos = torch.searchsorted(j, i)
+    ok = pos < j.numel()
+    if not bool(ok.any()):
+        return 0.0
+    ip = i[ok]; pp = pos[ok]
+    hit = j[pp] == ip
+    if not bool(hit.any()):
+        return 0.0
+    return float((vi[ok][hit] * vj[pp[hit]]).sum().item())
+
+
+def _sparse_pairwise_sq_l2(dfs, max_ram_bytes=None):
+    """Exact pairwise squared L2 for SPK1 deltas, without ever building a dense vector.
+
+    ``‖a−b‖² = ‖a‖² + ‖b‖² − 2⟨a,b⟩``, and the inner product over two supports is one merged
+    walk of ascending index arrays. At 2% of coordinates a delta is 1/16 of its bf16 dense
+    form and 1/32 of the fp32 form the dense path materialises — which is what lets a 2–4
+    peer cross-check run in the memory a single dense read used to need.
+
+    Mathematically identical to the dense computation, so the geometric gate keeps its exact
+    meaning: thresholds tuned on dense deltas do not need retuning.
+    """
+    n = len(dfs)
+    dist = torch.zeros((n, n), dtype=torch.float64)
+    sq = torch.zeros(n, dtype=torch.float64)
+    bad = [False] * n
+    budget = int(max_ram_bytes or 0)
+    vecs = []
+    used = 0
+    try:
+        for i, df in enumerate(dfs):
+            try:
+                idx, vals = load_sparse_vec(df)
+            except Exception:
+                bad[i] = True; vecs.append(None); continue
+            if idx.numel() == 0 or not bool(torch.isfinite(vals).all()):
+                bad[i] = True; vecs.append(None); continue
+            need = int(idx.numel()) * 12          # int64 index + float32 value
+            if budget and used + need > budget:
+                raise Unmeasurable(
+                    f"{n} sparse deltas need {(used + need) / 2**20:.0f} MB, "
+                    f"budget {budget / 2**20:.0f} MB (CROWDGPT_KRUM_RAM_BYTES)")
+            used += need
+            vecs.append((idx, vals))
+            sq[i] = torch.sum(vals.double() ** 2).item()
+        for i in range(n):
+            if bad[i]: continue
+            for j in range(i + 1, n):
+                if bad[j]: continue
+                d = float(sq[i] + sq[j] - 2.0 * sparse_dot(vecs[i][0], vecs[i][1],
+                                                           vecs[j][0], vecs[j][1]))
+                d = max(0.0, d)      # rounding, not physics
+                dist[i, j] = dist[j, i] = d
+        return dist, bad, sq
+    finally:
+        vecs.clear()
+
+
 def streaming_pairwise_sq_l2(dfs, max_ram_bytes=None):
+    """Pairwise squared L2 over a cohort. Sparse cohorts take the exact sparse path."""
+    if dfs and all(getattr(df, "base_codec", "dense") == "sparse" for df in dfs):
+        return _sparse_pairwise_sq_l2(dfs, max_ram_bytes=max_ram_bytes)
     n = len(dfs)
     dist = torch.zeros((n, n), dtype=torch.float64)
     sq = torch.zeros(n, dtype=torch.float64)
