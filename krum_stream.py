@@ -37,6 +37,75 @@ def open_delta(path, model_size):
 SPARSE_MAGIC = b"SPK1"
 SPARSE_HEADER_BYTES = 12   # magic(4) + uint32 entry count + uint32 flat length
 
+# SPK2 is the SparseLoCo container the client writes (crowd_sparse.SPK2Writer): chunk-wise
+# top-k plus 2-bit values with a per-chunk centroid codebook. The two repositories cannot
+# import each other, so this is the decoder half of the wire contract; tests/test_sparse_delta.py
+# builds blocks byte-for-byte the way the client does, so the pair cannot drift unnoticed.
+SPK2_MAGIC = b"SPK2"
+SPK2_LEVELS = 4                  # 2 bits
+SPK2_HEADER_BYTES = 4 + 5 * 4    # magic + chunk, n_chunks, total, m_full, m_last
+
+
+def _unpack_2bit(raw, count):
+    """Four codes per byte, two bits each, low bits first. Inverse of crowd_sparse.pack_2bit."""
+    b = np.frombuffer(raw, dtype=np.uint8)
+    codes = np.empty(b.size * 4, dtype=np.uint8)
+    codes[0::4] = b & 0b11
+    codes[1::4] = (b >> 2) & 0b11
+    codes[2::4] = (b >> 4) & 0b11
+    codes[3::4] = (b >> 6) & 0b11
+    return codes[:count]
+
+
+def _parse_spk2(raw, model_size):
+    """Decode a chunk-wise-top-k / 2-bit block to (int64 indices, float32 values).
+
+    Refuses anything that does not add up: a geometry that cannot describe `model_size`
+    parameters, offsets that leave their chunk, a truncated tail. A decoder that guesses
+    would hand the aggregation a delta nobody computed.
+    """
+    if raw[:4] != SPK2_MAGIC:
+        raise ValueError(f"not an SPK2 block: {raw[:4]!r}")
+    if len(raw) < SPK2_HEADER_BYTES:
+        raise ValueError("short SPK2 header")
+    chunk, n_chunks, total, m_full, m_last = struct.unpack(
+        "<IIIII", raw[4:SPK2_HEADER_BYTES])
+    if total != model_size:
+        raise ValueError(f"SPK2 block covers {total} params, expected {model_size}")
+    if chunk <= 0 or n_chunks == 0:
+        raise ValueError(f"bad SPK2 geometry: chunk={chunk} n_chunks={n_chunks}")
+    want = (total + chunk - 1) // chunk
+    if n_chunks != want:
+        raise ValueError(f"SPK2 declares {n_chunks} chunks, {total} params needs {want}")
+    pos = SPK2_HEADER_BYTES
+    cap = n_chunks * max(1, m_full)
+    idx_out = np.empty(cap, dtype=np.int64)
+    val_out = np.empty(cap, dtype=np.float32)
+    k = 0
+    for c in range(n_chunks):
+        start = c * chunk
+        clen = min(chunk, total - start)
+        m = m_last if c == n_chunks - 1 else m_full
+        if not (1 <= m <= clen):
+            raise ValueError(f"chunk {c}: m={m} does not fit {clen} coordinates")
+        off_bytes = m * 2
+        code_bytes = (m + 3) // 4
+        need = off_bytes + code_bytes + SPK2_LEVELS * 2
+        if len(raw) < pos + need:
+            raise ValueError(f"chunk {c}: short block, {len(raw) - pos} bytes left, need {need}")
+        offs = np.frombuffer(raw[pos:pos + off_bytes], dtype="<u2")
+        codes = _unpack_2bit(raw[pos + off_bytes:pos + off_bytes + code_bytes], m)
+        cents = np.frombuffer(raw[pos + off_bytes + code_bytes:pos + need], dtype="<f2")
+        pos += need
+        if offs.size > 1 and not bool(np.all(offs[1:] > offs[:-1])):
+            raise ValueError(f"chunk {c}: offsets are not ascending")
+        if offs.size and int(offs[-1]) >= clen:
+            raise ValueError(f"chunk {c}: offset {int(offs[-1])} outside {clen}")
+        idx_out[k:k + m] = start + offs.astype(np.int64)
+        val_out[k:k + m] = np.asarray(cents, dtype=np.float32)[codes.astype(np.int64)]
+        k += m
+    return torch.from_numpy(idx_out[:k].copy()), torch.from_numpy(val_out[:k].copy())
+
 
 def _read_block(df):
     """The raw base block, whose length the header declares."""
@@ -49,12 +118,17 @@ def _read_block(df):
 
 
 def _parse_sparse(raw, model_size):
-    """Decode a `SPK1` block to (int64 indices, float32 values).
+    """Decode a sparse base block to (int64 indices, float32 values).
 
-    Shared by every reader so the wire format has one implementation: a sparse
-    delta must be usable by the merge path *and* by the norm/distance helpers,
-    otherwise a round would aggregate correctly and still be sanity-checked wrong.
+    Two containers answer to `baseCodec: "sparse"`: SPK1 (global top-k, bf16 values) and
+    SPK2 (chunk-wise top-k, 2-bit values). The magic selects the decoder, so the wire
+    needs no version negotiation — a client upgrade and a coordinator upgrade can land in
+    either order. Shared by every reader so the format has one implementation: a sparse delta
+    must be usable by the merge path *and* by the norm/distance helpers, otherwise a round
+    would aggregate correctly and still be sanity-checked wrong.
     """
+    if raw[:4] == SPK2_MAGIC:
+        return _parse_spk2(raw, model_size)
     if raw[:4] != SPARSE_MAGIC:
         raise ValueError(f"not a sparse block: {raw[:4]!r}")
     count, total = struct.unpack("<II", raw[4:SPARSE_HEADER_BYTES])

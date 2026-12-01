@@ -109,3 +109,170 @@ uploads.
 Not measured here: 100 real GPUs, real upload bandwidth, and the aggregation wall-clock at full
 model size. Those need the deployment. `tools/sparse_budget.py` prints the numbers it can prove
 and fails loudly on any of them.
+
+---
+
+# SPK2 — the SparseLoCo 2-bit container (arXiv 2508.15706)
+
+`SPK1` was global top-k with bf16 values: 6 bytes per entry. That is still 79 MB per delta at
+2%. `SPK2` is the configuration the paper actually measures, and it is 2.26–2.65 B per entry.
+
+## What the paper does, and what this implements
+
+Read from the paper (§4, Algorithm 1, Table 1), not from a summary:
+
+| paper | here |
+|---|---|
+| TOP-k **per chunk**, chunk 4096 (64×64 grids for 2D params?) — "avoiding inefficient global TOP-k over entire parameters" | top-k per 4096 consecutive positions of the flat vector (the coordinator has no 2D shapes) |
+| 2-bit quantization of the selected values, "all selected values from the same tensor together" | per **chunk** instead of per tensor — same idea, tighter distribution, and it keeps the block self-describing so the server needs no layout knowledge |
+| Intellect-1 statistical scheme: centre by the mean, `[−6σ, 6σ]` into 4 uniform bins, transmit the **centroid** of each bin | identical, 4 × fp16 per chunk |
+| error feedback `e ← e + Δ − Δ̂`, i.e. subtract the **dequantized** value | identical — this is the part the old client got wrong (it subtracted the pre-quantization selection) |
+| β = 0.95 residual decay, EF frozen for the first 5% of outer steps | **not implemented.** EF is pure accumulation (β = 1), which is the unbiased choice, and there is no known horizon to take 5% of in an open-ended run. Both are knobs to add if early training shows instability. |
+
+## Wire format
+
+```
+<u32 meta_len><meta json><SPK2 block><u32 eng_count>…
+SPK2 = "SPK2" | u32 chunk, n_chunks, total, m_full, m_last
+       then per chunk, in order: m × u16 offset  |  ceil(m/4) B of 2-bit codes  |  4 × fp16 centroid
+```
+
+The magic selects the decoder, so `baseCodec` stays `"sparse"` and a client upgrade and a
+coordinator upgrade can land in either order. `SPK1` blocks still decode — the reader
+dispatches on the magic.
+
+## Size
+
+At 657,787,392 parameters and 2% density: `m = 82` entries per chunk, `160,593` chunks,
+`8 + 2m + ⌈m/4⌉ = 193` bytes each → **≈ 31 MB**.
+
+| container | per entry | per delta | vs dense bf16 |
+|---|---|---|---|
+| dense bf16 | 2 B/param | 1.26 GB | 1× |
+| `SPK1` | 6.0 B | 79 MB | 16× |
+| **`SPK2`** | **2.26 B** | **≈31 MB** | **41×** |
+
+Measured end to end at small scale by `_sparse_wip/cross_check.py` (client encoder → server
+decoder, six size/frac combinations): indices and values agree exactly, and the norm from the
+header equals the norm of the scattered vector.
+
+## What it buys, per the paper
+
+512M model, R=8, H=15 inner steps, 10B tokens:
+
+| method | density | loss | pseudo-grad | quantization |
+|---|---|---|---|---|
+| AdamW DDP | 100% | 2.69 | 1.02 GB | 16-bit |
+| DiLoCo | 100% | 2.76 | 512.40 MB | 8-bit |
+| DeMo | 3.12% | 2.86 | 40.03 MB | 8-bit |
+| **SparseLoCo** | **3.12%** | **2.70** | **17.21 MB** | **2-bit** |
+| SparseLoCo | 0.78% | 2.79 | 5.45 MB | 2-bit |
+
+So at 3.12% the sparse 2-bit update **beats dense DiLoCo** while sending 30× less, and "2-bit
+quantization can be achieved at almost no performance cost" (Table 7, Figure 3). That is the
+answer to "what does this cost on convergence" — for this delta shape, measured, nothing.
+
+## Rollback
+
+Per client: `CROWDGPT_SPARSE_CONTAINER=sk1` (bf16 values, 6 B/entry). Fleet-wide:
+`CLIENT_CODEC = "off"` on the coordinator, which goes back to accepting dense.
+
+## Still not measured here
+
+The loss effect on *this* model. The paper's numbers are on LLaMA-style 178M–2B trained with
+AdamW at H=15; Crowd-v1.5 is 657.8M at H≈11 with engrams. The 2-bit error is measured at the
+tensor level (a third of the spread on a Gaussian chunk), not at the loss level.
+
+---
+
+# Open work — handoff
+
+Three things are **not** done. Each is written here with the measurement that makes it worth
+doing, the exact place to change it, and how to tell whether it worked, so it can be picked up
+without re-deriving any of it.
+
+## 1. Release the 4.7 client (blocking, and it has an order)
+
+The SPK2 encoder is in `Vxtzq/CrowdGPT` branch `feat/sk2-2bit` with `CLIENT_VERSION = "4.7"`.
+Before any volunteer can use it:
+
+1. **Merge and deploy the server first** (`server.py` **and** `krum_stream.py`). `main` sets
+   `CLIENT_CODEC = "sparse"`, so a 4.7 client asked for sparse sends a `SPK2` block, and a
+   server without `_parse_spk2` rejects it with 400 — the volunteer loses every delta. The two
+   containers are interchangeable for *reading*, not for producing.
+2. Merge the client PR, then sign: `python sign.py` in a clone whose `CLIENT_VERSION` is 4.7.
+   It rewrites `docs/version.txt`, signs it, and self-verifies. Commit those two files to
+   `main`. The version **must** be 4.7: a 4.6 client compares versions and would never
+   download it.
+3. After that, no further change to `client.py` / `client.html` on `main` without re-signing —
+   the updater rejects a hash that no longer matches.
+
+Windows note: `core.autocrlf=true` makes `tools/sign_release.py verify` fail after any
+checkout, because `docs/version.txt` is rewritten CRLF while the signature covers LF. The
+repository is LF, so what clients download verifies; check the index blobs, not the working
+tree.
+
+## 2. Move the weight download off the coordinator (~402 GB → ~100 GB per round)
+
+`server.py:3285`:
+
+```python
+if hf_revision_global_step != global_step: return None
+```
+
+In `online` mode `global_step` advances once per completed pool — roughly every 54 s at 200
+deltas per 3 h round — while HF is published once per round. The equality therefore almost
+never holds, so `hfDirectDownloads` is effectively always false and **every task streams
+`global_weights` + `global_engram_weights` from the VPS**: 1.32 + 0.70 GB ≈ 2.02 GB per task,
+× 200 tasks ≈ **402 GB outbound per round**, against 6.2 GB of delta upload. The download is
+65× the upload, and no delta codec touches it.
+
+The client already caches weight blobs keyed by revision (`_weight_cache_path`), so pinning
+the base to the last published revision lets the ~4 tasks a client runs in a round share one
+download, and later rounds reuse the cache.
+
+The change is a staleness window instead of equality:
+
+```python
+if global_step - hf_revision_global_step > CROWDGPT_MAX_STALE_STEPS: return None
+```
+
+**The cost is a training decision, not a detail:** the client would then train from a base up
+to one HF publication old (~200 online updates, ≈5 % of ‖W‖ in norm). Ticket staleness already
+permits 64 steps; this permits a round. Verify with `hfDirectDownloads` in `/fl/round_status`
+and by watching server egress.
+
+## 3. Quantise the engram rows instead of dropping them (~67 MB → 8–17 MB)
+
+The engram tail is the **dominant** part of a submission: 227,865 rows × 1536 × 2 B is a
+668 MB table, and the 10 % row cap is up to 67 MB per delta against a 31 MB SPK2 base block.
+
+Lowering the cap is the wrong fix, and that was measured rather than argued. The selection is
+already mass-based (`_select_rows_by_mass`: smallest prefix covering 99.5 % of the update mass,
+capped at `CROWDGPT_ENGRAM_DELTA_MAX_FRAC = 0.10`). On a power-law row-mass distribution — what
+an engram looks like — 2 % of the rows covers **81.8 %** of the mass and 1 % covers **77.8 %**.
+The cumulative mass of a power law never ends, so any cap below what 0.5 % omission needs
+silently discards real update mass while still reporting success. Keep 0.10; the client now
+logs rows/bytes/coverage on every submission so the real distribution can be read from
+production instead of guessed.
+
+The lever that does not cost mass is **bytes per row**. A row is 3072 B of bf16 and the
+coordinator applies it as `avg * lr * trust * pw_total` with `pw_total ≈ 0.005`, i.e. attenuated
+~150× before it is written — so the tail tolerates coarse values exactly as the base delta now
+does. 4-bit per row → ~17 MB, 2-bit → ~8.5 MB, at identical row selection.
+
+Where: client `_engram_sparse_delta` (encode), server `krum_stream.read_engram_tail` (decode),
+and the accumulator in `server.py::apply_round_aggregation` — which already consumes
+`(indices, values)` and scales by `eff`, so it needs no arithmetic change. A per-row fp16 scale
+plus 2-bit values, same pattern as `SPK2`, keeps the wire self-describing. Verify: the logged
+mass coverage must be identical to the bf16 path while the tail bytes fall 4–8×.
+
+## Pre-existing red tests (not caused by any of the above)
+
+`tests/test_aggregation_v2.py` encodes the arithmetic of `CROWDGPT_AGG_MODE = "round"` while the
+repository ships `"online"`, so ~18 of its cases fail on `main` before any of this work; and
+`_round_ref_steps(500)` returns 63 (with `TARGET_ACCUM_STEPS = 8`) where the test expects 16.
+Anyone touching the aggregation should fix the tests or the defaults — their failure is not
+evidence that a change broke something.
+
+
