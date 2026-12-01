@@ -141,20 +141,42 @@ The magic selects the decoder, so `baseCodec` stays `"sparse"` and a client upgr
 coordinator upgrade can land in either order. `SPK1` blocks still decode — the reader
 dispatches on the magic.
 
+## Density: 1/32, which is the point the paper actually measures
+
+`CLIENT_SPARSE_FRAC = 0.03125` — 1/32, announced to every client in `targetSparseFrac`.
+
+Table 1 (512M, R=8, H=15, 10B tokens) sweeps dyadic densities and the result is **not
+monotone**:
+
+| density | loss | vs dense DiLoCo (2.76) |
+|---|---|---|
+| 0.78 % (1/128) | 2.79 | **worse** |
+| **3.12 % (1/32)** | **2.70** | **better** |
+| dense DiLoCo | 2.76 | — |
+
+The repository had been shipping `0.02`, which the paper never evaluates — it sits between a
+density that loses to dense and one that beats it. Shipping the documented operating point
+instead costs bytes: `m = 128` entries per chunk rather than 82, so ~45 MB per delta rather
+than ~31. That is the trade, and it is worth stating plainly rather than shipping an untested
+middle.
+
 ## Size
 
-At 657,787,392 parameters and 2% density: `m = 82` entries per chunk, `160,593` chunks,
-`8 + 2m + ⌈m/4⌉ = 193` bytes each → **≈ 31 MB**.
+At 657,787,392 parameters and 1/32 density: `m = 128` entries per chunk, `160,593` chunks,
+`8 + 2m + ⌈m/4⌉ = 297` bytes each → **≈ 45.5 MB**, measured with the real encoder and decoder.
 
 | container | per entry | per delta | vs dense bf16 |
 |---|---|---|---|
-| dense bf16 | 2 B/param | 1.26 GB | 1× |
+| dense bf16 | 2 B/param | 1255 MB | 1× |
 | `SPK1` | 6.0 B | 79 MB | 16× |
-| **`SPK2`** | **2.26 B** | **≈31 MB** | **41×** |
+| **`SPK2` at 1/32** | **2.32 B** | **45.5 MB** | **28×** |
 
-Measured end to end at small scale by `_sparse_wip/cross_check.py` (client encoder → server
-decoder, six size/frac combinations): indices and values agree exactly, and the norm from the
-header equals the norm of the scattered vector.
+Per volunteer that is ~182 MB per round at 4 deltas (against 5 GB dense), and ~8.9 GB for the
+fleet at 200 deltas.
+
+Verified end to end: the client's encoder and the coordinator's decoder agree exactly on
+indices and values at this density (`tests/test_sparse_delta.py` pins the byte layout, and a
+cross-repo run of both halves confirms `m = 128`, 297 B/chunk).
 
 ## What it buys, per the paper
 
