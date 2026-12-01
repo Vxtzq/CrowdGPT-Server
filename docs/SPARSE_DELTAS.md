@@ -183,3 +183,96 @@ The loss effect on *this* model. The paper's numbers are on LLaMA-style 178M–2
 AdamW at H=15; Crowd-v1.5 is 657.8M at H≈11 with engrams. The 2-bit error is measured at the
 tensor level (a third of the spread on a Gaussian chunk), not at the loss level.
 
+---
+
+# Open work — handoff
+
+Three things are **not** done. Each is written here with the measurement that makes it worth
+doing, the exact place to change it, and how to tell whether it worked, so it can be picked up
+without re-deriving any of it.
+
+## 1. Release the 4.7 client (blocking, and it has an order)
+
+The SPK2 encoder is in `Vxtzq/CrowdGPT` branch `feat/sk2-2bit` with `CLIENT_VERSION = "4.7"`.
+Before any volunteer can use it:
+
+1. **Merge and deploy the server first** (`server.py` **and** `krum_stream.py`). `main` sets
+   `CLIENT_CODEC = "sparse"`, so a 4.7 client asked for sparse sends a `SPK2` block, and a
+   server without `_parse_spk2` rejects it with 400 — the volunteer loses every delta. The two
+   containers are interchangeable for *reading*, not for producing.
+2. Merge the client PR, then sign: `python sign.py` in a clone whose `CLIENT_VERSION` is 4.7.
+   It rewrites `docs/version.txt`, signs it, and self-verifies. Commit those two files to
+   `main`. The version **must** be 4.7: a 4.6 client compares versions and would never
+   download it.
+3. After that, no further change to `client.py` / `client.html` on `main` without re-signing —
+   the updater rejects a hash that no longer matches.
+
+Windows note: `core.autocrlf=true` makes `tools/sign_release.py verify` fail after any
+checkout, because `docs/version.txt` is rewritten CRLF while the signature covers LF. The
+repository is LF, so what clients download verifies; check the index blobs, not the working
+tree.
+
+## 2. Move the weight download off the coordinator (~402 GB → ~100 GB per round)
+
+`server.py:3285`:
+
+```python
+if hf_revision_global_step != global_step: return None
+```
+
+In `online` mode `global_step` advances once per completed pool — roughly every 54 s at 200
+deltas per 3 h round — while HF is published once per round. The equality therefore almost
+never holds, so `hfDirectDownloads` is effectively always false and **every task streams
+`global_weights` + `global_engram_weights` from the VPS**: 1.32 + 0.70 GB ≈ 2.02 GB per task,
+× 200 tasks ≈ **402 GB outbound per round**, against 6.2 GB of delta upload. The download is
+65× the upload, and no delta codec touches it.
+
+The client already caches weight blobs keyed by revision (`_weight_cache_path`), so pinning
+the base to the last published revision lets the ~4 tasks a client runs in a round share one
+download, and later rounds reuse the cache.
+
+The change is a staleness window instead of equality:
+
+```python
+if global_step - hf_revision_global_step > CROWDGPT_MAX_STALE_STEPS: return None
+```
+
+**The cost is a training decision, not a detail:** the client would then train from a base up
+to one HF publication old (~200 online updates, ≈5 % of ‖W‖ in norm). Ticket staleness already
+permits 64 steps; this permits a round. Verify with `hfDirectDownloads` in `/fl/round_status`
+and by watching server egress.
+
+## 3. Quantise the engram rows instead of dropping them (~67 MB → 8–17 MB)
+
+The engram tail is the **dominant** part of a submission: 227,865 rows × 1536 × 2 B is a
+668 MB table, and the 10 % row cap is up to 67 MB per delta against a 31 MB SPK2 base block.
+
+Lowering the cap is the wrong fix, and that was measured rather than argued. The selection is
+already mass-based (`_select_rows_by_mass`: smallest prefix covering 99.5 % of the update mass,
+capped at `CROWDGPT_ENGRAM_DELTA_MAX_FRAC = 0.10`). On a power-law row-mass distribution — what
+an engram looks like — 2 % of the rows covers **81.8 %** of the mass and 1 % covers **77.8 %**.
+The cumulative mass of a power law never ends, so any cap below what 0.5 % omission needs
+silently discards real update mass while still reporting success. Keep 0.10; the client now
+logs rows/bytes/coverage on every submission so the real distribution can be read from
+production instead of guessed.
+
+The lever that does not cost mass is **bytes per row**. A row is 3072 B of bf16 and the
+coordinator applies it as `avg * lr * trust * pw_total` with `pw_total ≈ 0.005`, i.e. attenuated
+~150× before it is written — so the tail tolerates coarse values exactly as the base delta now
+does. 4-bit per row → ~17 MB, 2-bit → ~8.5 MB, at identical row selection.
+
+Where: client `_engram_sparse_delta` (encode), server `krum_stream.read_engram_tail` (decode),
+and the accumulator in `server.py::apply_round_aggregation` — which already consumes
+`(indices, values)` and scales by `eff`, so it needs no arithmetic change. A per-row fp16 scale
+plus 2-bit values, same pattern as `SPK2`, keeps the wire self-describing. Verify: the logged
+mass coverage must be identical to the bf16 path while the tail bytes fall 4–8×.
+
+## Pre-existing red tests (not caused by any of the above)
+
+`tests/test_aggregation_v2.py` encodes the arithmetic of `CROWDGPT_AGG_MODE = "round"` while the
+repository ships `"online"`, so ~18 of its cases fail on `main` before any of this work; and
+`_round_ref_steps(500)` returns 63 (with `TARGET_ACCUM_STEPS = 8`) where the test expects 16.
+Anyone touching the aggregation should fix the tests or the defaults — their failure is not
+evidence that a change broke something.
+
+
