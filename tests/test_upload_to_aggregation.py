@@ -67,6 +67,11 @@ class _Req:
     url = type("U", (), {"path": "/fl/submit"})()
 
 
+class _ReqSparse(_Req):
+    """A client that advertises the sparse codec, so the task-time gate lets it through."""
+    headers = {**_Req.headers, "X-Client-Delta-Codec": "sparse"}
+
+
 class UploadToAggregationTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="upagg_")
@@ -74,13 +79,16 @@ class UploadToAggregationTest(unittest.TestCase):
             "MODEL_SIZE", "ENG_NUM_BUCKETS", "global_weights", "global_engram_weights",
             "global_step", "get_current_user", "handle_checkpoints", "load_model_weights",
             "load_engram_weights", "round_state", "db", "pools", "task_tickets",
-            "client_hardware", "ORCH")}
+            "client_hardware", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC")}
         self._cfg = dict(server.MODEL_CONFIG)
         self._cc = dict(server.CROSS_CHECK)
         self._fl = dict(server.FL_CONFIG)
         self._hard = dict(server.HARDEN)
 
         server.MODEL_SIZE = MODEL_SIZE
+        # These cases exercise the *dense* path, so the deployment accepts dense here. The
+        # refusal itself is covered by the two tests below.
+        server.CLIENT_CODEC = "off"
         server.MODEL_CONFIG["dim"] = ENG_DIM
         server.ENG_NUM_BUCKETS = ENG_BUCKETS
         server.global_weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
@@ -208,10 +216,53 @@ class UploadToAggregationTest(unittest.TestCase):
             f.write(gzip.compress(raw) if compress else raw)
         return server.process_compressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
 
-    def test_sparse_upload_is_stored_dense(self):
-        """Client `deltaCodec=sparse` writes an SPK1 block (crowd_sparse.encode_block) as the base."""
-        idx = np.array([5, 1], dtype=np.uint32)
+    def test_sparse_upload_is_stored_sparse(self):
+        """The SPK1 block is kept, not expanded: that is the whole disk win.
+
+        A dense bf16 copy of a 657.8 M-param delta is 1.26 GB, and the old path wrote one
+        as a temp file *and* a second as the final delta.  The block is stored as it arrives
+        (canonicalised), and every reader downstream — norm, cross-check, aggregation —
+        works from the entry list.
+        """
+        idx = np.array([5, 1], dtype=np.uint32)          # unsorted on purpose
         vals = torch.tensor([0.25, -0.5]).to(torch.bfloat16)
+        block = (b"SPK1" + struct.pack("<II", 2, MODEL_SIZE) + idx.tobytes()
+                 + vals.view(torch.int16).numpy().astype(np.uint16).tobytes())
+        self._submit_raw({"deltaCodec": "sparse", "baseCodec": "sparse",
+                          "baseBytes": len(block), "baseCount": 2}, block)
+        dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
+        df = server.open_delta(dpath, MODEL_SIZE)
+        self.assertEqual(df.base_codec, "sparse")
+        self.assertEqual(df.base_bytes, 12 + 2 * 6)      # header + 2 entries, not MODEL_SIZE*2
+        with open(dpath, "rb") as f:
+            f.seek(df.base_offset)
+            raw = f.read(df.base_bytes)
+        count, total = struct.unpack("<II", raw[4:12])
+        self.assertEqual((count, total), (2, MODEL_SIZE))
+        stored_idx = np.frombuffer(raw[12:12 + count * 4], dtype=np.uint32)
+        stored_val = (torch.frombuffer(bytearray(raw[12 + count * 4:]), dtype=torch.int16)
+                      .view(torch.bfloat16).float())
+        # canonicalised on write: ascending, so no reader has to sort again
+        self.assertEqual(stored_idx.tolist(), [1, 5])
+        self.assertEqual([round(float(v), 3) for v in stored_val], [-0.5, 0.25])
+        # and it scatters to exactly what a dense delta would have carried
+        w = torch.zeros(MODEL_SIZE)
+        server.stream_add_base_delta(w, df, 1.0)
+        expected = [0.0] * MODEL_SIZE
+        expected[1], expected[5] = -0.5, 0.25
+        self.assertEqual([round(float(x), 3) for x in w.tolist()], expected)
+        self.assertAlmostEqual(server._compute_norm_server(dpath, MODEL_SIZE),
+                               math.sqrt(0.5 ** 2 + 0.25 ** 2), places=3)
+        os.remove(dpath)
+
+    def test_repeated_sparse_indices_are_summed_on_write(self):
+        """`index_add_` adds repeats, so the stored block and its norm must already agree.
+
+        Otherwise a peer ships one coordinate k times: the entry-list norm (what the cap is
+        computed from) stays small while the applied coordinate is k times larger.
+        """
+        idx = np.array([3, 3], dtype=np.uint32)
+        vals = torch.tensor([1.0, 2.0]).to(torch.bfloat16)
         block = (b"SPK1" + struct.pack("<II", 2, MODEL_SIZE) + idx.tobytes()
                  + vals.view(torch.int16).numpy().astype(np.uint16).tobytes())
         self._submit_raw({"deltaCodec": "sparse", "baseCodec": "sparse",
@@ -220,11 +271,65 @@ class UploadToAggregationTest(unittest.TestCase):
         df = server.open_delta(dpath, MODEL_SIZE)
         with open(dpath, "rb") as f:
             f.seek(df.base_offset)
-            stored = torch.frombuffer(bytearray(f.read(MODEL_SIZE * 2)), dtype=torch.int16)
-        expected = [0.0] * MODEL_SIZE
-        expected[1], expected[5] = -0.5, 0.25
-        self.assertEqual(stored.view(torch.bfloat16).float().tolist(), expected)
+            raw = f.read(df.base_bytes)
+        count = struct.unpack("<II", raw[4:12])[0]
+        self.assertEqual(count, 1)                       # one entry, summed
+        md = server._delta_metadata(dpath)
+        self.assertEqual(md["baseCount"], 1)
+        # the recorded norm is the norm of the vector that will be applied (3.0), not of the
+        # entry list it arrived as (sqrt(5) = 2.24)
+        self.assertAlmostEqual(md["delta_norm"], 3.0, places=3)
+        self.assertAlmostEqual(server._compute_norm_server(dpath, MODEL_SIZE), 3.0, places=3)
         os.remove(dpath)
+
+    def test_sparse_engram_tail_survives_the_sparse_base(self):
+        """A variable-length base moves the engram tail; the reader must still find it."""
+        idx = np.array([5, 1], dtype=np.uint32)
+        vals = torch.tensor([0.25, -0.5]).to(torch.bfloat16)
+        block = (b"SPK1" + struct.pack("<II", 2, MODEL_SIZE) + idx.tobytes()
+                 + vals.view(torch.int16).numpy().astype(np.uint16).tobytes())
+        body = {"taskId": "task-1", "loss": 3.5, "localSteps": 500, "tokensProcessed": 10,
+                "loraRank": 0, "isDelta": True, "weightFormat": "bf16", "hasEngram": True,
+                "engramSparseCount": 1, "crossCheckUsed": False, "deltaCodec": "sparse",
+                "baseCodec": "sparse", "baseBytes": len(block), "baseCount": 2}
+        hdr = json.dumps(body).encode()
+        eng = np.array([3], dtype=np.uint32)
+        eng_v = torch.tensor([[0.5, -0.5]], dtype=torch.float32).to(torch.bfloat16)
+        raw = (struct.pack("<I", len(hdr)) + hdr + block
+               + eng.tobytes() + eng_v.view(torch.int16).numpy().astype(np.uint16).tobytes())
+        path = os.path.join(self.tmp, "payload_eng.bin")
+        with open(path, "wb") as f:
+            f.write(gzip.compress(raw))
+        server.process_compressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
+        dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
+        df = server.open_delta(dpath, MODEL_SIZE)
+        eidx, evals = server.read_engram_tail(df, ENG_DIM)
+        self.assertEqual(eidx.tolist(), [3])
+        self.assertTrue(torch.allclose(evals.float(), torch.tensor([[0.5, -0.5]]), atol=1e-2))
+        os.remove(dpath)
+
+    def test_a_dense_delta_is_refused_when_the_deployment_requires_sparse(self):
+        """The point of the gate: 2.5 GB of disk per submission does not fit 100 clients."""
+        server.CLIENT_CODEC = "sparse"
+        with self.assertRaises(server.HTTPException) as cm:
+            self._submit([0.5] * MODEL_SIZE)
+        self.assertEqual(cm.exception.status_code, 426)
+        self.assertEqual(cm.exception.detail["reason"], "sparse_delta_required")
+        self.assertEqual(cm.exception.detail["requires"]["deltaCodec"], "sparse")
+        self.assertNotIn(CLIENT_KEY, server.pools["p1"]["deltas"])
+
+    def test_the_task_gate_turns_away_a_client_that_cannot_ship_sparse(self):
+        """Refused at /fl/task, before the client trains for half an hour."""
+        server.CLIENT_CODEC = "sparse"
+        self.assertIsNone(server._delta_codec_gate(_ReqSparse()))
+        resp = server._delta_codec_gate(_Req())
+        self.assertIsNotNone(resp)
+        self.assertEqual(resp.status_code, 426)
+        self.assertEqual(resp.headers["X-Required-Codec"], "sparse")
+        self.assertEqual(json.loads(resp.body)["reason"], "sparse_delta_required")
+        # one constant rolls it back to accepting dense again
+        server.CLIENT_CODEC = "off"
+        self.assertIsNone(server._delta_codec_gate(_Req()))
 
     def test_sparse_index_out_of_range_is_rejected(self):
         idx = np.array([MODEL_SIZE], dtype=np.uint32)

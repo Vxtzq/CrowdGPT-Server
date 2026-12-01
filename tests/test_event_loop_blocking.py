@@ -55,8 +55,32 @@ class AsyncHandlerTest(unittest.TestCase):
                 self.assertEqual(_locks_taken(node) - ALLOWED.get(node.name, set()), set(), node.name)
 
     def test_heavy_handlers_hand_off_to_a_worker_thread(self):
-        for name in ("submit_init", "submit_finalize", "object_put", "register", "auth_login"):
+        for name in ("submit_init", "submit_finalize"):
+            self.assertTrue(_calls(_function(name), "_run_upload"), name)
+        for name in ("object_put", "register", "auth_login"):
             self.assertTrue(_calls(_function(name), "run_in_threadpool"), name)
+
+    def test_delta_uploads_never_use_the_request_pool(self):
+        """A 1.3 GB decode on the shared pool starves every heartbeat queued behind it.
+
+        `_run_upload` dispatches to a dedicated ThreadPoolExecutor sized to the disk
+        concurrency the coordinator allows, so waiting for an upload slot costs a queue entry
+        instead of a held request-pool thread.
+        """
+        for name in ("submit_delta", "submit_init", "submit_finalize"):
+            self.assertFalse(_calls(_function(name), "run_in_threadpool"), name)
+
+    def test_weight_streams_do_not_pin_a_request_thread(self):
+        """`iterate_in_threadpool` holds one thread for the whole 1.3 GB response.
+
+        The stream is an async generator that yields through the bulk lane, so the thread is
+        released between 8 MB chunks and 100 concurrent downloads cannot exhaust the pool.
+        """
+        self.assertTrue(_calls(_function("_stream_task_weights"), "_run_bulk"))
+        gen = [n for n in ast.walk(_function("_stream_task_weights"))
+               if isinstance(n, ast.AsyncFunctionDef)]
+        self.assertTrue(gen, "the stream generator must be async")
+        self.assertTrue(_calls(gen[0], "_run_bulk"))
 
     def test_client_key_lookup_takes_no_lock(self):
         # get_client_key runs in the country middleware on the event loop for every request.

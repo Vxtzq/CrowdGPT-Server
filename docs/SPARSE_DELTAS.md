@@ -1,0 +1,111 @@
+# Sparse deltas end to end
+
+A dense bf16 delta for this model is `657,787,392 × 2 = 1.26 GB`, and the coordinator used to
+write it **twice** per submission: once as a dense temp expansion of the incoming `SPK1` block,
+then again as the stored delta. At 100 clients that is **367 GB of in-flight disk per round**
+against a 150 GB budget, so the deployment could not run — not "ran slowly", could not run.
+
+This is the change that makes it fit. Measured on this machine by
+`tools/sparse_budget.py` (real upload → store → aggregate path, small model, real arithmetic
+for the production numbers):
+
+| | before | after |
+|---|---|---|
+| bytes on disk per delta (2% of coords) | 2.5 GB | **87 MB** |
+| 100 clients in flight | 367 GB | **8.5 GB** |
+| headroom in 150 GB | −217 GB | **+141 GB** |
+| heartbeat latency while 24 uploads are in flight | 1442 ms | **4.8 ms** |
+| weight update vs the dense path | — | **bit-identical** (`max|Δ| = 0.0`) |
+
+## The wire format is unchanged
+
+`SPK1` already existed on the client (`crowd_sparse.py`) and was already understood by
+`krum_stream.py`. Nothing about the bytes on the wire changed; only what the coordinator does
+with them.
+
+```
+<u32 meta_len><meta json><SPK1 block><u32 eng_count><u32 idx…><bf16 rows…>
+                              ^^^^^^^^^^  12 B header: magic, entry count, flat length
+                                          then count × (uint32 index + bf16 value)
+```
+
+`meta.baseBytes` declares the block length, which is why the engram tail is found after the
+entries rather than after `model_size × 2`. A dense delta leaves the field unset and keeps the
+old arithmetic exactly.
+
+## What the coordinator does now
+
+1. **Stores the block verbatim** (`process_decompressed_payload`). One write, no temp
+   expansion, no second copy. `delta_norm` comes from the entry list, not from a dense scan.
+2. **Canonicalises once, on write** — sort by index, sum repeats. Ascending is what the
+   cross-check's `searchsorted` needs, and summing repeats means the stored vector equals what
+   `index_add_` will apply. Without that, a peer could ship one coordinate *k* times and pass a
+   norm cap computed from the entry list while writing *k*× the value.
+3. **Never merges a sparse pool.** `_merge_pool_deltas_locked` reads deltas densely, so merging
+   four sparse peers would need ~10 GB of RAM to produce a file larger than its inputs. The
+   pool's deltas are applied separately with their token weights, which is the same weighted
+   mean: `eff = pool_w × weight` over weights that already sum to 1.
+4. **Recomputes the norm exactly** (`_compute_norm_server`), segment-summing repeats. The old
+   version always read `model_size × 2` bytes, which for a sparse block walks into the engram
+   tail or hits EOF and returns `0.0` — i.e. it rejected every sparse delta at aggregation.
+5. **Cross-checks sparsely, exactly.** `‖a−b‖² = ‖a‖² + ‖b‖² − 2⟨a,b⟩` with the inner product
+   taken over the union of two ascending index arrays. Mathematically identical to the dense
+   computation, so the geometric gate keeps its meaning and its thresholds need no retuning.
+   A cohort that does not fit the RAM budget raises `Unmeasurable` and is accepted on token
+   weights — a coordinator that cannot measure must not discard on a distance it never computed.
+6. **Asks for the right memory.** The aggregation guard used to demand 1.5 GB unconditionally
+   and *silently skip the update* when it could not get it ("Round advances WITHOUT model
+   update"). A sparse batch needs a buffer for one 8 MB block, so it asks for 0.4 GB.
+
+## Thread lanes
+
+One pool for everything is why a 100-client deployment locks up with an idle CPU: a volunteer
+parsing a delta holds a worker for minutes, and a heartbeat queues behind it.
+
+| lane | what | size |
+|---|---|---|
+| control plane | `/fl/task`, `/fl/heartbeat`, `/fl/round_status`, `/api/*` | anyio pool, `CROWDGPT_REQUEST_THREADS` (24) |
+| upload | decompress → parse → store a delta (`_run_upload`) | `ThreadPoolExecutor`, `MAX_CONCURRENT_UPLOADS` |
+| bulk | weight-stream chunk encoding (`_run_bulk`) | `ThreadPoolExecutor`, 8 |
+
+Two more, both on the submit path with 100 peers:
+
+* the weight stream is an **async** generator yielding 8 MB chunks through the bulk lane — a
+  sync generator is driven by `iterate_in_threadpool`, which pins one request thread for the
+  whole 1.3 GB response;
+* `update_and_save_status` (which rewrites `users.json`, `leaderboard.json` and the public log)
+  no longer runs per submission under a global lock. A submission marks the state dirty and one
+  thread writes at most every 2 s, so submission latency stops scaling with `users.json`.
+
+## Rolling it out
+
+**Order matters: server first, then clients, or clients are refused.**
+
+`CLIENT_CODEC = "sparse"` (module constant in `server.py`) makes the coordinator require sparse:
+
+* `/fl/task` returns **426 `sparse_delta_required`** to a client that does not send
+  `X-Client-Delta-Codec: sparse` — refused *before* it trains for half an hour and uploads a
+  gigabyte that would be thrown away;
+* `/fl/submit` returns the same 426 if a dense delta reaches it anyway (a script, or a client
+  that ignored the task payload). Nothing dense ever enters a pool.
+
+The updated `client.py` sends the header unconditionally and takes the codec from the task
+payload (`crossCheck.targetDeltaCodec`, `targetSparseFrac`), so a fleet converges without
+`CROWDGPT_DELTA_CODEC` being set on every machine. A local `CROWDGPT_DELTA_CODEC` still wins —
+the person running a box with a poor uplink is the one who knows.
+
+**Rollback:** set `CLIENT_CODEC = "off"`. Dense is accepted again immediately and no client
+change is needed; the sparse path stays in place for whoever still sends it.
+
+`/fl/round_status` reports `requiredDeltaCodec` and `sparseFrac`, so the current expectation is
+visible without the shell.
+
+## What is measured, and what is not
+
+Measured here: the real upload/store/aggregate path against the dense equivalent (bit-identical
+weights), the disk arithmetic at 657.8 M parameters, and heartbeat latency under 24 concurrent
+uploads.
+
+Not measured here: 100 real GPUs, real upload bandwidth, and the aggregation wall-clock at full
+model size. Those need the deployment. `tools/sparse_budget.py` prints the numbers it can prove
+and fails loudly on any of them.
