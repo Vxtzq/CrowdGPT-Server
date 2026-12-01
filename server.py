@@ -304,14 +304,20 @@ AGG_CHECKPOINT_EVERY = 10
 CROWDGPT_GATE_FALLBACK = "accept"
 
 # ---- what the clients should ship -------------------------------------------------
-# Announced in every task payload (`crossCheck.targetDeltaCodec`), so a 100-volunteer fleet
-# does not each need CROWDGPT_DELTA_CODEC set on the machine.  This is the difference between
-# fitting and not fitting: a dense bf16 delta is 1.26 GB, and the server used to write it twice
-# (2.5 GB per submission).  At 2% of coordinates the same delta is ~79 MB, written once.
-# A client whose own env sets CROWDGPT_DELTA_CODEC keeps that value — the operator of a box
-# with a poor uplink is the one who knows.  "off" makes the fleet ship dense again.
+# Announced in every task payload (`crossCheck.targetDeltaCodec`, `targetSparseFrac`), so a
+# fleet of volunteers does not each need CROWDGPT_DELTA_CODEC set on the machine. A dense bf16
+# delta is 1.26 GB; at this density the same delta is ~48 MB, written once.
+#
+# 0.03125 = 1/32 is the density SparseLoCo actually measures, not a round number we picked.
+# arXiv 2508.15706 Table 1 (512M, R=8, H=15) sweeps dyadic densities and the result is NOT
+# monotone: 0.78% (1/128) gives loss 2.79 -- *worse* than dense DiLoCo's 2.76 -- while 3.12%
+# (1/32) gives 2.70, better than dense, for 17.21 MB against 512.40 MB. Anything between those
+# two (2%, say) was never evaluated, so the documented operating point is the one to ship.
+#
+# A client whose own env sets CROWDGPT_DELTA_CODEC keeps its value; "off" makes the fleet ship
+# dense again.
 CLIENT_CODEC = "sparse"
-CLIENT_SPARSE_FRAC = 0.02
+CLIENT_SPARSE_FRAC = 0.03125
 
 # ============ MODEL ============
 MODEL_CONFIG = {
