@@ -155,6 +155,7 @@ from solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_round_modules,
                         check_round_paradigms, gate_state, select_by_objective,
                         summarise, verdict_by_replay)
 from public_log import PUB   # public event log + loss history
+from password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer, mailbox, recovery_page
 
 # ============ CONFIGURATION ============
 PORT = 5006
@@ -1346,10 +1347,21 @@ users_lock = threading.Lock()
 PUB.resolver = lambda uid: (users_db["users"].get(uid) or {}).get("username")
 stats_lock = threading.Lock()
 
-# ── Per-IP auth rate limiting (registration + login) ──
+# ── Per-IP auth rate limiting ──
 _register_attempts: Dict[str, list] = {}
 _login_attempts: Dict[str, list] = {}
+_reset_requests: Dict[str, list] = {}
+_reset_attempts: Dict[str, list] = {}
 _auth_rate_lock = threading.Lock()
+
+try:
+    _reset_mailer = ResetMailer.from_env(os.environ)
+except ValueError:
+    _reset_mailer = None
+    log.warning("Password recovery disabled: check CROWDGPT_PUBLIC_URL and CROWDGPT_SMTP_* settings")
+# Mail delivery must neither occupy the coordinator's request workers nor queue without bound.
+_reset_mail_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="crowd-reset-mail")
+_reset_mail_slots = threading.BoundedSemaphore(4)
 
 def _rate_limit_auth(ip: str, bucket: dict, max_per_window: int, window_s: int) -> bool:
     """Sliding-window per-IP limiter. Returns True if the request is allowed."""
@@ -3474,7 +3486,11 @@ def status_writer_loop():
 def emergency_save():
     # Registered from startup() only: an import (tests, tools) must never overwrite real state with defaults.
     log.info("🛑 Shutting down, saving final state...")
-    try: save_global_state(); save_model_weights(); save_engram_weights(); save_users_db(); save_dataset_state()
+    try:
+        save_global_state(); save_model_weights(); save_engram_weights()
+        with users_lock:
+            save_users_db()
+        save_dataset_state()
     except Exception as e: log.error(f"emergency_save: {e}")
     try: update_and_save_status(push_hf=False)
     except Exception: pass
@@ -3744,7 +3760,7 @@ def _cleanup_tick():
     now = time.time(); now_ms = int(now * 1000)
     # prune auth rate-limit buckets so memory stays bounded
     with _auth_rate_lock:
-        for bucket in (_register_attempts, _login_attempts):
+        for bucket in (_register_attempts, _login_attempts, _reset_requests, _reset_attempts):
             for k in list(bucket.keys()):
                 bucket[k] = [t for t in bucket[k] if now - t < 3600]
                 if not bucket[k]:
@@ -5786,14 +5802,164 @@ def _login_user(data: dict):
     username = data.get("username", "").strip(); password = data.get("password", "")
     with users_lock:
         user = next((u for u in users_db["users"].values() if u["username_lower"] == username.lower()), None)
-    if not user: raise HTTPException(401, "Invalid credentials")
-    if _is_user_banned(user["uuid"]): raise HTTPException(403, "Account suspended")
-    if not secrets.compare_digest(hash_password(password, user["salt"]), user["password_hash"]):
+        if not user: raise HTTPException(401, "Invalid credentials")
+        user_uuid = user["uuid"]
+        if _is_user_banned(user_uuid): raise HTTPException(403, "Account suspended")
+        salt, password_hash = user["salt"], user["password_hash"]
+    if not secrets.compare_digest(hash_password(password, salt), password_hash):
         raise HTTPException(401, "Invalid credentials")
     with users_lock:
-        token = generate_token(); users_db["tokens"][token] = user["uuid"]; save_users_db()
+        # A reset may have changed the credentials while PBKDF2 ran outside the lock.
+        user = users_db["users"].get(user_uuid)
+        if not user or (user["salt"], user["password_hash"]) != (salt, password_hash):
+            raise HTTPException(401, "Invalid credentials")
+        if _is_user_banned(user_uuid): raise HTTPException(403, "Account suspended")
+        token = generate_token(); users_db["tokens"][token] = user_uuid; save_users_db()
         log.info(f"✅ Login {username}")
-    return {"token": token, "uuid": user["uuid"], "username": user["username"]}
+    return {"token": token, "uuid": user_uuid, "username": user["username"]}
+
+
+def _save_recovery_change(user_uuid, user, *, tokens=None):
+    """Commit the updated credentials and sessions together, with users_lock held."""
+    global users_db
+    updated = {**users_db, "users": {**users_db["users"], user_uuid: user}}
+    if tokens is not None:
+        updated["tokens"] = tokens
+    _write_json_atomic(USERS_DB_FILE, updated)
+    users_db = updated
+
+
+def _live_reset(user):
+    reset = user.get("password_reset")
+    return reset if reset and reset["expires_at"] > time.time() else None
+
+
+def _deliver_reset_link(mailer, email):
+    with users_lock:
+        matches = [(uid, user) for uid, user in users_db["users"].items()
+                   if str(user.get("email", "")).lower() == email]
+        if len(matches) != 1:
+            return
+        uid, user = matches[0]
+        if _is_user_banned(uid) or _live_reset(user):
+            return
+        recipient = mailbox(user.get("email"))
+        if recipient is None:
+            return
+        token = generate_token()
+        reset = {"digest": hashlib.sha256(token.encode("ascii")).hexdigest(),
+                 "expires_at": time.time() + RESET_SECONDS}
+        _save_recovery_change(uid, {**user, "password_reset": reset})
+    try:
+        mailer.send(recipient, token)
+    except (OSError, ValueError) as exc:
+        # SMTP exceptions may contain the destination address. Log only the error type.
+        log.warning("Password reset mail failed (%s)", type(exc).__name__)
+        with users_lock:
+            current = users_db["users"].get(uid)
+            if current and current.get("password_reset") == reset:
+                updated = dict(current)
+                del updated["password_reset"]
+                _save_recovery_change(uid, updated)
+
+
+def _finish_reset_mail(future):
+    _reset_mail_slots.release()
+    if not future.cancelled() and (error := future.exception()) is not None:
+        log.error("Password reset job failed (%s)", type(error).__name__)
+
+
+async def _read_recovery_json(request: Request):
+    content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(415, "Expected application/json")
+    body = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 4096:
+                raise HTTPException(413, "Request body too large")
+            body.extend(chunk)
+    except ClientDisconnect:
+        raise HTTPException(499, "Client disconnected") from None
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        raise HTTPException(400, "Invalid JSON") from None
+    if not isinstance(data, dict):
+        raise HTTPException(400, "Expected a JSON object")
+    return data
+
+
+@app.get(RESET_PATH, response_class=HTMLResponse)
+def auth_recovery_page():
+    return recovery_page(_reset_mailer is not None)
+
+
+@app.post("/auth/forgot-password", status_code=202)
+async def auth_forgot_password(request: Request):
+    if _reset_mailer is None:
+        raise HTTPException(503, "Password recovery is unavailable")
+    if not _rate_limit_auth(get_client_ip(request), _reset_requests, 5, 3600):
+        raise HTTPException(429, "Too many recovery requests; try again later")
+    data = await _read_recovery_json(request)
+    email = data.get("email")
+    if not isinstance(email, str) or mailbox(email.strip()) is None:
+        raise HTTPException(400, "Invalid email address")
+    # Queue the same work before any account lookup, so mail and disk I/O do not affect the response.
+    if not _reset_mail_slots.acquire(blocking=False):
+        raise HTTPException(503, "Password recovery is busy; try again shortly")
+    try:
+        future = _reset_mail_executor.submit(_deliver_reset_link, _reset_mailer, email.strip().lower())
+    except RuntimeError:
+        _reset_mail_slots.release()
+        raise HTTPException(503, "Password recovery is unavailable") from None
+    future.add_done_callback(_finish_reset_mail)
+    return {"status": "accepted"}
+
+
+def _confirm_password_reset(token, password):
+    digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+    now = time.time()
+    with users_lock:
+        uid = next((uid for uid, user in users_db["users"].items()
+                    if (reset := user.get("password_reset")) and reset["expires_at"] > now
+                    and secrets.compare_digest(reset["digest"], digest)), None)
+        if uid is None or _is_user_banned(uid):
+            raise HTTPException(400, "Invalid or expired reset link")
+    salt = secrets.token_hex(16)
+    try:
+        password_hash = hash_password(password, salt)
+    except UnicodeEncodeError:
+        raise HTTPException(400, "Invalid password") from None
+    with users_lock:
+        user = users_db["users"].get(uid)
+        reset = _live_reset(user) if user else None
+        if not reset or not secrets.compare_digest(reset["digest"], digest) or _is_user_banned(uid):
+            raise HTTPException(400, "Invalid or expired reset link")
+        updated = {**user, "salt": salt, "password_hash": password_hash}
+        del updated["password_reset"]
+        tokens = {value: owner for value, owner in users_db["tokens"].items() if owner != uid}
+        try:
+            _save_recovery_change(uid, updated, tokens=tokens)
+        except OSError:
+            log.error("Could not save password reset")
+            raise HTTPException(503, "Could not save new password; try again") from None
+    return {"status": "reset"}
+
+
+@app.post(RESET_PATH)
+async def auth_reset_password(request: Request):
+    if _reset_mailer is None:
+        raise HTTPException(503, "Password recovery is unavailable")
+    if not _rate_limit_auth(get_client_ip(request), _reset_attempts, 10, 900):
+        raise HTTPException(429, "Too many recovery attempts; try again later")
+    data = await _read_recovery_json(request)
+    token, password = data.get("token"), data.get("password")
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        raise HTTPException(400, "Invalid or expired reset link")
+    if not isinstance(password, str) or not 6 <= len(password) <= 128:
+        raise HTTPException(400, "Password must be 6-128 characters")
+    return await run_in_threadpool(_confirm_password_reset, token, password)
 
 @app.get("/auth/me")
 def auth_me(request: Request):

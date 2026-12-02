@@ -126,6 +126,7 @@ Routes used by the client:
 | `GET /fl/round_status` | Current round, timing and pool counts |
 | `POST /fl/submit/init`, `/chunk`, `/finalize` | Chunked delta upload |
 | `POST /auth/register`, `/auth/login`, `GET /auth/me` | Accounts |
+| `GET /auth/reset-password`, `POST /auth/forgot-password`, `POST /auth/reset-password` | [Password recovery](docs/DEPLOYMENT.md#password-recovery) |
 | `GET /api/stats`, `/api/leaderboard`, `/api/model_info` | Public stats |
 
 Routes under `/api/admin/` require the admin secret.
