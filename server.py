@@ -2781,6 +2781,28 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                  f"(backend={hw_sig[0]}, autocast={hw_sig[2]}, optim={hw_sig[3]})")
         return new_pool
 
+def _pool_subchunk_bytes(target_steps) -> int:
+    """How many bytes of its chunk a pool should actually read.
+
+    The client pins ONE slice of the chunk file and re-samples it for every micro-step. That
+    pinning is what makes a cohort cross-check comparable — same bytes, same batch seed, so the
+    two deltas can be compared — but the slice has to cover the pool's token budget, or the pool
+    re-reads a small window while claiming a large token count.
+
+    10 MiB (the old constant) is 2 619 392 tokens, i.e. 639 micro-steps at bs=2 x 2048. Pacing
+    is VRAM-scaled and reaches 1110 steps, so the big cards were looping over the same slice
+    1.7x. A chunk file is ~382 MiB, so there is room for the whole budget.
+
+    Only ever grows: shrinking the slice below 10 MiB would cut the number of distinct windows a
+    small pool can draw from, which is the sampling quality of the delta.
+    """
+    steps = max(1, int(target_steps or CROSS_CHECK["TARGET_LOCAL_STEPS"]))
+    bs = max(1, int(CROSS_CHECK.get("TARGET_BATCH_SIZE") or 1))
+    need = steps * bs * DATASET_CONFIG["tokensPerSample"] * DATASET_CONFIG["tokenBytes"]
+    floor = DATASET_CONFIG["subChunkMB"] * 1024 * 1024
+    return max(floor, min(need, 48 * 1024 * 1024))
+
+
 def _build_task_payload(pool: dict, client_key: str) -> dict:
     metadata = {
         "taskId": pool["task_id"], "globalStep": global_step,
@@ -2788,7 +2810,8 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
         "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS, "modelConfig": MODEL_CONFIG,
         "weightFormat": "bf16",
         "datasetConfig": {"repoId": DATASET_CONFIG["repoId"], "chunkIdx": pool["chunk_idx"],
-            "totalChunks": dataset_info["totalChunks"], "subChunkSize": DATASET_CONFIG["subChunkMB"] * 1024 * 1024,
+            "totalChunks": dataset_info["totalChunks"],
+            "subChunkSize": _pool_subchunk_bytes(pool.get("target_steps")),
             "epoch": data_position["epoch"], "tokensPerSample": DATASET_CONFIG["tokensPerSample"],
             "tokenBytes": DATASET_CONFIG["tokenBytes"]},
         "shardConfig": {"shardId": pool["pool_id"], "slot": pool["clients"].index(client_key),

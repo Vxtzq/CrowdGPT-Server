@@ -148,6 +148,34 @@ class SilentMemberTest(unittest.TestCase):
         self.assertEqual(pool["status"], "training")
 
 
+class SubchunkSizingTest(unittest.TestCase):
+    """The slice a pool reads must cover its own token budget."""
+
+    def test_the_floor_is_the_old_10mib(self):
+        # 500 steps (TARGET_LOCAL_STEPS) x bs2 needs ~8 MiB, below the floor.
+        self.assertEqual(server._pool_subchunk_bytes(500),
+                         server.DATASET_CONFIG["subChunkMB"] * 1024 * 1024)
+
+    def test_a_big_pool_gets_a_slice_that_covers_its_steps(self):
+        # 1110 steps x bs2 x 2049 tokens x 4 B = 18.2 MB -- the case that used to loop.
+        got = server._pool_subchunk_bytes(1110)
+        self.assertGreater(got, 10 * 1024 * 1024)
+        self.assertGreaterEqual(got, 1110 * 2 * server.DATASET_CONFIG["tokensPerSample"]
+                                * server.DATASET_CONFIG["tokenBytes"])
+
+    def test_it_never_shrinks_below_the_floor(self):
+        self.assertGreaterEqual(server._pool_subchunk_bytes(1),
+                                server.DATASET_CONFIG["subChunkMB"] * 1024 * 1024)
+
+    def test_it_is_capped(self):
+        self.assertEqual(server._pool_subchunk_bytes(10 ** 6), 48 * 1024 * 1024)
+
+    def test_a_missing_budget_falls_back_to_the_global_target(self):
+        a = server._pool_subchunk_bytes(None)
+        b = server._pool_subchunk_bytes(server.CROSS_CHECK["TARGET_LOCAL_STEPS"])
+        self.assertEqual(a, b)
+
+
 class RoundBoundaryTest(unittest.TestCase):
     """Online mode: the round boundary must not destroy work in flight."""
 
