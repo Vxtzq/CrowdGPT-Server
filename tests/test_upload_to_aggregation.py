@@ -79,7 +79,8 @@ class UploadToAggregationTest(unittest.TestCase):
             "MODEL_SIZE", "ENG_NUM_BUCKETS", "global_weights", "global_engram_weights",
             "global_step", "get_current_user", "handle_checkpoints", "load_model_weights",
             "load_engram_weights", "round_state", "db", "pools", "task_tickets",
-            "client_hardware", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC")}
+            "client_hardware", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
+            "DENSE_DELTA_POLICY")}
         self._cfg = dict(server.MODEL_CONFIG)
         self._cc = dict(server.CROSS_CHECK)
         self._fl = dict(server.FL_CONFIG)
@@ -309,8 +310,9 @@ class UploadToAggregationTest(unittest.TestCase):
         os.remove(dpath)
 
     def test_a_dense_delta_is_refused_when_the_deployment_requires_sparse(self):
-        """The point of the gate: 2.5 GB of disk per submission does not fit 100 clients."""
+        """Strict mode: 2.5 GB of disk per submission does not fit 100 clients on 150 GB."""
         server.CLIENT_CODEC = "sparse"
+        server.DENSE_DELTA_POLICY = "reject"
         with self.assertRaises(server.HTTPException) as cm:
             self._submit([0.5] * MODEL_SIZE)
         self.assertEqual(cm.exception.status_code, 426)
@@ -318,9 +320,45 @@ class UploadToAggregationTest(unittest.TestCase):
         self.assertEqual(cm.exception.detail["requires"]["deltaCodec"], "sparse")
         self.assertNotIn(CLIENT_KEY, server.pools["p1"]["deltas"])
 
-    def test_the_task_gate_turns_away_a_client_that_cannot_ship_sparse(self):
-        """Refused at /fl/task, before the client trains for half an hour."""
+    def test_a_dense_delta_is_accepted_and_marked_deprecated_by_default(self):
+        """Deprecated mode: the peer's training cycle is not discarded for the transport."""
+        self.assertEqual(server.DENSE_DELTA_POLICY, "deprecated")
         server.CLIENT_CODEC = "sparse"
+        server.CLIENT_SPARSE_FRAC = 0.5          # 4 of 8 coordinates, so the assertion is legible
+        vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
+        resp = self._submit(vec)
+        self.assertNotIn("error", str(resp).lower(), resp)
+        path = server.pools["p1"]["deltas"][CLIENT_KEY]
+        md = server._delta_metadata(path)
+        self.assertEqual(md["deprecated"], "dense")
+        # Stripped to the SAME density the sparse path uses, and stored as a sparse block: a
+        # full bf16 delta's norm is ~sqrt(1/frac) larger, which would bias the pool mean.
+        df = server.open_delta(path, MODEL_SIZE)
+        self.assertEqual(df.base_codec, "sparse")
+        self.assertEqual(md["baseCount"], 4)
+        idx, vals = server._parse_sparse_block(
+            open(path, "rb").read()[df.base_offset:df.base_offset + df.base_bytes], MODEL_SIZE)
+        self.assertEqual(idx.tolist(), [4, 5, 6, 7])      # the four largest magnitudes
+        # The norm the aggregator will recompute is the one recorded (it rejects >25% drift).
+        actual = server._compute_norm_server(path, MODEL_SIZE)
+        self.assertGreater(actual, 0.0)
+        self.assertAlmostEqual(actual / md["delta_norm"], 1.0, delta=0.02)
+        os.remove(path)
+
+    def test_the_strip_density_is_configured_not_a_hardcoded_percentage(self):
+        """CLIENT_SPARSE_FRAC is the SparseLoCo operating point (1/32), not an invented 2%."""
+        self.assertAlmostEqual(server.CLIENT_SPARSE_FRAC, 1.0 / 32.0)
+        server.CLIENT_CODEC = "sparse"
+        server.CLIENT_SPARSE_FRAC = 0.25
+        self._submit([0.05 * (i + 1) for i in range(MODEL_SIZE)])
+        path = server.pools["p1"]["deltas"][CLIENT_KEY]
+        self.assertEqual(server._delta_metadata(path)["baseCount"], 2)
+        os.remove(path)
+
+    def test_the_task_gate_turns_away_a_client_that_cannot_ship_sparse(self):
+        """Strict mode refuses at /fl/task, before the client trains for half an hour."""
+        server.CLIENT_CODEC = "sparse"
+        server.DENSE_DELTA_POLICY = "reject"
         self.assertIsNone(server._delta_codec_gate(_ReqSparse()))
         resp = server._delta_codec_gate(_Req())
         self.assertIsNotNone(resp)
@@ -330,6 +368,13 @@ class UploadToAggregationTest(unittest.TestCase):
         # one constant rolls it back to accepting dense again
         server.CLIENT_CODEC = "off"
         self.assertIsNone(server._delta_codec_gate(_Req()))
+
+    def test_the_task_gate_lets_everyone_through_in_deprecated_mode(self):
+        """Deprecated mode: refusing at /fl/task would lock out a peer that can still work."""
+        server.CLIENT_CODEC = "sparse"
+        server.DENSE_DELTA_POLICY = "deprecated"
+        self.assertIsNone(server._delta_codec_gate(_Req()))      # no sparse header at all
+        self.assertIsNone(server._delta_codec_gate(_ReqSparse()))
 
     def test_sparse_index_out_of_range_is_rejected(self):
         idx = np.array([MODEL_SIZE], dtype=np.uint32)

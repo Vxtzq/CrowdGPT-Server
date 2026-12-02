@@ -290,6 +290,40 @@ CROWDGPT_OUTER_MOMENTUM = 0.0
 TARGET_TOKENS_PER_ROUND = 200_000_000
 _ROUND_TOKENS = {"est": float(TARGET_TOKENS_PER_ROUND), "seen": 0}
 
+# `est` is measured, not guessed: every round end replaces it with that round's real token
+# count.  It used to live only in memory, so a restart dropped it back to the 200 M default —
+# and since an online update is weighted `tokens / est`, that divided every pool weight by the
+# ratio between the default and the truth.  Measured on 2026-12-02: a pool weighed 0.5416 at
+# step 73 (est ≈ 7.5 M), the process restarted at 16:40, and the next updates weighed 0.0063,
+# 0.0030, 0.0145 — with `moved=` collapsing from +0.3531% to +0.0000% of ‖W‖ for the same
+# deltas.  Persist it, so a restart does not silently cut the learning rate ~26x.
+_ROUND_TOKENS_FILE = CHECKPOINT_DIR / "round_tokens.json"
+
+
+def _load_round_tokens():
+    try:
+        j = json.loads(_ROUND_TOKENS_FILE.read_text(encoding="utf-8"))
+        est = float(j.get("est") or 0)
+        if est > 0:
+            _ROUND_TOKENS["est"] = est
+            log.info(f"💾 per-pool token scale restored: est={est:,.0f} "
+                     f"(instead of the {TARGET_TOKENS_PER_ROUND:,} default)")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning(f"⚠️ round_tokens.json unreadable ({e}); using the default scale")
+
+
+def _save_round_tokens():
+    if _ROUND_TOKENS_FILE is None: return
+    try:
+        tmp = _ROUND_TOKENS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"est": _ROUND_TOKENS["est"], "seen": _ROUND_TOKENS["seen"]}),
+                       encoding="utf-8")
+        os.replace(tmp, _ROUND_TOKENS_FILE)
+    except Exception as e:
+        log.warning(f"⚠️ could not persist round_tokens.json: {e}")
+
 # How many online updates a client's ticket may lag behind before it is refused.  Without
 # this, advancing global_step per update invalidates every in-flight ticket and the whole
 # fleet gets 403 "base_weights_changed".
@@ -318,6 +352,19 @@ CROWDGPT_GATE_FALLBACK = "accept"
 # dense again.
 CLIENT_CODEC = "sparse"
 CLIENT_SPARSE_FRAC = 0.03125
+
+# What the coordinator does with a delta that arrives DENSE while it is asking for sparse.
+#
+#   "reject"     answer 426. Right for a 100-client deployment on a 150 GB disk, and what the
+#                2026-12-01 rollout did. Measured cost over 24 h: 176 refusals across 8 peers,
+#                one of them retrying for twelve hours — every one of those was a full training
+#                cycle discarded, and it is what left pools sitting at 1/2 and 1/3. The disk
+#                budget it was protecting is not real here: 5.2 TB free.
+#   "deprecated" accept it, aggregate it exactly like any other delta, and mark it deprecated:
+#                recorded in the delta metadata, counted, published, logged. The peer's work
+#                counts and the upgrade stays a nudge instead of a veto.
+DENSE_DELTA_POLICY = "deprecated"
+if DENSE_DELTA_POLICY not in ("reject", "deprecated"): DENSE_DELTA_POLICY = "deprecated"
 
 # ============ MODEL ============
 MODEL_CONFIG = {
@@ -627,6 +674,58 @@ def _encode_sparse_block(idx: torch.Tensor, vals: torch.Tensor, model_size: int)
     v = vals.detach().to("cpu", torch.bfloat16).view(torch.int16).numpy().astype(np.uint16)
     return (SPARSE_MAGIC + struct.pack('<II', int(i.size), int(model_size))
             + i.tobytes() + v.tobytes())
+
+
+def _dense_delta_to_spk1(path: str, model_size: int, frac: float):
+    """Reduce a stored bf16 dense delta to the top `frac` of its coordinates.
+
+    A peer that cannot ship sparse still gets its work counted, but the delta must arrive at
+    the same density as the sparse path or the pool mean is biased: the L2 norm of a full
+    bf16 delta is ~sqrt(1/frac) ≈ 5.7x that of a top-1/32 truncation, so a duo of one dense
+    and one sparse peer would silently weight the dense one 5.7x, and any distance-based check
+    comparing them is comparing two different scales.  Stripping restores that: every stored
+    delta is a top-k at `CLIENT_SPARSE_FRAC`, whatever the client could send.
+
+    Selection is on |value| and exactly `ceil(frac * model_size)` entries are kept — the same
+    `Q(Top-k(e))` the client would have applied.  It is done on the bf16 BIT PATTERN: bf16 is
+    sign-magnitude, so ordering the low 15 bits as an integer orders |x| exactly, which keeps
+    the whole pass in uint16 (1.26 GB) instead of a 2.6 GB fp32 copy.
+
+    NOTE there is no error feedback here: the client owns that state.  A dense peer therefore
+    loses the coordinates it did not keep, once per round, which is strictly better than the
+    delta being refused, and worse than the same peer shipping sparse.
+
+    Returns ``(indices, values)`` ascending and unique, or None when the buffer cannot be
+    allocated — the caller then keeps the dense delta instead of losing it.
+    """
+    k = max(1, int(math.ceil(frac * model_size)))
+    if k >= model_size: return None
+    need_gb = (model_size * 5 + k * 8) / (1024 ** 3)
+    if not _mem_guard(need_gb, "dense delta -> top-k"):
+        return None
+    try:
+        # Threshold pass on a working copy: `partition` reorders its input in place, so it must
+        # not run on the array whose positions we are about to read back.
+        mag = np.fromfile(path, dtype=np.uint16)
+        if mag.size != model_size:
+            log.warning(f"dense->top-k: {path} has {mag.size} values, expected {model_size}")
+            return None
+        mag &= np.uint16(0x7FFF)            # sign-magnitude: this orders |x| exactly
+        probe = mag.copy()
+        probe.partition(probe.size - k)      # in place, on the throwaway copy
+        thr = probe[probe.size - k]
+        del probe
+        keep = np.flatnonzero(mag >= thr)    # `mag` is still in original order → ascending
+        del mag
+        if keep.size > k: keep = keep[:k]    # ties at the threshold: keep exactly k
+        # Second read for the sign bits: the magnitude array above is masked, the values are not.
+        bits = np.fromfile(path, dtype=np.uint16)
+        idx = torch.from_numpy(keep.astype(np.int64))
+        vals = torch.from_numpy(bits[keep].copy()).view(torch.bfloat16).to(torch.float32)
+        return idx, vals
+    except Exception as e:
+        log.warning(f"⚠️ dense->top-k failed ({e}); keeping the dense delta")
+        return None
 
 
 def _canonical_sparse(idx: torch.Tensor, vals: torch.Tensor):
@@ -1173,14 +1272,20 @@ if CROSS_CHECK["TARGET_OPTIMIZER"] not in ("adamw_fp32", "adamw8bit", "any"):
 
 # ============ MATCHMAKING CONFIG ============
 MATCHMAKING = {
-    # Two peers is the default cohort: a round finishes twice as fast as a trio on
-    # a small pool, and the objective gate still has a second opinion to compare.
-    # A peer that has been waiting past STARVED_ADMIT_S may take one extra seat
-    # ("rescue seat") so a straggler joins a pair instead of waiting forever.
+    # A pool is a DUO.  The rescue seat made it a trio whenever anybody was starved, and a
+    # trio needs 3/3 deltas before it can complete: measured on 2026-12-02 with 22 clients,
+    # 4 of the 6 training pools were trios and none of them completed, while every
+    # submission landed as "1/3" or "2/3".  A third client only has a job when the two
+    # members DISAGREE (arbitration), never as an up-front seat.
     "POOL_SIZE":         _env_int("CROWDGPT_POOL_SIZE", 2),
-    "POOL_OVERFLOW_MAX": _env_int("CROWDGPT_POOL_OVERFLOW_MAX", 1),
+    "POOL_OVERFLOW_MAX": _env_int("CROWDGPT_POOL_OVERFLOW_MAX", 0),
     "STARVED_ADMIT_S":   _env_int("CROWDGPT_STARVED_ADMIT_S", 600),
+    # POOL_TIMEOUT_S is the *ticket* TTL and stays longer than a round on purpose: a CPU peer
+    # legitimately needs hours, and shortening it here would answer its upload with 403
+    # ticket_expired.  POOL_COMPLETE_S is the separate completion deadline: a duo must
+    # resolve inside its round instead of waiting for a member that will never deliver.
     "POOL_TIMEOUT_S":    _env_int("CROWDGPT_POOL_TIMEOUT_S", 4 * 60 * 60),
+    "POOL_COMPLETE_S":   _env_int("CROWDGPT_POOL_COMPLETE_S", 75 * 60),
     "FORMING_TIMEOUT_S": _env_int("CROWDGPT_FORMING_TIMEOUT_S", 30 * 60),
     "HW_BS_TOLERANCE":   _env_float("CROWDGPT_HW_BS_TOLERANCE", 1.0),
     # v2.2: solo BF16 pools dissolve after BF16_SOLO_DISSOLVE_S.
@@ -1828,18 +1933,78 @@ def _version_gate(request: Request):
                     status_code=426, media_type="application/json", headers={"X-Status": "update"})
 
 # ============ DELTA CODEC GATE ============
-def _delta_codec_gate(request: Request):
-    """Refuse a client that cannot ship the codec this deployment now needs.
+# Peers that advertised `X-Client-Delta-Codec: sparse` and then uploaded a DENSE delta.
+#
+# The header is a build-time capability (`CODEC_CAPABILITY`), not the codec the client actually
+# used: when `crowd_sparse` is missing or too old next to client.py, `_effective_codec()` falls
+# back to dense while the header keeps claiming sparse.  Such a peer passes this gate, trains
+# for twenty minutes, uploads 1.26 GB and is refused — measured on the 2026-12-01/02 log as 176
+# refusals across 8 peers, one of them retrying for twelve hours straight, and none of it visible
+# outside a log.warning in a 117k-line file.  Remembering the peer turns that into a two-second
+# refusal and, more importantly, keeps it out of a pool where it holds a seat it cannot fill
+# (that is what left pools sitting at 1/2 and 1/3 until the round watchdog discarded them).
+_DENSE_LIARS: Dict[str, float] = {}
+_DENSE_LIAR_TTL_S = 6 * 3600     # one retry window per peer, so a fixed client recovers by itself
+# The writers run on the event loop (routes) while /fl/round_status reads from the threadpool,
+# and iterating a dict another thread is resizing raises RuntimeError — which would turn the
+# endpoint every client polls into a 500.  One lock, three tiny helpers.
+_DENSE_LIARS_LOCK = threading.Lock()
 
-    A dense delta is 1.26 GB and used to be written twice; at 100 clients that is 367 GB per
-    round of in-flight disk against a 150 GB budget.  So a client that has not updated is told
-    at `/fl/task` time, before it spends half an hour training and twenty minutes uploading
-    1.3 GB that would be thrown away.  Set `CLIENT_CODEC = "off"` to accept dense again.
+
+def _mark_dense_liar(client_key: str) -> bool:
+    """Record a peer that advertised sparse and uploaded dense. True if it is newly recorded."""
+    now = time.time()
+    with _DENSE_LIARS_LOCK:
+        if len(_DENSE_LIARS) > 512:      # expired entries are read-filtered, so drop them here
+            for k in [k for k, t in _DENSE_LIARS.items() if now - t >= _DENSE_LIAR_TTL_S]:
+                _DENSE_LIARS.pop(k, None)
+        new = client_key not in _DENSE_LIARS
+        _DENSE_LIARS[client_key] = now
+    return new
+
+
+def _dense_liar_age(client_key: str) -> Optional[float]:
+    with _DENSE_LIARS_LOCK:
+        t = _DENSE_LIARS.get(client_key)
+    return None if t is None else time.time() - t
+
+
+def _dense_liars_snapshot(ttl_s: float) -> Dict[str, float]:
+    now = time.time()
+    with _DENSE_LIARS_LOCK:
+        return {k: now - t for k, t in _DENSE_LIARS.items() if now - t < ttl_s}
+
+
+def _delta_codec_gate(request: Request):
+    """Refuse a client that cannot ship the codec this deployment *requires*.
+
+    Only active under `DENSE_DELTA_POLICY == "reject"`.  With "deprecated" nothing is refused
+    here: a peer that falls back to dense is allowed to train, and its delta is accepted and
+    marked deprecated at submit time.  Refusing at task time was the cheaper half of the
+    strict mode (it spent no GPU), but it still turned an upgrade into a lockout — and a
+    locked-out peer is indistinguishable from a dead one in every other number this server
+    reports.
     """
-    if CLIENT_CODEC != "sparse": return None
+    if CLIENT_CODEC != "sparse" or DENSE_DELTA_POLICY != "reject": return None
+    try: client_key = get_client_key(request)
+    except Exception: client_key = ""
+    lied_at = _dense_liar_age(client_key) if client_key else None
+    if lied_at is not None and lied_at < _DENSE_LIAR_TTL_S:
+        log.info(f"🚫 refusing {client_key}: advertises sparse but uploaded a dense delta "
+                 f"{int(lied_at / 60)} min ago")
+        return Response(content=json.dumps({
+            "status": "update_required",
+            "reason": "codec_header_lies",
+            "detail": ("Your client sends X-Client-Delta-Codec: sparse but uploads a DENSE delta, "
+                       "which means crowd_sparse.py next to client.py is missing or from an older "
+                       "release. Reinstall both files from the same release."),
+            "requires": {"deltaCodec": "sparse", "sparseFrac": CLIENT_SPARSE_FRAC}}).encode(),
+            status_code=426, media_type="application/json",
+            headers={"X-Status": "update", "X-Required-Codec": "sparse"})
     got = str(request.headers.get("X-Client-Delta-Codec") or "").strip().lower()
     if got == "sparse": return None
-    log.info(f"🚫 refusing a client without sparse support (X-Client-Delta-Codec={got or 'absent'})")
+    log.info(f"🚫 refusing {client_key or 'a client'} without sparse support "
+             f"(X-Client-Delta-Codec={got or 'absent'})")
     return Response(content=json.dumps({
         "status": "update_required",
         "reason": "sparse_delta_required",
@@ -2280,6 +2445,11 @@ POWER = {
 }
 POWER_POOL_ID = "power_solo"
 
+# Weight of a delta that had no partner to be checked against — a duo whose other member
+# never delivered. Half of a verified duo, where each member's token weight is ~0.5 of the
+# pool, so an unverified delta can never outweigh work that was actually cross-checked.
+UNVERIFIED_POOL_WEIGHT = min(1.0, max(0.05, _env_float("CROWDGPT_UNVERIFIED_POOL_WEIGHT", 0.5)))
+
 def _is_power_client(client_key: str) -> bool:
     uid = _user_id_from_key(client_key)
     if not uid: return False
@@ -2691,7 +2861,7 @@ def _maybe_complete_pool(pool: dict) -> bool:
     if pool["status"] != "training": return False
     n = len(pool["deltas"])
     age = time.time() - pool.get("activated_at", time.time())
-    timed_out = age > MATCHMAKING["POOL_TIMEOUT_S"]
+    timed_out = age > MATCHMAKING["POOL_COMPLETE_S"]
     if n >= len(pool["clients"]):
         pool["status"] = "completing"; return True
     if timed_out and n >= 1:
@@ -2707,6 +2877,14 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
         return _run_power_solo_check(pool)
     # ── Mandatory: need 2+ deltas ──
     if len(client_paths) < 2:
+        if CROWDGPT_AGG_MODE == "online" and len(client_paths) == 1:
+            # A duo whose partner never delivered has nothing to cross-check against. Throwing
+            # the surviving delta away is what discarded most of every round. It is applied at
+            # UNVERIFIED_POOL_WEIGHT so an unverified delta can never outweigh a checked duo
+            # (where each member's token weight is ~0.5 of the pool).
+            log.warning(f"⚠️ Pool {pool_id}: 1 delta, no partner to verify against — "
+                        f"applying UNVERIFIED at weight {UNVERIFIED_POOL_WEIGHT:.2f}")
+            return [(client_paths[0][1], UNVERIFIED_POOL_WEIGHT)]
         log.warning(f"🚫 Pool {pool_id}: {len(client_paths)} delta(s) — cross-check MANDATORY, DISCARDING all")
         for _, p in client_paths:
             try: os.remove(p)
@@ -3112,9 +3290,37 @@ def _pool_cleanup_tick():
                     _persist_pool_removed(pid)
 
             elif pool["status"] == "training":
+                # A member that stopped polling will never deliver, so counting it in the
+                # completion target makes that target unreachable.  Until now the target was
+                # then only resolved by POOL_TIMEOUT_S (4h) — longer than a round — so the
+                # round watchdog force-completed the pool with one delta and the cross-check
+                # discarded it.  Evicting the ghost lets the duo complete on what it has.
+                alive = [c for c in pool["clients"]
+                         if now - active_clients.get(c, 0) < FL_CONFIG["IP_TIMEOUT_S"]]
+                silent = [c for c in pool["clients"]
+                          if c not in alive and c not in pool["deltas"]]
+                if silent:
+                    log.info(f"👻 Pool {pid}: evicting {len(silent)} member(s) that stopped "
+                             f"polling: {[c[:32] for c in silent]}")
+                    pool["clients"] = [c for c in pool["clients"] if c not in silent]
+                    for c in silent:
+                        if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
+                    n_deltas = len(pool["deltas"])
+                    if not pool["clients"] and n_deltas == 0:
+                        # Every member left and nobody submitted: nothing can ever complete this
+                        # pool, so it must not sit in `training` (and in trainingPools) until the
+                        # 75-minute deadline. Measured on 2026-12-02: two such zombies, aged 40
+                        # and 61 minutes.
+                        log.info(f"🧹 Pool {pid}: every member stopped polling and nothing was "
+                                 f"submitted — releasing the pool")
+                        pools.pop(pid, None)
+                        _persist_pool_removed(pid)
+                        continue
+                    if n_deltas >= 1 and n_deltas >= len(pool["clients"]):
+                        pool["status"] = "completing"; to_spawn.append(pool); continue
                 age = now - pool.get("activated_at", now)
                 n_deltas = len(pool["deltas"])
-                if age > MATCHMAKING["POOL_TIMEOUT_S"]:
+                if age > MATCHMAKING["POOL_COMPLETE_S"]:
                     if n_deltas >= 1 and _maybe_complete_pool(pool): to_spawn.append(pool)
                     else:
                         log.warning(f"🧹 Timed-out training pool {pid} (age={age:.0f}s, deltas={n_deltas}) — releasing {len(pool['clients'])} client(s)")
@@ -3795,6 +4001,27 @@ def _bg_hf_upload_and_status():
     try: update_and_save_status(push_hf=True)
     except Exception as e: log.error(f"❌ BG status update error: {e}")
 
+def _carry_pools_across_round(next_round: int) -> int:
+    """Online mode: keep every open pool and re-stamp it into the round that starts now.
+
+    A pool in online mode is an independent update that applies itself when it completes, so
+    the round boundary has nothing to force and nothing to destroy.  Re-stamping matters
+    because two checks are keyed on the round number: `_matchmake`'s `same_round` test (which
+    would abandon the pool and remap its clients) and the submit path's `stale_round` refusal
+    (which would answer 200/duplicate and silently drop the delta).  `_task_alive_for` is the
+    third, and it is what tells the client at heartbeat time that its task is gone.
+
+    Caller holds neither lock; this takes `pool_lock`.  Returns how many pools were carried.
+    """
+    with pool_lock:
+        for pool in pools.values():
+            pool["round"] = next_round
+            tid = pool.get("task_id")
+            if tid and tid in db["tasks"]:
+                db["tasks"][tid]["round"] = next_round
+        return len(pools)
+
+
 def round_watchdog():
     while True:
         try:
@@ -3830,20 +4057,27 @@ def round_watchdog():
             if should_end_round:
                 try:
                     to_force = []
-                    with pool_lock:
-                        for pool in pools.values():
-                            if pool["status"] == "training" and len(pool["deltas"]) >= 1:
-                                pool["status"] = "completing"; to_force.append(pool)
-                        for pid in list(pools.keys()):
-                            pool = pools[pid]
-                            should_drop = (pool["status"] == "forming" or (pool["status"] == "training" and len(pool["deltas"]) == 0))
-                            if should_drop:
-                                for p in pool.get("deltas", {}).values():
-                                    try: os.remove(p)
-                                    except Exception: pass
-                                for c in pool["clients"]:
-                                    if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
-                                pools.pop(pid, None)
+                    if CROWDGPT_AGG_MODE == "online":
+                        # Measured on 2026-12-02 at 16:50: the old wipe destroyed 11 of 14
+                        # training pools, with ~20 clients' work in flight.
+                        _kept = _carry_pools_across_round(round_state["current_round"] + 1)
+                        log.info(f"🔗 Round boundary: keeping {_kept} pool(s) alive (online mode), "
+                                 f"re-stamped to round {round_state['current_round'] + 1}")
+                    else:
+                        with pool_lock:
+                            for pool in pools.values():
+                                if pool["status"] == "training" and len(pool["deltas"]) >= 1:
+                                    pool["status"] = "completing"; to_force.append(pool)
+                            for pid in list(pools.keys()):
+                                pool = pools[pid]
+                                should_drop = (pool["status"] == "forming" or (pool["status"] == "training" and len(pool["deltas"]) == 0))
+                                if should_drop:
+                                    for p in pool.get("deltas", {}).values():
+                                        try: os.remove(p)
+                                        except Exception: pass
+                                    for c in pool["clients"]:
+                                        if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
+                                    pools.pop(pid, None)
                     for p in to_force:
                         log.info(f"⏱️ Force-completing pool {p['pool_id']} ({len(p['deltas'])}/{len(p['clients'])} deltas)")
                         _complete_pool_sync(p)
@@ -3873,6 +4107,7 @@ def round_watchdog():
                         if _ROUND_TOKENS["seen"] > 0:
                             _ROUND_TOKENS["est"] = float(_ROUND_TOKENS["seen"])
                         _ROUND_TOKENS["seen"] = 0
+                        _save_round_tokens()
                         if success or loss_rejected:
                             current_data_shard["consumed"] = True
                             if data_position.get("permutation"):
@@ -3950,7 +4185,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             _q = _check_submission_quota(client_key, client_ip)
             if _q:
                 log.warning(f"🚫 {client_key} over quota ({_q}); delta discarded")
-                return _duplicate_response(_q)
+                return _duplicate_response(_q, client_key)
             fmt = body.get("weightFormat", "bf16")
             if fmt not in ("bf16", "fp16", "fp8", "fp32"):
                 raise HTTPException(status_code=400, detail=f"Unsupported format: {fmt}")
@@ -3965,16 +4200,31 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             if delta_codec not in ("off", "sparse") or base_codec not in ("dense", "sparse"):
                 # Rejected before any norm check so an unreadable codec is never mistaken for a huge delta.
                 raise HTTPException(status_code=400, detail=f"Unsupported delta codec: {delta_codec}/{base_codec}")
+            dense_deprecated = False
             if CLIENT_CODEC == "sparse" and base_codec != "sparse":
-                # Authoritative refusal: /fl/task already tells an un-updated client this is
-                # coming, so a dense delta arriving here means a script or a client that ignored
-                # it. Refusing after the upload wastes only this one; accepting it silently
-                # means 2.5 GB of disk per submission and no way to fit 100 clients.
-                log.warning(f"🚫 {client_key}: dense delta refused (this deployment requires sparse)")
-                raise HTTPException(status_code=426, detail={
-                    "reason": "sparse_delta_required",
-                    "detail": "dense deltas are refused: update client.py (deltaCodec=sparse, baseCodec=sparse)",
-                    "requires": {"deltaCodec": "sparse", "sparseFrac": CLIENT_SPARSE_FRAC}})
+                if DENSE_DELTA_POLICY == "reject":
+                    # Authoritative refusal: /fl/task already tells an un-updated client this is
+                    # coming, so a dense delta arriving here means a client whose header lies (it
+                    # advertises sparse, crowd_sparse fell back to dense) or a script that ignored
+                    # it. Refusing after the upload wastes only this one; accepting it silently
+                    # means 2.5 GB of disk per submission and no way to fit 100 clients.
+                    log.warning(f"🚫 {client_key}: dense delta refused (this deployment requires sparse)")
+                    if _mark_dense_liar(client_key):
+                        PUB.event("dense_refused", user=PUB.who(client_key),
+                                  note="advertises sparse, uploaded dense — now refused at /fl/task")
+                    raise HTTPException(status_code=426, detail={
+                        "reason": "sparse_delta_required",
+                        "detail": "dense deltas are refused: update client.py (deltaCodec=sparse, baseCodec=sparse)",
+                        "requires": {"deltaCodec": "sparse", "sparseFrac": CLIENT_SPARSE_FRAC}})
+                # DEPRECATED, ACCEPTED.  The delta goes through the plain dense path — decode,
+                # norm, clamp, store, scatter — which is the same arithmetic a sparse block
+                # reaches through `index_add_`, so the aggregate is not approximated.
+                dense_deprecated = True
+                if _mark_dense_liar(client_key):
+                    PUB.event("dense_deprecated", user=PUB.who(client_key),
+                              note="accepted and aggregated; the client still ships dense")
+                log.warning(f"⚠️ {client_key}: DENSE delta accepted (deprecated) — crowd_sparse.py "
+                            f"next to this client.py is missing or from an older release")
             sparse_idx = sparse_vals = None
             sparse_block: Optional[bytes] = None
             temp_delta_path = None
@@ -4030,6 +4280,30 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                     ban_subnet(client_ip, "submitted NaN/Inf delta")
                     raise HTTPException(status_code=400, detail="Invalid delta (NaN/Inf)")
                 delta_norm = math.sqrt(norm_sq)
+            # Norm of what the client actually sent. Stripping below lowers `delta_norm`, and the
+            # anti-abuse tripwire must still see the untruncated magnitude it was written against.
+            submitted_norm = delta_norm
+            if dense_deprecated and CLIENT_SPARSE_FRAC > 0:
+                # Strip the dense delta to the sparse path's density before storing it, so every
+                # delta in a pool carries the same scale (a full bf16 vector's norm is ~5.7x a
+                # top-1/32 one, which would weight a dense peer 5.7x in the pool mean). It also
+                # keeps 1.26 GB off the disk. Only bf16 can be stripped here: the temp file is
+                # in the client's own format, and every real dense upload is bf16.
+                stripped = (None if fmt != "bf16"
+                            else _dense_delta_to_spk1(temp_delta_path, MODEL_SIZE, CLIENT_SPARSE_FRAC))
+                if stripped is not None:
+                    sparse_idx, sparse_vals = stripped
+                    sparse_block = _encode_sparse_block(sparse_idx, sparse_vals, MODEL_SIZE)
+                    delta_norm = float(sparse_vals.norm().item())
+                    try: os.unlink(temp_delta_path)
+                    except Exception: pass
+                    temp_delta_path = None
+                    log.info(f"📉 {client_key}: dense delta stripped to top-"
+                             f"{CLIENT_SPARSE_FRAC:.5f} → {sparse_idx.numel():,} entries, "
+                             f"‖δ‖={delta_norm:.2f}, {len(sparse_block) / 2**20:.1f} MB")
+                else:
+                    log.warning(f"⚠️ {client_key}: dense delta kept dense (fmt={fmt}, "
+                                f"strip unavailable) — the pool mean will mix scales")
             engram_indices = None; engram_values = None
             if has_engram and engram_sparse_count > 0:
                 idx_bytes_len = engram_sparse_count * 4
@@ -4064,7 +4338,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             if task_meta is None: raise HTTPException(status_code=404, detail="Task expired")
             if task_meta.get("round") != round_state["current_round"]:
                 log.info(f"🚫 {client_key}: stale submission — task round {task_meta.get('round')}, current round {round_state['current_round']}")
-                return _duplicate_response("stale_round")
+                return _duplicate_response("stale_round", client_key)
             cc_used = bool(body.get("crossCheckUsed", False))
             cc_actual_seed = body.get("actualSeed")
             cc_actual_steps = body.get("actualSteps")
@@ -4172,9 +4446,9 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 raise HTTPException(status_code=400, detail={"reason": "implausible_loss"})
             max_allowed = compute_max_allowed_norm(local_steps, rank)
             abs_max = max(FL_CONFIG["DELTA_NORM_ABSOLUTE_MAX"], max_allowed * 3)
-            if delta_norm > abs_max:
-                ban_subnet(client_ip, f"delta norm {delta_norm:.0f} > {abs_max:.0f}")
-                raise HTTPException(status_code=400, detail=f"Delta too large ({delta_norm:.2f})")
+            if submitted_norm > abs_max:
+                ban_subnet(client_ip, f"delta norm {submitted_norm:.0f} > {abs_max:.0f}")
+                raise HTTPException(status_code=400, detail=f"Delta too large ({submitted_norm:.2f})")
             ts = int(time.time() * 1000)
             safe_key = client_key.replace(":", "_").replace(".", "_")
             final_delta_path = str(DELTA_TEMP_DIR / f"delta_{safe_key}_{ts}.bin")
@@ -4192,6 +4466,12 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                     "soloSplit": cc_solo_split} if cc_solo_module is not None else {}),
                 "paradigm": cc_paradigm, "dilocoInner": cc_diloco_inner,
                 "expected_optimizer": _norm_opt(task_meta.get("targetOptimizer")),   # ← add this
+                # A dense delta is aggregated like any other; this only records that it came in
+                # on the deprecated transport, and how much of it survived the strip, so the log
+                # and the round record can show it without re-reading the whole file.
+                # `baseCodec` is set below by the sparse writer when the strip succeeded.
+                **({"deprecated": "dense", "submittedNorm": round(submitted_norm, 4)}
+                   if dense_deprecated else {}),
             }
             if sparse_block is not None:
                 # The header is fully known at this point (norm, tokens, steps), so a sparse
@@ -4248,16 +4528,16 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             with pool_lock:
                 if round_state.get("is_aggregating", False):
                     log.warning(f"🚫 {client_key}: round ended during upload; discarding")
-                    return _duplicate_response("round_ended_during_upload")
+                    return _duplicate_response("round_ended_during_upload", client_key)
                 _q = _check_submission_quota(client_key, client_ip)
                 if _q:
                     log.warning(f"🚫 {client_key} over quota ({_q}); discarded")
-                    return _duplicate_response(_q)
+                    return _duplicate_response(_q, client_key)
                 pool_id = task_meta.get("poolId")
                 pool = pools.get(pool_id) if pool_id else None
                 if not pool or pool["status"] != "training":
                     log.warning(f"🚫 {client_key}: pool {pool_id} missing/not training")
-                    return _duplicate_response("pool_gone")
+                    return _duplicate_response("pool_gone", client_key)
 
                 # NEW: the submitter must be one of the clients the server
                 # itself placed in this pool. Closes the "fill remaining
@@ -4265,11 +4545,11 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 # past submit_init via a stale uploadId or direct /fl/submit.
                 if client_key not in pool["clients"]:
                     log.warning(f"🚫 {client_key}: not a member of pool {pool_id} — rejecting submission")
-                    return _duplicate_response("not_pool_member")
+                    return _duplicate_response("not_pool_member", client_key)
 
                 if client_key in pool["deltas"]:
                     log.warning(f"🚫 {client_key}: already submitted to {pool_id}")
-                    return _duplicate_response("already_submitted")
+                    return _duplicate_response("already_submitted", client_key)
                 _count_submission(client_key, client_ip, task_id)
                 pool["deltas"][client_key] = final_delta_path
                 _persist_submission(pool, client_key, final_delta_path, delta_metadata,
@@ -4367,7 +4647,24 @@ def _count_submission(client_key: str, client_ip: str, task_id: Optional[str]):
     if t and t.get("taskId") == task_id:
         task_tickets.pop(client_key, None)
         _persist_ticket_consumed(client_key, task_id)
-def _duplicate_response(reason: str) -> dict:
+def _duplicate_response(reason: str, client_key: str = "") -> dict:
+    """A refusal that answers HTTP 200 {"status": "success"} — the peer believes it worked.
+
+    That is deliberate (the client must not retry a delta the coordinator will never take),
+    but it made these drops invisible: `not_pool_member`, `pool_gone`, `stale_round` and the
+    quota limits left no trace anywhere.  They are counted in the same ledger as the HTTP
+    refusals, so /fl/round_status shows work that was silently thrown away.
+    """
+    if client_key:
+        try:
+            with _REFUSED_LOCK:
+                key = f"duplicate|{reason}"
+                n = _REFUSED.get(key, 0) + 1
+                _REFUSED[key] = n
+            if n == 1 or n % 25 == 0:
+                PUB.event("duplicate", reason=reason, n=n, user=PUB.who(client_key))
+        except Exception:
+            pass
     return {"status": "success", "duplicate": True, "reason": reason, "globalStep": global_step,
             "normalized": False, "round": round_state["current_round"], "loss": None, "savedPath": None}
 def _issue_ticket(client_key: str, task_id: str):
@@ -4917,7 +5214,12 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             pre_norm_sq += torch.sum(chunk * chunk).item()
             del chunk
         pre_norm = math.sqrt(pre_norm_sq)
-        global_weights.mul_(1.0 - lr * wd)
+        # WEIGHT_DECAY is 0.00 on this deployment, and mul_(1.0) is still a full pass over
+        # 657.8 M fp32 parameters: 2.45 GiB read + 2.45 GiB written, per aggregation, to
+        # multiply by one. Measured at 8 s median per aggregation, that no-op is ~40% of the
+        # fixed cost, and the fixed cost is what the sparse codec cannot shrink.
+        if wd > 0:
+            global_weights.mul_(1.0 - lr * wd)
     engram_accumulator = {}
     row_lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
     total_applied = 0; total_tokens = 0; clipped_count = 0; rejected_count = 0
@@ -5093,6 +5395,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     # update actually moved. 0.3%/round over 3h is what v1.5 was doing; the LR is the knob.
     drel = ((norm - pre_norm) / pre_norm) if pre_norm > 0 else 0.0
     _ROUND_TOKENS["seen"] += total_tokens
+    _save_round_tokens()      # so a restart resumes the measured scale, not the 200 M default
     log.info(f"✅ SGD step {global_step}: applied {total_applied}, rejected {rejected_count}, "
              f"tokens={total_tokens:,}, norm={norm:.2f}, moved={drel * 100:+.4f}% of ||W||, "
              f"lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
@@ -5125,6 +5428,56 @@ async def _measure_control_plane(request: Request, call_next):
         try: CONTROL_PLANE["bytesOut"] += int(response.headers.get("content-length") or 0)
         except ValueError: pass
         CONTROL_PLANE["round"] = round_state["current_round"]
+    return response
+
+# ---- refusal ledger ----------------------------------------------------------------
+# A refused submission is the most expensive failure this system has: the peer has already
+# spent its local steps and its upload, and the pool it belonged to loses a member.  Until
+# now the only trace was a log.warning inside a file dominated by per-poll chatter, so a peer
+# that uploaded dense deltas for twelve hours looked exactly like a peer that never tried —
+# 176 lost training cycles with nothing in /api/public_log or /fl/round_status to show it.
+# Everything answering >= 400 under /fl/ is now counted and published, so one GET on
+# /fl/round_status is enough to diagnose the fleet.
+_REFUSED: Dict[str, int] = {}
+_REFUSED_LOCK = threading.Lock()
+
+
+def _refusal_detail(response) -> str:
+    """The machine-readable reason out of an error response body, if there is one."""
+    try:
+        body = getattr(response, "body", b"") or b""
+        if body[:1] != b"{": return ""
+        detail = json.loads(body).get("detail")
+        if isinstance(detail, dict):
+            detail = detail.get("reason") or detail.get("detail") or detail
+        return str(detail)[:90]
+    except Exception:
+        return ""
+
+
+@app.middleware("http")
+async def _count_refusals(request: Request, call_next):
+    response = await call_next(request)
+    if response.status_code < 400 or not request.url.path.startswith("/fl/"):
+        return response
+    try:
+        detail = _refusal_detail(response)
+        key = f"{request.url.path}|{response.status_code}|{detail}"
+        with _REFUSED_LOCK:
+            n = _REFUSED.get(key, 0) + 1
+            _REFUSED[key] = n
+            if len(_REFUSED) > 256:
+                # `detail` can carry client-controlled text (e.g. "Unsupported delta codec: X/Y"),
+                # so the key space is not bounded by us: prune the tail rather than grow forever.
+                for k in sorted(_REFUSED, key=_REFUSED.get)[:64]:
+                    _REFUSED.pop(k, None)
+        if n == 1 or n % 25 == 0:
+            PUB.event("refused", path=request.url.path, status=response.status_code,
+                      detail=detail or "?", n=n, client=PUB.who(get_client_key(request)),
+                      version=request.headers.get("X-Client-Version"),
+                      codec=request.headers.get("X-Client-Delta-Codec"))
+    except Exception:
+        pass
     return response
 
 @app.middleware("http")
@@ -5276,6 +5629,14 @@ def get_round_status(request: Request):
             "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
             "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
             "readyPools": len(ready_pools)}
+    # Why work is being dropped, without reading server.log.  `refusals` is every >=400 under
+    # /fl/ since start (path|status|reason -> count); `denseDeltas` is the peers that submitted
+    # a DENSE delta, with their age in seconds — accepted, but they are the ones to nudge.
+    with _REFUSED_LOCK:
+        refusals = dict(sorted(_REFUSED.items(), key=lambda kv: -kv[1])[:20])
+    dense_senders = sorted(_dense_liars_snapshot(_DENSE_LIAR_TTL_S).items(),
+                           key=lambda kv: kv[1])[:20]
+    dense_senders = [(k, int(age)) for k, age in dense_senders]
     return {"current_round": round_state["current_round"], "round_elapsed_hours": round_elapsed_hours,
         "max_round_hours": client_max_round, "round_duration_hours": round_state["round_duration_hours"],
         "clients_in_round": len(round_state["participating_clients"]),
@@ -5288,6 +5649,7 @@ def get_round_status(request: Request):
         "requiredDeltaCodec": CLIENT_CODEC, "sparseFrac": CLIENT_SPARSE_FRAC,
         "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
+        "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
         "objectiveGate": objective_gate_state(), "anchor": anchor_state_now()}
 
 @app.get("/fl/task")
@@ -5333,7 +5695,11 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     if _force_fp32_arch(hw.get("gpu") or ""):
         native_ac = hw["autocast"]
         hw["autocast"] = "fp32"
-        log.info(f"⚙️ {client_key}: forcing fp32 (gpu='{hw['gpu'] or '?'}', arch={_gpu_arch_class(hw['gpu'])}, was={native_ac})")
+        # Only when it actually changes something: a client that is already fp32 (MPS, CPU, a
+        # pre-degraded card) re-polls every few seconds, and logging "was=fp32" each time wrote
+        # 11 693 of the log's 27 207 forcing-fp32 lines, burying the refusals that matter.
+        if native_ac != "fp32":
+            log.info(f"⚙️ {client_key}: forcing fp32 (gpu='{hw['gpu'] or '?'}', arch={_gpu_arch_class(hw['gpu'])}, was={native_ac})")
     log.info(f"📡 /fl/task from {client_key} ({client_ip}) "
              f"backend={hw['backend']} bs={hw['bs']} vram={hw['vram_gb']:.1f}GB "
              f"autocast={hw['autocast']} optim={hw['optim']} "
@@ -6659,6 +7025,7 @@ async def startup():
     anyio.to_thread.current_default_thread_limiter().total_tokens = int(os.environ.get("CROWDGPT_REQUEST_THREADS", "24"))
     log.info(f"🔧 Request thread pool: {anyio.to_thread.current_default_thread_limiter().total_tokens}")
     load_dataset_state(); load_users_db(); load_global_state(); _load_loss_state()
+    _load_round_tokens()
     initialize_model()
     weights_ok = load_model_weights()
     engram_ok = load_engram_weights()
@@ -6711,7 +7078,17 @@ async def startup():
     log.info(f"🎲 Shuffle: {FL_CONFIG['SHUFFLE_CHUNKS']} | epoch={data_position['epoch']} | "
              f"pos={data_position['permutationPos']}/{len(data_position['permutation'])}")
     log.info(f"📦 Dataset: {dataset_info['totalChunks']} chunks")
-    log.info(f"👥 Matchmaking: pool_size={MATCHMAKING['POOL_SIZE']} pool_timeout={MATCHMAKING['POOL_TIMEOUT_S']}s")
+    log.info(f"🎚️ Delta codec: ask={CLIENT_CODEC} frac={CLIENT_SPARSE_FRAC}, "
+             f"dense={DENSE_DELTA_POLICY}")
+    if CLIENT_CODEC == "sparse" and DENSE_DELTA_POLICY == "deprecated":
+        log.warning(f"⚠️ Dense deltas are ACCEPTED (deprecated): one costs "
+                    f"{MODEL_SIZE * 2 / 2**30:.2f} GB on disk, twice transiently. A peer's "
+                    f"training cycle is not discarded for it; it is recorded in the delta "
+                    f"metadata and listed under denseDeltas in /fl/round_status.")
+    log.info(f"👥 Matchmaking: pool_size={MATCHMAKING['POOL_SIZE']} "
+             f"overflow={MATCHMAKING['POOL_OVERFLOW_MAX']} (duos only) "
+             f"ticket_ttl={MATCHMAKING['POOL_TIMEOUT_S']}s "
+             f"complete_by={MATCHMAKING['POOL_COMPLETE_S']}s")
     log.info(f"   → bf16 solo dissolve={MATCHMAKING['BF16_SOLO_DISSOLVE_S']}s, "
              f"fp32 solo dissolve={MATCHMAKING['FP32_SOLO_DISSOLVE_S']}s")
     log.info(f"🎯 Priority: FP32 pools > BF16 pools; FP32 accepts any, BF16 bf16-only")
