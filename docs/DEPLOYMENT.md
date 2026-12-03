@@ -102,6 +102,30 @@ back to them. The orchestrator needs one inbound HTTPS endpoint — a public IP
 behind a reverse proxy, a tunnel, or a private mesh. TLS is not built in;
 terminate it at Caddy/Nginx.
 
+## Password recovery
+
+Volunteers can open `/auth/reset-password` on their coordinator and request
+a link using the email address they registered with. Enable recovery with
+these environment variables in `.env` for Compose or in the service environment
+file for systemd.
+
+| Variable | Value |
+|---|---|
+| `CROWDGPT_PUBLIC_URL` | Public HTTPS base URL for recovery links |
+| `CROWDGPT_SMTP_HOST` | Outbound SMTP relay hostname |
+| `CROWDGPT_SMTP_PORT` | `587` by default for STARTTLS. Use `465` for implicit TLS. |
+| `CROWDGPT_SMTP_FROM` | Sender mailbox authorized by the relay |
+| `CROWDGPT_SMTP_USERNAME`, `CROWDGPT_SMTP_PASSWORD` | Set both for an authenticated relay |
+
+The coordinator verifies the relay's TLS certificate. Keep relay credentials
+in the deployment environment. Use a writable account-state directory so the
+coordinator can replace `users.json` atomically.
+
+Each account can have one outstanding link, valid for 30 minutes. The coordinator
+stores its digest in `users.json` so the link survives a restart. Completing the
+reset revokes that account's existing sessions. Users then sign in again with the
+new password. The recovery page shows its availability when opened.
+
 ## Admin authentication
 
 Every `/api/admin/*` endpoint (and `/api/checkpoints`) takes the secret set in
