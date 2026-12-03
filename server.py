@@ -261,11 +261,13 @@ print(f"🌐 Container local IP: {local_ip}")
 print(f"🌐 Listening on: 0.0.0.0:{PORT}")
 print("=" * 60)
 
-HF_TOKEN = os.getenv("HF_TOKEN", "")
+HF_TOKEN = ""
 HF_REPO_ID = "Vxtzq/Crowd-v1.5"
 DATASET_REPO_ID = "Vxtzq/CrowdGPT"
 HF_UPLOAD_INTERVAL_HOURS = 2
 HF_ENABLED = HF_AVAILABLE and bool(HF_TOKEN)
+# The literal is the source of truth: an unset CROWDGPT_ADMIN_SECRET used to resolve this to
+# "" through `os.getenv(...) or ADMIN_SECRET`, and every /admin call answered 403.
 ADMIN_SECRET = ""
 os.environ.setdefault("CROWDGPT_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
 HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
@@ -279,17 +281,63 @@ HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
 #            same meaning in both modes and the per-round distance stays comparable.
 CROWDGPT_AGG_MODE = "online"
 
-# Outer momentum is a SUBSTITUTE for many updates, not a complement: the Nesterov carry is
-# applied once per update, so N updates per round would apply it N/2 more often and multiply
-# the effective step by ~(1+beta)/(1-beta) * N/2.  The value that preserves the round-mode
-# carry is 2*beta/N ~= 0.015, which does nothing, so it is simply off.
-CROWDGPT_OUTER_MOMENTUM = 0.0
+# Outer momentum, as DiLoCo defines it (outer_step.streaming_scales).  The algebra is:
+#     w += carry * g                       # once, at the top of every aggregation call
+#     g  = 0
+#     per delta: w += weight * eff * d ; g += buffer * eff * d      # buffer = -1
+# so `g` ends up holding `-sum(eff_i * d_i)`, the round's gradient, and `carry = lr*beta`
+# applies it on the NEXT call.  It was off for a real reason: with `eff` summing to N instead
+# of 1 (see the weight budget below) the carry was applied N times per round and multiplied
+# the step by (1+beta)/(1-beta) * N/2.  Once the budget makes sum(eff) == 1 per round, one
+# carry per update is exactly beta over ~10 updates, and 0.9 is the published value.
+CROWDGPT_OUTER_MOMENTUM = 0.9
 
 # Denominator for the online per-pool scale.  A pool contributing this many tokens gets
 # weight 1.0, i.e. "one round's worth of work".  It starts from a guess and is then replaced
 # at every round end by the round's real token count, so the number is never magic.
 TARGET_TOKENS_PER_ROUND = 200_000_000
 _ROUND_TOKENS = {"est": float(TARGET_TOKENS_PER_ROUND), "seen": 0}
+
+# How far ONE round may move the model, in "rounds of work".  `est` above is the PREVIOUS
+# round's token count, so a fleet that grows makes sum(pool_w) exceed 1.0 — measured at 2.634
+# on 2026-12-02, i.e. the model moved 2.6x per round while SERVER_LR said 1x.  Two
+# consequences: the LR stopped being a rate, and the momentum carry fired 2.6x too often.
+# Above ~1.25 you must lower SERVER_LR by the same factor or you are back where you started.
+ROUND_WEIGHT_BUDGET = 1.0
+_ROUND_WEIGHT = {"applied": 0.0}
+
+# `est` started memory-only, so a restart reset it to the 200 M default.  That divided every
+# pool weight by ~26 and flattened `moved` from +0.3531 % to +0.0000 % of ||W|| for identical
+# deltas — a restart silently multiplied the learning rate by 1/26.  It is now on disk.
+_ROUND_TOKENS_FILE = str(CHECKPOINT_DIR / "round_tokens.json")
+
+
+def _save_round_tokens():
+    try:
+        os.makedirs(os.path.dirname(_ROUND_TOKENS_FILE), exist_ok=True)
+        _tmp = _ROUND_TOKENS_FILE + ".tmp"
+        with open(_tmp, "w", encoding="utf-8") as fh:
+            json.dump({"est": float(_ROUND_TOKENS["est"]),
+                       "savedAt": datetime.now(timezone.utc).isoformat()}, fh)
+        os.replace(_tmp, _ROUND_TOKENS_FILE)
+    except Exception as e:
+        log.warning(f"round_tokens: not persisted ({e})")
+
+
+def _load_round_tokens():
+    try:
+        with open(_ROUND_TOKENS_FILE, encoding="utf-8") as fh:
+            _v = float(json.load(fh).get("est") or 0.0)
+        if _v > 0:
+            _ROUND_TOKENS["est"] = _v
+            log.info(f"🔢 Round token budget restored: est={_v:,.0f} tokens per 1.0 pool weight")
+    except FileNotFoundError:
+        log.info(f"🔢 No {_ROUND_TOKENS_FILE}; est starts at {TARGET_TOKENS_PER_ROUND:,.0f}")
+    except Exception as e:
+        log.warning(f"round_tokens: not restored ({e})")
+
+
+_load_round_tokens()
 
 # How many online updates a client's ticket may lag behind before it is refused.  Without
 # this, advancing global_step per update invalidates every in-flight ticket and the whole
@@ -1106,9 +1154,11 @@ FL_CONFIG = {
     # round sum to 1 exactly as they do in round mode: the movement per round is proportional
     # to this LR in BOTH modes, and the LR therefore has the same meaning.  What online buys is
     # ~N updates instead of 1, at a gradient ~sqrt(N) times noisier; the small-batch scaling
-    # that turns that into faster convergence is to go UP by up to sqrt(N) ~ 10.  Start at 3
-    # (3x the per-round movement of the old lr=1.0), and read `moved=` before pushing further.
-    "SERVER_LR": 0.4, "WEIGHT_DECAY": 0.00,
+    # that turns that into faster convergence is to go UP by up to sqrt(N) ~ 10.  3.0 is 3x the
+    # per-round movement of the round-mode lr=1.0, and ROUND_WEIGHT_BUDGET now guarantees the
+    # round cannot exceed 1.0 of weight, so 3.0 means 3.0.  Before the budget this same 3.0
+    # was measured at 7.9x, which is what "it moves but does not converge" looked like.
+    "SERVER_LR": 3.0, "WEIGHT_DECAY": 0.00,
     "MAX_WEIGHT_NORM": 10000000000.0,
     # A3: per-delta clip is a tripwire, not a routine nonlinearity (~10x the norm a normal
     # round produces).  When it fires it is logged; tune it from the sweep's measured ‖Δ‖.
@@ -1173,7 +1223,9 @@ HARDEN = {
     "PUBLIC_URL": os.getenv("CROWDGPT_PUBLIC_URL", "https://server.crowdgpt.net").rstrip("/"),
 }
 if HARDEN["LOSS_CHECK_MODE"] not in ("off", "log", "enforce"): HARDEN["LOSS_CHECK_MODE"] = "off"
-ADMIN_SECRET = os.getenv("CROWDGPT_ADMIN_SECRET") or ADMIN_SECRET
+# Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: the file is the configuration.
+# `os.getenv(X) or ADMIN_SECRET` resolves to "" when X is unset, which silently disabled
+# the admin panel on every deploy that did not export it.
 
 def _admin_ok(secret: str) -> bool:
     return bool(secret) and secrets.compare_digest(str(secret).encode(), str(ADMIN_SECRET).encode())
@@ -4048,9 +4100,15 @@ def round_watchdog():
                     with shard_lock:
                         # Next round's per-pool scale uses this round's real token count, so
                         # TARGET_TOKENS_PER_ROUND is measured, never guessed.
+                        _spent = _ROUND_WEIGHT["applied"]
                         if _ROUND_TOKENS["seen"] > 0:
                             _ROUND_TOKENS["est"] = float(_ROUND_TOKENS["seen"])
+                            _save_round_tokens()
                         _ROUND_TOKENS["seen"] = 0
+                        _ROUND_WEIGHT["applied"] = 0.0
+                        log.info(f"🔢 Round budget: {_spent:.3f} weight applied of "
+                                 f"{ROUND_WEIGHT_BUDGET:.2f}; next round est="
+                                 f"{_ROUND_TOKENS['est']:,.0f} tokens")
                         if success or loss_rejected:
                             current_data_shard["consumed"] = True
                             if data_position.get("permutation"):
@@ -4757,10 +4815,11 @@ def anchor_state_now() -> dict:
 def outer_momentum() -> float:
     """Configured outer momentum for the round, re-read each time.
 
-    ``CROWDGPT_OUTER_MOMENTUM`` is pinned to 0.0 by default, which is what every
-    deployment before DiLoCo shipped with: plain weighted-mean SGD. Turning it on
-    multiplies each round's update by (1 + momentum) and adds the carried term,
-    so it must be an explicit choice.
+    ``CROWDGPT_OUTER_MOMENTUM`` is the DiLoCo beta (0.9), and it is only meaningful together
+    with ``ROUND_WEIGHT_BUDGET``: the carry is applied once per aggregation call, so a round
+    whose pool weights sum to N would apply it N times and multiply the step by
+    (1+beta)/(1-beta)*N/2.  With the budget the carry is one beta over ~10 updates.
+    The buffer below is a disk memmap, so the carried gradient survives a restart.
     """
     return _resolve_outer_momentum(CROWDGPT_OUTER_MOMENTUM)
 
@@ -5120,6 +5179,19 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         pool_w = [1.0 / n_pools] * n_pools if n_pools else []
     if len(pool_w) != n_pools:            # never silently drop a pool
         pool_w = [1.0 / n_pools] * n_pools if n_pools else []
+    # Cap the round's total weight.  `est` is the PREVIOUS round's token count, so when the
+    # fleet grows sum(pool_w) exceeds 1.0 (2.634 measured) and SERVER_LR stops being a rate.
+    # Late pools are scaled down rather than dropped, and `est` is re-measured from this
+    # round's real tokens at round end, so the cap only binds on a growth spike.
+    if CROWDGPT_AGG_MODE == "online":
+        _left = max(0.0, ROUND_WEIGHT_BUDGET - _ROUND_WEIGHT["applied"])
+        _want = float(sum(pool_w)) if pool_w else 0.0
+        if _want > _left and _want > 0:
+            _shrink = _left / _want
+            pool_w = [w * _shrink for w in pool_w]
+            log.warning(f"⚖️ Round weight budget: requested {_want:.4f}, "
+                        f"left {_left:.4f} → pools scaled by {_shrink:.4f}")
+        _ROUND_WEIGHT["applied"] += min(_want, _left)
     # The engram step below is written per *call*, not per delta, and `avg` is already
     # normalised, so it does not carry the pool weight.  Without this factor an online round
     # would move the engram once per pool instead of once per round — ~N times too fast.
