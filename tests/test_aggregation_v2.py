@@ -639,6 +639,60 @@ class AggregationV2Test(unittest.TestCase):
         server.INIT_MODE = "flat"
         self.assertAlmostEqual(server.expected_init_norm(real), 512.95, places=1)
 
+    def _set_online_budget(self, applied=0.0):
+        fixture = patch.multiple(
+            server,
+            CROWDGPT_AGG_MODE="online",
+            _ROUND_TOKENS={"est": 1_000_000.0, "seen": 0},
+            _ROUND_WEIGHT={"applied": applied},
+            ROUND_WEIGHT_BUDGET=1.0,
+        )
+        fixture.start()
+        self.addCleanup(fixture.stop)
+
+    def test_online_memory_skip_leaves_the_budget_for_the_next_pool(self):
+        self._set_online_budget()
+        skipped = write_delta(self.delta_path("skip"), [1.0] * MODEL_SIZE)
+        with patch.object(server, "_mem_guard", return_value=False):
+            server.apply_round_aggregation([self.pool("skip", [(skipped, 1.0)])])
+
+        self.assertEqual(server.global_step, 0)
+        self.assertEqual(float(server.global_weights.sum()), 0.0)
+        self.assertEqual(server._ROUND_WEIGHT["applied"], 0.0)
+        healthy = write_delta(self.delta_path("healthy"), [1.0] * MODEL_SIZE)
+        server.apply_round_aggregation([self.pool("healthy", [(healthy, 1.0)])])
+        self.assertEqual(server.global_step, 1)
+        self.assertTrue(torch.equal(server.global_weights, torch.ones(MODEL_SIZE)))
+        self.assertEqual(server._ROUND_WEIGHT["applied"], 1.0)
+
+    def test_online_successful_norm_rollback_preserves_previous_spend(self):
+        self._set_online_budget(applied=0.5)
+        server.global_weights.fill_(1.0)
+        saved = server.global_weights.clone()
+        proposal = write_delta(self.delta_path("over"), [3.0] * MODEL_SIZE)
+
+        def restore_base_weights():
+            server.global_weights.copy_(saved)
+            return True
+
+        with patch.multiple(server, load_model_weights=restore_base_weights,
+                            load_engram_weights=lambda: True):
+            server.apply_round_aggregation([self.pool("over", [(proposal, 1.0)])])
+        self.assertIsNotNone(self._last_event("aggregation_reverted"))
+        self.assertEqual(server.global_step, 0)
+        self.assertTrue(torch.equal(server.global_weights, saved))
+        self.assertEqual(server._ROUND_WEIGHT["applied"], 0.5)
+
+    def test_online_successful_pools_use_at_most_the_unit_budget(self):
+        self._set_online_budget()
+        for name, tokens in (("first", 750_000), ("clamped", 500_000), ("empty", 250_000)):
+            path = write_delta(self.delta_path(name), [1.0] * MODEL_SIZE, tokens=tokens)
+            server.apply_round_aggregation([self.pool(name, [(path, 1.0)])])
+        events = [event for name, event in self._events if name == "aggregation"]
+        self.assertEqual([event["poolWeights"] for event in events], [[0.75], [0.25], [0.0]])
+        self.assertTrue(torch.equal(server.global_weights, torch.ones(MODEL_SIZE)))
+        self.assertEqual(server._ROUND_WEIGHT["applied"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

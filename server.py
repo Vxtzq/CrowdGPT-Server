@@ -4097,7 +4097,7 @@ def round_watchdog():
                         if not success: log.warning("⚠️ Round ended with no completed pools")
                     else: log.warning("⚠️ Round ended with no completed pools")
                     ended_round_started_at = round_state["round_start_time"]
-                    with shard_lock:
+                    with _apply_lock, shard_lock:
                         # Next round's per-pool scale uses this round's real token count, so
                         # TARGET_TOKENS_PER_ROUND is measured, never guessed.
                         _spent = _ROUND_WEIGHT["applied"]
@@ -5183,6 +5183,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     # fleet grows sum(pool_w) exceeds 1.0 (2.634 measured) and SERVER_LR stops being a rate.
     # Late pools are scaled down rather than dropped, and `est` is re-measured from this
     # round's real tokens at round end, so the cap only binds on a growth spike.
+    weight_charge = 0.0
     if CROWDGPT_AGG_MODE == "online":
         _left = max(0.0, ROUND_WEIGHT_BUDGET - _ROUND_WEIGHT["applied"])
         _want = float(sum(pool_w)) if pool_w else 0.0
@@ -5191,7 +5192,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             pool_w = [w * _shrink for w in pool_w]
             log.warning(f"⚖️ Round weight budget: requested {_want:.4f}, "
                         f"left {_left:.4f} → pools scaled by {_shrink:.4f}")
-        _ROUND_WEIGHT["applied"] += min(_want, _left)
+        weight_charge = min(_want, _left)
     # The engram step below is written per *call*, not per delta, and `avg` is already
     # normalised, so it does not carry the pool weight.  Without this factor an online round
     # would move the engram once per pool instead of once per round — ~N times too fast.
@@ -5348,6 +5349,9 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 log.error(f"🚨🚨 AGGREGATION SANITY FAIL: norm {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f}). Reverting from disk, NOT advancing step.")
                 if not (load_model_weights() and load_engram_weights()):
                     log.error("🚨 Revert reload FAILED; in-memory weights still contain the discarded round")
+                    # A failed reload may have left the update in memory.
+                    if weight_charge:
+                        _ROUND_WEIGHT["applied"] += weight_charge
                 if grad_buf is not None:
                     # The round was discarded, so its gradient is not a real gradient:
                     # carrying it would push the next round with momentum from an
@@ -5389,6 +5393,8 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 anchored = False
         else:
             anchored = False
+        if weight_charge:
+            _ROUND_WEIGHT["applied"] += weight_charge
         with stats_lock: global_step += 1
         save_global_state()
     if anchored:
