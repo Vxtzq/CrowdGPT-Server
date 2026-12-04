@@ -1,6 +1,7 @@
 """Pool matching and reset state: who may share a pool, and what a reset must clear."""
 
 import ast
+import tempfile
 import threading
 import time
 import unittest
@@ -80,16 +81,21 @@ class StarvedWaiterTest(unittest.TestCase):
 
 class ResetClearsMomentumTest(unittest.TestCase):
     def test_reset_drops_outer_momentum(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        buffer = Path(scratch.name) / "outer_momentum.f32"
+        buffer.write_bytes(b"prior gradient")
         outer = {"grad": object(), "momentum": None, "rounds": 3}
         ns = _load(("_reset_weights_to_init",), {
             "build_init_weights": lambda: "init",
-            "torch": SimpleNamespace(randn=lambda n: _Scalable()),
+            "torch": SimpleNamespace(manual_seed=lambda seed: None, randn=lambda n: _Scalable()),
             "ENG_PARAMS": 4, "loss_ratchet_state": {}, "_save_loss_state": lambda: None,
-            "_WN_CACHE": {}, "_OUTER": outer,
+            "_WN_CACHE": {}, "_OUTER": outer, "OUTER_MOMENTUM_FILE": buffer,
         })
         ns["_reset_weights_to_init"]()
         self.assertIsNone(outer["grad"])
         self.assertEqual(outer["rounds"], 0)
+        self.assertFalse(buffer.exists())
 
     def test_reload_drops_outer_momentum(self):
         source = ast.unparse(_function("reload_checkpoint"))

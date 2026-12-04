@@ -74,12 +74,19 @@ class _ReqSparse(_Req):
 
 class UploadToAggregationTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="upagg_")
+        scratch = tempfile.TemporaryDirectory(prefix="upagg_")
+        self.addCleanup(scratch.cleanup)
+        self.tmp = scratch.name
+        deltas = Path(self.tmp) / "deltas"
+        deltas.mkdir()
         self._saved = {k: getattr(server, k) for k in (
             "MODEL_SIZE", "ENG_NUM_BUCKETS", "global_weights", "global_engram_weights",
             "global_step", "get_current_user", "handle_checkpoints", "load_model_weights",
             "load_engram_weights", "round_state", "db", "pools", "task_tickets",
-            "client_hardware", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC")}
+            "client_hardware", "ready_pools", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
+            "DENSE_DELTA_POLICY", "CROWDGPT_AGG_MODE", "CROWDGPT_OUTER_MOMENTUM",
+            "_ROUND_TOKENS", "_ROUND_WEIGHT", "ROUND_WEIGHT_BUDGET",
+            "DELTA_TEMP_DIR", "save_global_state")}
         self._cfg = dict(server.MODEL_CONFIG)
         self._cc = dict(server.CROSS_CHECK)
         self._fl = dict(server.FL_CONFIG)
@@ -89,6 +96,14 @@ class UploadToAggregationTest(unittest.TestCase):
         # These cases exercise the *dense* path, so the deployment accepts dense here. The
         # refusal itself is covered by the two tests below.
         server.CLIENT_CODEC = "off"
+        server.DENSE_DELTA_POLICY = "deprecated"
+        server.CROWDGPT_AGG_MODE = "online"
+        server.CROWDGPT_OUTER_MOMENTUM = 0.0
+        server._ROUND_TOKENS = {"est": 4_000_000.0, "seen": 0}
+        server._ROUND_WEIGHT = {"applied": 0.0}
+        server.ROUND_WEIGHT_BUDGET = 1.0
+        server.save_global_state = lambda: None
+        server.DELTA_TEMP_DIR = deltas
         server.MODEL_CONFIG["dim"] = ENG_DIM
         server.ENG_NUM_BUCKETS = ENG_BUCKETS
         server.global_weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
@@ -107,23 +122,24 @@ class UploadToAggregationTest(unittest.TestCase):
         server.HARDEN["REQUIRE_TASK_TICKET"] = False
         server.HARDEN["MIN_TRAIN_TIME_S"] = 0
         server.HARDEN["MIN_SUBMIT_INTERVAL_S"] = 0
-        server.CROSS_CHECK["TARGET_OPT_STEPS"] = 2
-        server.round_state["current_round"] = 3
-        server.round_state["is_aggregating"] = False
+        server.CROSS_CHECK["TARGET_ACCUM_STEPS"] = 32
+        server.round_state = {**server.round_state, "current_round": 3,
+                              "is_aggregating": False}
+        server.db = {"tasks": {}, "pendingSubmissions": {}, "shardMeta": {}}
         server.db["tasks"]["task-1"] = {
             "poolId": "p1", "shardId": "p1", "chunkIdx": 0, "round": 3,
             "targetLocalSteps": 500, "targetBatchSize": 2, "targetSeed": 1,
             "targetAutocast": "bf16", "targetOptimizer": "any",
             "targetOptimizerSteps": 2,
         }
-        server.pools.clear()
-        del server.ready_pools[:]
+        server.pools = {}
+        server.ready_pools = []
         # two members so a single submission does not complete the pool (which would pop it and
         # start the cross-check thread); we want to inspect the stored delta here.
         server.pools["p1"] = {"pool_id": "p1", "clients": [CLIENT_KEY, "ck-other"],
                               "status": "training", "deltas": {}, "chunk_idx": 0, "round": 3}
-        server.task_tickets.pop(CLIENT_KEY, None)
-        server.client_hardware[CLIENT_KEY] = {"autocast": "bf16", "optim": "adamw32"}
+        server.task_tickets = {}
+        server.client_hardware = {CLIENT_KEY: {"autocast": "bf16", "optim": "adamw32"}}
 
     def tearDown(self):
         for k, v in self._saved.items():
@@ -184,7 +200,7 @@ class UploadToAggregationTest(unittest.TestCase):
 
     def test_upload_then_aggregate_applies_the_step_scale(self):
         vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
-        self._submit(vec, opt_steps=1)             # H=1 with TARGET_OPT_STEPS=2 -> x2
+        self._submit(vec, opt_steps=1)             # one step where the pool expected two
         dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
         stats = server._pool_delta_stats([(dpath, 1.0)])
         self.assertEqual(stats["optimizerSteps"], 1)
@@ -192,7 +208,8 @@ class UploadToAggregationTest(unittest.TestCase):
         server.apply_round_aggregation([{"pool_id": "p1", "chunk_idx": 0,
                                          "deltas": [(dpath, 1.0)], "target_steps": 64, **stats}])
         applied = server.global_weights.clone()
-        expect = torch.tensor(vec, dtype=torch.float32).to(torch.bfloat16).float() * 2.0
+        # A 1-million-token pool has weight 1/4 of an estimated 4-million-token round.
+        expect = torch.tensor(vec, dtype=torch.float32).to(torch.bfloat16).float() * (0.25 * 2.0)
         self.assertTrue(torch.allclose(applied, expect, atol=2e-3), (applied, expect))
 
     def test_upload_that_needs_normalising_keeps_the_metadata(self):
@@ -311,6 +328,7 @@ class UploadToAggregationTest(unittest.TestCase):
     def test_a_dense_delta_is_refused_when_the_deployment_requires_sparse(self):
         """The point of the gate: 2.5 GB of disk per submission does not fit 100 clients."""
         server.CLIENT_CODEC = "sparse"
+        server.DENSE_DELTA_POLICY = "reject"
         with self.assertRaises(server.HTTPException) as cm:
             self._submit([0.5] * MODEL_SIZE)
         self.assertEqual(cm.exception.status_code, 426)
@@ -321,6 +339,7 @@ class UploadToAggregationTest(unittest.TestCase):
     def test_the_task_gate_turns_away_a_client_that_cannot_ship_sparse(self):
         """Refused at /fl/task, before the client trains for half an hour."""
         server.CLIENT_CODEC = "sparse"
+        server.DENSE_DELTA_POLICY = "reject"
         self.assertIsNone(server._delta_codec_gate(_ReqSparse()))
         resp = server._delta_codec_gate(_Req())
         self.assertIsNotNone(resp)
