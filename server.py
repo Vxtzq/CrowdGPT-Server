@@ -347,10 +347,10 @@ CROWDGPT_MAX_STALE_STEPS = 64
 # In online mode handle_checkpoints() would otherwise write 4 GB per update.
 AGG_CHECKPOINT_EVERY = 10
 
-# What an unmeasured round does with its deltas. "accept" = historical behaviour, every delta
-# in and nothing rejected (the log now says UNVERIFIED instead of pretending it passed).
-# "legacy" = run the geometric gate, which needs no model and rejects no-op/colluding deltas.
-CROWDGPT_GATE_FALLBACK = "accept"
+# What an unmeasured round does with its deltas. "accept" is the unverified merge this
+# project forbids: every delta in, nothing measured. Only "reject" remains, so a round
+# with no replay evaluator discards its deltas and says so in the log and in /fl/round_status.
+CROWDGPT_GATE_FALLBACK = "reject"
 
 # ---- what the clients should ship -------------------------------------------------
 # Announced in every task payload (`crossCheck.targetDeltaCodec`, `targetSparseFrac`), so a
@@ -2468,17 +2468,16 @@ def _activate_pool(pool: dict):
 #     the group counts once, scaled by POWER_SOLO_WEIGHT (default 0.5 = half a cross-checked pool).
 POWER = {
     "SOLO_WEIGHT": min(1.0, max(0.05, _env_float("CROWDGPT_POWER_SOLO_WEIGHT", 1.0))),
-    "SOLO_ENABLED": os.getenv("CROWDGPT_POWER_SOLO_ENABLED", "1") == "1",
+    # Solo has no cross-check partner, so its delta is discarded at completion. Off by
+    # default: a power user waits for a compatible pool like everybody else.
+    "SOLO_ENABLED": os.getenv("CROWDGPT_POWER_SOLO_ENABLED", "0") == "1",
     # 1 (default): a power user joins ANY compatible forming pool that already has someone in it.
     # 0: only join a pool that their arrival completes; otherwise train solo right away (never waits).
     "JOIN_ANY_POOL": os.getenv("CROWDGPT_POWER_JOIN_ANY_POOL", "0") == "1",
 }
 POWER_POOL_ID = "power_solo"
 
-# Weight of a delta that had no partner to be checked against — a duo whose other member
-# never delivered. Half of a verified duo, where each member's token weight is ~0.5 of the
-# pool, so an unverified delta can never outweigh work that was actually cross-checked.
-UNVERIFIED_POOL_WEIGHT = min(1.0, max(0.05, _env_float("CROWDGPT_UNVERIFIED_POOL_WEIGHT", 0.5)))
+# UNVERIFIED_POOL_WEIGHT removed: a delta with no partner is discarded, never down-weighted.
 
 def _is_power_client(client_key: str) -> bool:
     uid = _user_id_from_key(client_key)
@@ -2904,21 +2903,26 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
     client_paths = list(pool["deltas"].items())
 
     if pool.get("power") and len(pool["clients"]) == 1:
-        return _run_power_solo_check(pool)
-    # ── Mandatory: need 2+ deltas ──
-    if len(client_paths) < 2:
-        if CROWDGPT_AGG_MODE == "online" and len(client_paths) == 1:
-            # A duo whose partner never delivered has nothing to cross-check against. Throwing
-            # the surviving delta away is what discarded most of every round. It is applied at
-            # UNVERIFIED_POOL_WEIGHT so an unverified delta can never outweigh a checked duo
-            # (where each member's token weight is ~0.5 of the pool).
-            log.warning(f"⚠️ Pool {pool_id}: 1 delta, no partner to verify against — "
-                        f"applying UNVERIFIED at weight {UNVERIFIED_POOL_WEIGHT:.2f}")
-            return [(client_paths[0][1], UNVERIFIED_POOL_WEIGHT)]
-        log.warning(f"🚫 Pool {pool_id}: {len(client_paths)} delta(s) — cross-check MANDATORY, DISCARDING all")
+        log.error(f"🚫 Pool {pool_id}: power-solo delta has no second opinion — DISCARDING")
         for _, p in client_paths:
             try: os.remove(p)
             except Exception: pass
+        _UNVERIFIED_DISCARDED["count"] += 1
+        _UNVERIFIED_DISCARDED["deltas"] += len(client_paths)
+        _UNVERIFIED_DISCARDED["last"] = {"pool": pool_id, "reason": "power_solo",
+                                         "at": datetime.now(timezone.utc).isoformat()}
+        return None
+    # ── Mandatory: need 2+ deltas ──
+    if len(client_paths) < 2:
+        log.error(f"🚫 Pool {pool_id}: {len(client_paths)} delta(s) — no second opinion, "
+                  f"DISCARDING all (an unverified pool is never merged)")
+        for _, p in client_paths:
+            try: os.remove(p)
+            except Exception: pass
+        _UNVERIFIED_DISCARDED["count"] += 1
+        _UNVERIFIED_DISCARDED["deltas"] += len(client_paths)
+        _UNVERIFIED_DISCARDED["last"] = {"pool": pool_id, "reason": "no_partner",
+                                         "at": datetime.now(timezone.utc).isoformat()}
         return None
 
     paths = [p for _, p in client_paths]
@@ -4766,6 +4770,9 @@ def process_compressed_payload(compressed_path: str, client_ip: str, client_key:
 # ============ CROSS-CHECK COHORT ============
 _REPLAY = {"evaluate": None, "base_loss": None, "margin": None,
            "base_windows": None, "bf16_band": 0.0}
+# Verification is not optional: every delta this server applies either passed a cross-check
+# or a replay measurement. This counts the pools refused for having neither.
+_UNVERIFIED_DISCARDED = {"count": 0, "deltas": 0, "last": None}
 # DiLoCo's carried gradient: momentum * (grad_t - grad_{t-1}) needs grad_{t-1},
 # and the server never materialises a mean, so it keeps sum(eff * delta) here.
 _OUTER = {"grad": None, "momentum": None, "rounds": 0}
@@ -4971,6 +4978,19 @@ def _objective_cross_check_cohort(paths: List[str], model_size: int):
         _LAST_OBJECTIVE_CHECK = {}
         return [], [], [], []
     evaluate = _REPLAY["evaluate"]; base_loss = _REPLAY["base_loss"]
+    if evaluate is None or (base_loss is None and not _REPLAY.get("base_windows")):
+        log.error(f"🚨 OBJECTIVE GATE UNMEASURED — no replay evaluator is registered; "
+                  f"DISCARDING {len(paths)} delta(s) (an unmeasured pool is never merged)")
+        _UNVERIFIED_DISCARDED["count"] += 1
+        _UNVERIFIED_DISCARDED["deltas"] += len(paths)
+        _UNVERIFIED_DISCARDED["last"] = {"pool": None, "reason": "no_evaluator",
+                                         "at": datetime.now(timezone.utc).isoformat()}
+        _LAST_OBJECTIVE_CHECK = {
+            "accepted": 0, "submissions": len(paths), "rejected": 0,
+            "unreadable": [str(p) for p in paths],
+            "gate": gate_state(evaluate=None),
+        }
+        return [], [], [], list(paths)
     margin = _REPLAY["margin"] if _REPLAY["margin"] is not None else DEFAULT_FLOOR
     kept, weights, rejected, unreadable, verdicts = select_by_objective(
         paths, open_delta=open_delta, model_size=model_size,
@@ -5659,6 +5679,7 @@ def get_round_status(request: Request):
         "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
         "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
+        "unverifiedDiscarded": dict(_UNVERIFIED_DISCARDED),
         "objectiveGate": objective_gate_state(), "anchor": anchor_state_now()}
 
 @app.get("/fl/task")
