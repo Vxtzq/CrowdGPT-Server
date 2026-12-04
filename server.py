@@ -1305,6 +1305,10 @@ MATCHMAKING = {
     # resolve inside its round instead of waiting for a member that will never deliver.
     "POOL_TIMEOUT_S":    _env_int("CROWDGPT_POOL_TIMEOUT_S", 4 * 60 * 60),
     "POOL_COMPLETE_S":   _env_int("CROWDGPT_POOL_COMPLETE_S", 75 * 60),
+    # Share of POOL_COMPLETE_S a pool's slowest MEASURED member may spend training (clients
+    # that send X-Client-Tokens-Per-Sec).  The rest is for the weight download, the upload
+    # and the partner.  0 turns the throughput cap off; values above 1 are clamped to 1.
+    "STEP_BUDGET_FRACTION": _env_float("CROWDGPT_STEP_BUDGET_FRACTION", 0.6),
     "FORMING_TIMEOUT_S": _env_int("CROWDGPT_FORMING_TIMEOUT_S", 30 * 60),
     "HW_BS_TOLERANCE":   _env_float("CROWDGPT_HW_BS_TOLERANCE", 1.0),
     # v2.2: solo BF16 pools dissolve after BF16_SOLO_DISSOLVE_S.
@@ -1319,6 +1323,8 @@ MATCHMAKING = {
 if MATCHMAKING["POOL_SIZE"] < 2: MATCHMAKING["POOL_SIZE"] = 2
 if MATCHMAKING["BF16_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["BF16_SOLO_DISSOLVE_S"] = 60
 if MATCHMAKING["FP32_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["FP32_SOLO_DISSOLVE_S"] = 60
+_sbf = MATCHMAKING["STEP_BUDGET_FRACTION"]
+MATCHMAKING["STEP_BUDGET_FRACTION"] = min(1.0, max(0.0, _sbf)) if math.isfinite(_sbf) else 0.6
 # Sanity: fp32 solo must outlast bf16 solo, otherwise the mixed-client
 # infinite-loop case comes back. If someone configured them backwards,
 # bump FP32 to BF16 + FORMING_TIMEOUT_S.
@@ -1631,6 +1637,16 @@ def _parse_bool_header(v) -> Optional[bool]:
     if s in ("1", "true", "yes"): return True
     if s in ("0", "false", "no"): return False
     return None
+
+def _parse_tokens_per_sec(v) -> Optional[float]:
+    """X-Client-Tokens-Per-Sec: training throughput the client measured on its own recent
+    tasks.  None when absent, unparsable, non-finite or <= 0; clamped to MAX_TOKENS_PER_SEC.
+    Self-reported, so it is only ever used to LOWER a pool's step count (_throughput_step_cap)."""
+    if v is None: return None
+    try: rate = float(str(v).strip())
+    except (TypeError, ValueError): return None
+    if not math.isfinite(rate) or rate <= 0: return None
+    return min(rate, float(HARDEN["MAX_TOKENS_PER_SEC"]))
 
 def _client_opt_caps(client_key: str) -> tuple:
     """Returns (can_fp32, can_8bit).
@@ -2409,6 +2425,41 @@ def _pool_target_autocast(pool: dict) -> str:
     # Mixed compute capabilities → fp32 for numerical alignment.
     return "fp32"
 
+def _throughput_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, Optional[float], str]:
+    """Lower a pool's micro-step count so its slowest MEASURED member finishes in time.
+
+    `steps` is the VRAM-based count.  The budget is STEP_BUDGET_FRACTION x POOL_COMPLETE_S of
+    training; a member that reported its throughput fits floor(budget_s x tok_s / tokens per
+    micro-step) micro-steps, and the pool takes the smallest fit.  A capped count is rounded
+    down to whole accumulation windows (the client scales every micro-step by 1/accum, so a
+    partial last window would be an under-weighted optimizer step) and never drops below two
+    optimizer steps.  The result is never above `steps`.  Members without a measurement are
+    ignored; when no member has one, `steps` comes back unchanged.
+    Returns (steps, tok/s of the binding member or None, note for the pacing log).
+    """
+    frac = MATCHMAKING["STEP_BUDGET_FRACTION"]
+    if frac <= 0: return steps, None, ""
+    budget_s = frac * MATCHMAKING["POOL_COMPLETE_S"]
+    fit, tok_s = None, None
+    for c in clients:
+        hw = client_hardware.get(c) or {}
+        rate = hw.get("tok_s")
+        if not rate: continue
+        # Strict mode trains every member at TARGET_BATCH_SIZE; per_client_bs (0) at its own bs.
+        bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
+        n = int(budget_s * rate // (bs * MODEL_CONFIG["maxSeqLen"]))
+        if fit is None or n < fit: fit, tok_s = n, rate
+    if fit is None: return steps, None, ""
+    budget_min = budget_s / 60
+    if fit >= steps:
+        return steps, tok_s, f", slowest {tok_s:,.0f} tok/s fits {steps} in {budget_min:.0f} min"
+    accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
+    capped = min(steps, max(2 * accum, fit // accum * accum))
+    if capped > fit:
+        log.warning(f"⚠️ Pool {pool_id}: slowest member ({tok_s:,.0f} tok/s) fits only {fit} "
+                    f"micro-steps in {budget_min:.0f} min; using {capped} (floor: 2 optimizer steps)")
+    return capped, tok_s, f", slowest {tok_s:,.0f} tok/s caps {steps}→{capped} ({budget_min:.0f} min budget)"
+
 def _activate_pool(pool: dict):
     global current_data_shard
     with shard_lock:
@@ -2429,11 +2480,13 @@ def _activate_pool(pool: dict):
     hw_multiplier = max(0.25, vram_gb / 8.0)
     scaled_steps = int(BASE_STEPS * hw_multiplier)
     target_steps = max(max(1, BASE_STEPS // 5), min(BASE_STEPS * 5, scaled_steps))
+    vram_steps = target_steps
+    target_steps, slowest_tok_s, step_note = _throughput_step_cap(pool_id, pool["clients"], target_steps)
     pool_autocast = _pool_target_autocast(pool)
     pool_optimizer = _pool_target_optimizer(pool)
     pool["target_autocast"] = pool_autocast
     pool["target_optimizer"] = pool_optimizer
-    log.info(f"⚙️ Pool {pool_id} pacing: Slowest VRAM={vram_gb:.1f}GB → "
+    log.info(f"⚙️ Pool {pool_id} pacing: Slowest VRAM={vram_gb:.1f}GB{step_note} → "
              f"targetLocalSteps={target_steps}; targetAutocast={pool_autocast}; "
              f"targetOptimizer={pool_optimizer}")
     pool.update({"status": "training", "chunk_idx": chunk_idx, "task_id": task_id,
@@ -2452,7 +2505,8 @@ def _activate_pool(pool: dict):
             "assignedClients": list(pool["clients"]), "createdAt": int(time.time() * 1000),
             "round": round_state["current_round"], "consumed": False})
     _persist_pool_activated(pool)
-    PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx, steps=target_steps, autocast=pool_autocast, power_solo=bool(pool.get("power")))
+    pace = {"tok_s": round(slowest_tok_s), "vram_steps": vram_steps} if slowest_tok_s else {}
+    PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx, steps=target_steps, autocast=pool_autocast, power_solo=bool(pool.get("power")), **pace)
     log.info(f"🎯 Pool {pool_id} activated → chunk {chunk_idx}, {len(pool['clients'])} clients, "
              f"seed {target_seed}, steps={target_steps}, "
              f"autocast={pool_autocast}, optimizer={pool_optimizer}")
@@ -5684,6 +5738,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "bs_declared": int(request.headers.get("X-Client-Batch-Size-Declared") or 0),
         "oom_downscales": int(request.headers.get("X-Client-Oom-Downscales") or 0),
         "vram_gb":   float(request.headers.get("X-Client-Vram-Gb")   or 0.0),
+        # Measured training throughput; None from clients that do not send it (or send junk).
+        "tok_s":     _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec")),
         "gpu":       request.headers.get("X-Client-Gpu-Name")      or "",
         "autocast": (request.headers.get("X-Client-Autocast")   or "any").lower(),
         "optim":    (request.headers.get("X-Client-Optim")      or "any").lower(),
