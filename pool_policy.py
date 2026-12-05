@@ -24,8 +24,65 @@ behaviour is testable without a server, a socket or a clock.
 
 from __future__ import annotations
 
+import math
+
 MAX_OVERFLOW = 8          # nobody needs more than a handful of rescue seats
 MAX_STARVED_S = 24 * 60 * 60
+DEFAULT_STEP_DEADLINE_FRAC = 0.75
+
+
+def parse_tokens_per_sec(raw, *, max_tps: float = 1_000_000.0) -> float:
+    """Parse `X-Client-Tokens-Per-Sec`. Returns 0.0 when absent, invalid, or non-positive."""
+    if raw is None:
+        return 0.0
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value) or value <= 0.0:
+        return 0.0
+    cap = float(max_tps) if (max_tps and math.isfinite(max_tps) and max_tps > 0) else 1_000_000.0
+    return min(value, cap)
+
+
+def cap_steps_for_throughput(
+    vram_steps: int,
+    reported_tps,
+    *,
+    pool_complete_s: float,
+    tokens_per_step: int,
+    accum_steps: int = 1,
+    budget_frac: float = DEFAULT_STEP_DEADLINE_FRAC,
+    min_steps: int | None = None,
+) -> tuple[int, float | None]:
+    """Lower a pool's VRAM-sized step count so its slowest peer can finish inside `pool_complete_s`.
+
+    Only ever lowers `vram_steps`: fast GPUs and older clients that do not send
+    `X-Client-Tokens-Per-Sec` are unaffected. Reserves `(1 - budget_frac)` of
+    `pool_complete_s` for weight download, model prep, and delta upload.
+    """
+    base = max(1, int(vram_steps))
+    rates = []
+    for r in (reported_tps or ()):
+        try:
+            v = float(r)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(v) and v > 0.0:
+            rates.append(v)
+    if not rates:
+        return base, None
+    slowest = min(rates)
+    frac = max(0.1, min(0.95, float(budget_frac)))
+    train_budget_s = max(60.0, float(pool_complete_s) * frac)
+    tps_per_step = max(1, int(tokens_per_step))
+    budget_steps = int((slowest * train_budget_s) // tps_per_step)
+    accum = max(1, int(accum_steps))
+    if budget_steps >= accum:
+        budget_steps = (budget_steps // accum) * accum
+    floor = max(1, int(min_steps)) if min_steps is not None else max(1, accum * 2)
+    floor = min(base, floor)
+    return min(base, max(floor, budget_steps)), slowest
 
 
 def resolve_overflow_max(raw) -> int:

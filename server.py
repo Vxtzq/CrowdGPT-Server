@@ -1305,6 +1305,7 @@ MATCHMAKING = {
     # resolve inside its round instead of waiting for a member that will never deliver.
     "POOL_TIMEOUT_S":    _env_int("CROWDGPT_POOL_TIMEOUT_S", 4 * 60 * 60),
     "POOL_COMPLETE_S":   _env_int("CROWDGPT_POOL_COMPLETE_S", 75 * 60),
+    "POOL_STEP_DEADLINE_FRAC": _env_float("CROWDGPT_POOL_STEP_DEADLINE_FRAC", 0.75),
     "FORMING_TIMEOUT_S": _env_int("CROWDGPT_FORMING_TIMEOUT_S", 30 * 60),
     "HW_BS_TOLERANCE":   _env_float("CROWDGPT_HW_BS_TOLERANCE", 1.0),
     # v2.2: solo BF16 pools dissolve after BF16_SOLO_DISSOLVE_S.
@@ -2429,11 +2430,24 @@ def _activate_pool(pool: dict):
     hw_multiplier = max(0.25, vram_gb / 8.0)
     scaled_steps = int(BASE_STEPS * hw_multiplier)
     target_steps = max(max(1, BASE_STEPS // 5), min(BASE_STEPS * 5, scaled_steps))
+    vram_target_steps = target_steps
+    tokens_per_step = max(1, int(CROSS_CHECK["TARGET_BATCH_SIZE"]) * int(MODEL_CONFIG["maxSeqLen"]))
+    reported_tps = [client_hardware.get(c, {}).get("tokens_per_sec", 0.0) for c in pool["clients"]]
+    target_steps, slowest_tps = POOL_POLICY.cap_steps_for_throughput(
+        vram_target_steps,
+        reported_tps,
+        pool_complete_s=MATCHMAKING["POOL_COMPLETE_S"],
+        tokens_per_step=tokens_per_step,
+        accum_steps=CROSS_CHECK["TARGET_ACCUM_STEPS"],
+        budget_frac=MATCHMAKING["POOL_STEP_DEADLINE_FRAC"],
+    )
     pool_autocast = _pool_target_autocast(pool)
     pool_optimizer = _pool_target_optimizer(pool)
     pool["target_autocast"] = pool_autocast
     pool["target_optimizer"] = pool_optimizer
-    log.info(f"⚙️ Pool {pool_id} pacing: Slowest VRAM={vram_gb:.1f}GB → "
+    tps_note = (f", slowest_tps={slowest_tps:.0f} tok/s (capped {vram_target_steps}→{target_steps})"
+                if slowest_tps and target_steps < vram_target_steps else "")
+    log.info(f"⚙️ Pool {pool_id} pacing: Slowest VRAM={vram_gb:.1f}GB{tps_note} → "
              f"targetLocalSteps={target_steps}; targetAutocast={pool_autocast}; "
              f"targetOptimizer={pool_optimizer}")
     pool.update({"status": "training", "chunk_idx": chunk_idx, "task_id": task_id,
@@ -5718,6 +5732,10 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
                             request.headers.get("X-Client-Backend") or "")),
         "client_ip": client_ip,             # ← NEW: used by same-actor pool check
         "engram": request.headers.get("X-Client-Engram", "1") != "0",
+        "tokens_per_sec": POOL_POLICY.parse_tokens_per_sec(
+            request.headers.get("X-Client-Tokens-Per-Sec"),
+            max_tps=HARDEN["MAX_TOKENS_PER_SEC"],
+        ),
         "last_seen": time.time(),
     }
     hw = client_hardware[client_key]
@@ -5733,7 +5751,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     log.info(f"📡 /fl/task from {client_key} ({client_ip}) "
              f"backend={hw['backend']} bs={hw['bs']} vram={hw['vram_gb']:.1f}GB "
              f"autocast={hw['autocast']} optim={hw['optim']} "
-             f"arch={_gpu_arch_class(hw['gpu'])} card={_gpu_card_class(hw['gpu'])}")
+             + (f"tok_s={hw['tokens_per_sec']:.0f} " if hw.get("tokens_per_sec") else "")
+             + f"arch={_gpu_arch_class(hw['gpu'])} card={_gpu_card_class(hw['gpu'])}")
     if _free_disk_bytes() < HARDEN["MIN_FREE_DISK_TASK_BYTES"]:
         return Response(content=json.dumps({"status": "wait", "message": "Server storage full"}).encode(),
                         media_type="application/json", headers={"X-Status": "wait"})
