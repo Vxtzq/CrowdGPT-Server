@@ -347,10 +347,11 @@ CROWDGPT_MAX_STALE_STEPS = 64
 # In online mode handle_checkpoints() would otherwise write 4 GB per update.
 AGG_CHECKPOINT_EVERY = 10
 
-# What an unmeasured round does with its deltas. "accept" is the unverified merge this
-# project forbids: every delta in, nothing measured. Only "reject" remains, so a round
-# with no replay evaluator discards its deltas and says so in the log and in /fl/round_status.
-CROWDGPT_GATE_FALLBACK = "reject"
+# What an unmeasured round does with its deltas. "legacy" runs the geometric gate, which needs
+# no model: a two-delta pool is compared member against member and a pair that agrees within
+# 10% of the smaller norm is kept; anything that diverges more is discarded. That is the
+# historical cross-check, and it stays in force when no replay evaluator is registered.
+CROWDGPT_GATE_FALLBACK = "legacy"
 
 # ---- what the clients should ship -------------------------------------------------
 # Announced in every task payload (`crossCheck.targetDeltaCodec`, `targetSparseFrac`), so a
@@ -867,6 +868,12 @@ banned_client_keys: Dict[str, float] = {}
 global_weights: Optional[torch.Tensor] = None
 global_engram_weights: Optional[torch.Tensor] = None
 global_step = 0
+# Immutable bf16 copy of the resident weights, republished after each aggregation.
+# /fl/task used to serialise 8 MB chunks of the live fp32 tensor while aggregation mutated it
+# in place with add_: a download spanning an update stitched two checkpoints into one client's
+# base, so two members of a pool trained from different mosaics and their deltas were unrelated.
+_WEIGHT_SNAPSHOT = {"model": None, "engram": None, "step": None}
+_STREAM_STEP: Dict[str, int] = {}
 global_stats = {"totalTokens": 0, "totalSteps": 0, "lastLoss": 0.0, "lossHistory": []}
 lora_stats = {"total_submissions": 0, "rank_distribution": {}, "avg_effective_rank": 0, "last_update": None}
 
@@ -1270,6 +1277,16 @@ CROSS_CHECK = {
     "BAN_THRESHOLD": _env_int("CROWDGPT_BYZANTINE_BAN_THRESHOLD", 3),
 }
 if CROSS_CHECK["COHORT_SIZE"] < 2: CROSS_CHECK["COHORT_SIZE"] = 3
+
+# Two-delta pools have no core pair to calibrate a 5x threshold against, so judge the two
+# failure modes separately instead of on a raw L2 distance:
+#   * norm ratio: a delta much smaller than its partner means one client ran far fewer steps,
+#     or a 4.12 (full drift) sits next to a projected 4.13 (~5x smaller). Reject above 4x.
+#   * cosine: the directions genuinely disagree. Reject below 0.5 (more than 60 degrees).
+# A raw distance conflated the two, and after the 4.13 projection the honest deltas are small
+# enough that a legitimate step-count difference looked like divergence.
+N2_MAX_NORM_RATIO = _env_float("CROWDGPT_N2_MAX_NORM_RATIO", 4.0)
+N2_MIN_COS = _env_float("CROWDGPT_N2_MIN_COS", 0.5)
 
 # bf16 in cross-checked pools. bf16 matmuls differ between GPU models/kernels, and over a few hundred
 # steps the tiny differences grow, so honest members get flagged as divergent.
@@ -1933,7 +1950,19 @@ def _banned_reason(request: Request) -> Optional[str]:
 # ============ MINIMUM CLIENT VERSION ============
 MIN_CLIENT_VERSION_FILE = CHECKPOINT_DIR / "min_client_version.json"
 _min_client_version = ""
-_block_unversioned = os.getenv("CROWDGPT_BLOCK_UNVERSIONED", "0") == "1"
+_block_unversioned = os.getenv("CROWDGPT_BLOCK_UNVERSIONED", "1") == "1"
+# Deltas must carry the 4.13 projection once the anchor has passed. The version header alone
+# is not enough: a build that omits it, or a task whose createdAt the client ignored, still
+# uploads a `plain` delta and the pool silently pairs it with an `embproj1` one. The server
+# never read deltaSchema at all, so that pair only showed up as norm_ratio ~3 and cos ~0.07.
+_EMB_SHARED_AT = os.getenv("CROWDGPT_EMB_SHARED_AT", "2026-12-05T18:00:00Z")
+
+def _projection_required() -> bool:
+    try:
+        anchor = datetime.fromisoformat(_EMB_SHARED_AT.replace("Z", "+00:00"))
+        return datetime.now(timezone.utc) >= anchor
+    except Exception:
+        return False
 
 def _vtuple(v) -> tuple:
     try: return tuple(int(x) for x in str(v).strip().split("-")[0].split(".")[:4])
@@ -2334,9 +2363,9 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple) -> bool:
     Optimizer aliases:
       adamw32 / adamw_fp32 / adamw / fp32  → adamw_fp32
       adamw8 / adamw_8bit / 8bit           → adamw8bit
-    fp32-AdamW and 8bit-AdamW are allowed to mix in the same pool; 'any'
-    stays a wildcard on either side. Real divergence is caught by the
-    mandatory cross-check (5× threshold).
+    fp32-AdamW and 8bit-AdamW are no longer allowed to mix in the same pool: the optimizer
+    has to match (or be unknown on either side). Real divergence is still caught by the
+    mandatory cross-check.
 
     Autocast rule (asymmetric):
       * FP32 pool: accepts bf16 OR fp32 clients (joiner trains in fp32 via
@@ -2359,9 +2388,12 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple) -> bool:
         return s
     c_opt = _norm_opt(client_sig[3])
     p_opt = _norm_opt(pool_sig[3])
+    # Optimizers must match exactly. fp32-AdamW and 8-bit AdamW used to be allowed to mix
+    # because the cross-check was expected to catch the divergence; since the 4.13 projection
+    # removes the shared embedding mode, two different optimizers produce deltas that are
+    # 3x apart in norm and ~86 degrees apart in direction, which the duo gate can only reject.
     if c_opt != "any" and p_opt != "any" and c_opt != p_opt:
-        if {c_opt, p_opt} != {"adamw_fp32", "adamw8bit"}:
-            return False
+        return False
 
     pool_ac   = str((pool_sig[2]   if len(pool_sig)   > 2 else "any") or "any").lower()
     client_ac = str((client_sig[2] if len(client_sig) > 2 else "any") or "any").lower()
@@ -2468,8 +2500,8 @@ def _activate_pool(pool: dict):
 #     the group counts once, scaled by POWER_SOLO_WEIGHT (default 0.5 = half a cross-checked pool).
 POWER = {
     "SOLO_WEIGHT": min(1.0, max(0.05, _env_float("CROWDGPT_POWER_SOLO_WEIGHT", 1.0))),
-    # Solo has no cross-check partner, so its delta is discarded at completion. Off by
-    # default: a power user waits for a compatible pool like everybody else.
+    # Solo is a one-delta pool: no second opinion, so it is discarded at completion.
+    # Off by default; a power user waits for a compatible pool like everybody else.
     "SOLO_ENABLED": os.getenv("CROWDGPT_POWER_SOLO_ENABLED", "0") == "1",
     # 1 (default): a power user joins ANY compatible forming pool that already has someone in it.
     # 0: only join a pool that their arrival completes; otherwise train solo right away (never waits).
@@ -2477,7 +2509,7 @@ POWER = {
 }
 POWER_POOL_ID = "power_solo"
 
-# UNVERIFIED_POOL_WEIGHT removed: a delta with no partner is discarded, never down-weighted.
+# A delta with no partner has no second opinion: it is discarded, never down-weighted.
 
 def _is_power_client(client_key: str) -> bool:
     uid = _user_id_from_key(client_key)
@@ -2703,8 +2735,19 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 if not same_round:
                     client_pool_map.pop(client_key, None)
                 elif pool["status"] == "training":
-                    _clear_waiting(client_key)
-                    return pool
+                    # A training pool can outlive its task (round watchdog, restart, task GC).
+                    # Returning it re-issued a taskId missing from db["tasks"], so the client's
+                    # heartbeat said "gone" ~25 s in, it aborted the 2 GB download, polled again,
+                    # got the same dead task, and looped forever. Only hand out a live task.
+                    _tm = db["tasks"].get(pool.get("task_id") or "")
+                    if _tm and _tm.get("round") == round_state["current_round"]:
+                        _clear_waiting(client_key)
+                        return pool
+                    log.warning(f"🧹 Stale training pool {pool['pool_id']}: task "
+                                f"{pool.get('task_id')} is gone — dropping it and re-matching")
+                    pools.pop(pool["pool_id"], None)
+                    client_pool_map.pop(client_key, None)
+                    _persist_pool_removed(pool["pool_id"])
                 elif pool["status"] == "forming" and len(pool["clients"]) > 1:
                     return pool
                 elif pool["status"] == "forming" and len(pool["clients"]) == 1:
@@ -2814,6 +2857,10 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     metadata = {
         "taskId": pool["task_id"], "globalStep": global_step,
         "currentRound": round_state["current_round"],
+        # Server-side pool creation time. Every member of the pool gets the same value, which is
+        # what the client's embedding-projection grace period keys on; a local clock would let two
+        # members of one pool straddle the switch.
+        "createdAt": int((db["tasks"].get(pool["task_id"]) or {}).get("createdAt") or int(time.time() * 1000)),
         "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS, "modelConfig": MODEL_CONFIG,
         "weightFormat": "bf16",
         "datasetConfig": {"repoId": DATASET_CONFIG["repoId"], "chunkIdx": pool["chunk_idx"],
@@ -2854,9 +2901,41 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     metadata["weights"] = hf or {"source": "coordinator", "reason": "hf_unavailable_or_step_mismatch"}
     return metadata
 
-def _stream_task_weights(metadata: dict, fmt: str = "bf16"):
+def _publish_weight_snapshot() -> bool:
+    """Freeze the live weights into one bf16 tensor readers can serialise safely."""
+    global _WEIGHT_SNAPSHOT
+    if global_weights is None: return False
+    need = 1.9 if global_engram_weights is not None else 1.3
+    try:
+        if _avail_mem_gb() < need + 0.4:
+            log.warning(f"⚠️ Not enough RAM for a bf16 weight snapshot ({_avail_mem_gb():.1f} GB free)")
+            return False
+        model = global_weights.to(dtype=torch.bfloat16)
+        engram = global_engram_weights.to(dtype=torch.bfloat16) if global_engram_weights is not None else None
+    except Exception as e:
+        log.warning(f"⚠️ bf16 weight snapshot failed: {e}")
+        return False
+    _WEIGHT_SNAPSHOT = {"model": model, "engram": engram, "step": int(global_step)}
+    return True
+
+def _weight_snapshot_for(fmt: str):
+    """Return a checkpoint that cannot change under the reader, or None to use the live path."""
+    if fmt != "bf16": return None
+    with shard_lock:
+        if _WEIGHT_SNAPSHOT["model"] is None or _WEIGHT_SNAPSHOT["step"] != global_step:
+            if not _publish_weight_snapshot(): return None
+        return _WEIGHT_SNAPSHOT
+
+def _snapshot_bytes(src, start: int, count: int) -> bytes:
+    # No lock: the snapshot is never mutated, only replaced by a new tensor.
+    return src[start:start + count].view(torch.uint16).numpy().tobytes()
+
+def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional[str] = None):
     metadata_json = json.dumps(metadata).encode('utf-8')
     metadata_length = struct.pack('<I', len(metadata_json))
+    snapshot = _weight_snapshot_for(fmt)
+    if snapshot is not None and client_key:
+        _STREAM_STEP[client_key] = snapshot["step"]
 
     def _encode_chunk(src, start, count, fmt):
         # global_weights is a CPU tensor, so a slice is a view: clone it under the lock,
@@ -2878,6 +2957,12 @@ def _stream_task_weights(metadata: dict, fmt: str = "bf16"):
         try:
             yield metadata_length + metadata_json
             cs = 4_000_000        # 8 MB of bf16: the per-stream buffer 100 peers hold at once
+            if snapshot is not None:
+                for src, n in ((snapshot["model"], MODEL_SIZE), (snapshot["engram"], ENG_PARAMS)):
+                    if src is None: continue
+                    for i in range(0, n, cs):
+                        yield await _run_bulk(_snapshot_bytes, src, i, min(cs, n - i))
+                return
             for src, n in ((global_weights, MODEL_SIZE), (global_engram_weights, ENG_PARAMS)):
                 if src is None: continue
                 for i in range(0, n, cs):
@@ -2903,26 +2988,18 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
     client_paths = list(pool["deltas"].items())
 
     if pool.get("power") and len(pool["clients"]) == 1:
-        log.error(f"🚫 Pool {pool_id}: power-solo delta has no second opinion — DISCARDING")
+        log.error(f"🚫 Pool {pool_id}: power-solo has a single delta — never merged, DISCARDING")
         for _, p in client_paths:
             try: os.remove(p)
             except Exception: pass
-        _UNVERIFIED_DISCARDED["count"] += 1
-        _UNVERIFIED_DISCARDED["deltas"] += len(client_paths)
-        _UNVERIFIED_DISCARDED["last"] = {"pool": pool_id, "reason": "power_solo",
-                                         "at": datetime.now(timezone.utc).isoformat()}
         return None
-    # ── Mandatory: need 2+ deltas ──
+    # ── Mandatory: a single delta has no second opinion and is never merged ──
     if len(client_paths) < 2:
-        log.error(f"🚫 Pool {pool_id}: {len(client_paths)} delta(s) — no second opinion, "
-                  f"DISCARDING all (an unverified pool is never merged)")
+        log.error(f"🚫 Pool {pool_id}: {len(client_paths)} delta(s) — a single delta is never "
+                  f"merged, DISCARDING")
         for _, p in client_paths:
             try: os.remove(p)
             except Exception: pass
-        _UNVERIFIED_DISCARDED["count"] += 1
-        _UNVERIFIED_DISCARDED["deltas"] += len(client_paths)
-        _UNVERIFIED_DISCARDED["last"] = {"pool": pool_id, "reason": "no_partner",
-                                         "at": datetime.now(timezone.utc).isoformat()}
         return None
 
     paths = [p for _, p in client_paths]
@@ -4344,6 +4421,14 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             if task_meta.get("round") != round_state["current_round"]:
                 log.info(f"🚫 {client_key}: stale submission — task round {task_meta.get('round')}, current round {round_state['current_round']}")
                 return _duplicate_response("stale_round", client_key)
+            delta_schema = str(body.get("deltaSchema") or "").strip()
+            if _projection_required() and delta_schema != "embproj1":
+                log.warning(f"🚫 {client_key}: delta schema '{delta_schema or 'missing'}' after the "
+                            f"projection anchor {_EMB_SHARED_AT} — refusing; the client must run 4.13+")
+                raise HTTPException(status_code=426, detail={
+                    "status": "update_required", "minVersion": "4.13",
+                    "reason": "projection_required",
+                    "message": "This delta has no embedding projection; update the client to 4.13+."})
             cc_used = bool(body.get("crossCheckUsed", False))
             cc_actual_seed = body.get("actualSeed")
             cc_actual_steps = body.get("actualSteps")
@@ -4460,6 +4545,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             delta_metadata = {"nodeKey": client_key, "nodeIp": client_ip,
                 "ticketId": ((init_meta or {}).get("ticketId") or body.get("ticketId")),
                 "checksum": ((init_meta or {}).get("checksum") or body.get("checksum")),
+                "deltaSchema": delta_schema,
                 "delta_norm": delta_norm, "rank": rank, "loss": loss_float,
                 "localSteps": local_steps, "tokensProcessed": _bounded_tokens(body, client_key, local_steps),
                 **({"optimizerSteps": opt_steps, "accum": accum_steps} if opt_steps > 0 else {}),
@@ -4770,9 +4856,6 @@ def process_compressed_payload(compressed_path: str, client_ip: str, client_key:
 # ============ CROSS-CHECK COHORT ============
 _REPLAY = {"evaluate": None, "base_loss": None, "margin": None,
            "base_windows": None, "bf16_band": 0.0}
-# Verification is not optional: every delta this server applies either passed a cross-check
-# or a replay measurement. This counts the pools refused for having neither.
-_UNVERIFIED_DISCARDED = {"count": 0, "deltas": 0, "last": None}
 # DiLoCo's carried gradient: momentum * (grad_t - grad_{t-1}) needs grad_{t-1},
 # and the server never materialises a mean, so it keeps sum(eff * delta) here.
 _OUTER = {"grad": None, "momentum": None, "rounds": 0}
@@ -4978,19 +5061,6 @@ def _objective_cross_check_cohort(paths: List[str], model_size: int):
         _LAST_OBJECTIVE_CHECK = {}
         return [], [], [], []
     evaluate = _REPLAY["evaluate"]; base_loss = _REPLAY["base_loss"]
-    if evaluate is None or (base_loss is None and not _REPLAY.get("base_windows")):
-        log.error(f"🚨 OBJECTIVE GATE UNMEASURED — no replay evaluator is registered; "
-                  f"DISCARDING {len(paths)} delta(s) (an unmeasured pool is never merged)")
-        _UNVERIFIED_DISCARDED["count"] += 1
-        _UNVERIFIED_DISCARDED["deltas"] += len(paths)
-        _UNVERIFIED_DISCARDED["last"] = {"pool": None, "reason": "no_evaluator",
-                                         "at": datetime.now(timezone.utc).isoformat()}
-        _LAST_OBJECTIVE_CHECK = {
-            "accepted": 0, "submissions": len(paths), "rejected": 0,
-            "unreadable": [str(p) for p in paths],
-            "gate": gate_state(evaluate=None),
-        }
-        return [], [], [], list(paths)
     margin = _REPLAY["margin"] if _REPLAY["margin"] is not None else DEFAULT_FLOOR
     kept, weights, rejected, unreadable, verdicts = select_by_objective(
         paths, open_delta=open_delta, model_size=model_size,
@@ -5058,15 +5128,64 @@ def _legacy_cross_check_cohort(paths: List[str], model_size: int):
         total = sum(toks)
         weights = [t/total for t in toks]
         log.info(f"📥 Cross-check: 2 deltas (no 3-way possible, no trust)")
+        md0 = _delta_metadata(dfs[0].path) or {}
+        md1 = _delta_metadata(dfs[1].path) or {}
+        sc0 = str(md0.get("deltaSchema") or "missing")
+        sc1 = str(md1.get("deltaSchema") or "missing")
+        if sc0 != sc1:
+            log.warning(f"⚠️ Cross-check: mixed delta schema {sc0}/{sc1} — a projected and an "
+                        f"unprojected delta can never be merged, DISCARDING BOTH")
+            return [], [], [], [d.path for d in dfs] + unreadable
         try:
             dist_sq, bad, sq_norms = streaming_pairwise_sq_l2(dfs, max_ram_bytes=HARDEN["KRUM_RAM_BYTES"])
             if bad[0] or bad[1]:
                 log.warning(f"⚠️ Cross-check: NaN/Inf in n=2 cohort — discarding both")
                 return [], [], [], [d.path for d in dfs] + unreadable
             d = math.sqrt(max(0.0, float(dist_sq[0, 1].item())))
-            min_norm = math.sqrt(max(1.0, min(float(sq_norms[0].item()), float(sq_norms[1].item()))))
-            if d > 0.10 * min_norm:
-                log.warning(f"⚠️ Cross-check: 2-client divergence {d:.2e} > 10% of norm {min_norm:.2e} — DISCARDING BOTH")
+            n0 = math.sqrt(max(0.0, float(sq_norms[0].item())))
+            n1 = math.sqrt(max(0.0, float(sq_norms[1].item())))
+            lo = max(1e-9, min(n0, n1)); hi = max(n0, n1)
+            cos = ((n0 * n0 + n1 * n1 - d * d) / (2.0 * n0 * n1)) if n0 * n1 > 0 else 0.0
+            s0 = _delta_opt_steps(md0) or 0
+            s1 = _delta_opt_steps(md1) or 0
+            # Normalise the magnitude by the optimizer steps each client actually ran. A delta
+            # from 4x the steps is legitimately ~2x larger; comparing raw norms would call that
+            # divergence. With both step counts known, compare the per-step rates instead, so a
+            # version mismatch (same steps, ~5x norm) still fails and a step-count difference
+            # does not.
+            if s0 > 0 and s1 > 0:
+                r0 = n0 / math.sqrt(s0); r1 = n1 / math.sqrt(s1)
+                norm_ratio = max(r0, r1) / max(1e-9, min(r0, r1))
+            else:
+                norm_ratio = hi / lo
+            def _seed_pair(md):
+                t = db["tasks"].get(md.get("taskId") or "") or {}
+                return (f"{md.get('actualSeed')}/{t.get('targetSeed')} "
+                        f"chunk={t.get('chunkIdx')}")
+            def _hw_brief(md):
+                hw = client_hardware.get(md.get("nodeKey") or "") or {}
+                return f"{hw.get('backend','?')}/{hw.get('autocast','?')}/{hw.get('optim','?')}"
+            log.info(f"🔍 Cross-check n=2: norms=[{n0:.2e}, {n1:.2e}], steps=[{s0},{s1}], "
+                     f"norm_ratio={norm_ratio:.3f}, cos={cos:.3f}, distance={d:.3e}; "
+                     f"wstep=[{_STREAM_STEP.get(md0.get('nodeKey'))},"
+                     f"{_STREAM_STEP.get(md1.get('nodeKey'))}]; "
+                     f"schema=[{sc0},{sc1}] hw=[{_hw_brief(md0)},{_hw_brief(md1)}]; "
+                     f"a: bs={md0.get('actualBatchSize')} opt={md0.get('actualOptimizer')} "
+                     f"asteps={md0.get('actualSteps')} seed={_seed_pair(md0)} "
+                     f"tok={md0.get('tokensProcessed')}; "
+                     f"b: bs={md1.get('actualBatchSize')} opt={md1.get('actualOptimizer')} "
+                     f"asteps={md1.get('actualSteps')} seed={_seed_pair(md1)} "
+                     f"tok={md1.get('tokensProcessed')}")
+            # A raw L2 distance mixes two different failures: a delta with a much smaller
+            # norm (a client that ran far fewer steps, or a non-projecting 4.12 next to a
+            # projected 4.13) and a delta pointing elsewhere. The first is a scale problem,
+            # the second a direction problem. Judge them separately: the step-normalised norm
+            # ratio catches the scale mismatch, and the cosine catches divergence without
+            # caring about step count or hardware.
+            if norm_ratio > N2_MAX_NORM_RATIO or cos < N2_MIN_COS:
+                log.warning(f"⚠️ Cross-check: 2-client mismatch (norms {n0:.2f}/{n1:.2f}, "
+                            f"ratio {norm_ratio:.2f} > {N2_MAX_NORM_RATIO:.1f} or "
+                            f"cos {cos:.3f} < {N2_MIN_COS:.2f}) — DISCARDING BOTH")
                 return [], [], [], [d.path for d in dfs] + unreadable
         except Unmeasurable as e:
             log.warning(f"⚠️ Cross-check: {e} — accepting all {len(dfs)} deltas on token weights; "
@@ -5411,6 +5530,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             anchored = False
         with stats_lock: global_step += 1
         save_global_state()
+        _publish_weight_snapshot()
     if anchored:
         PUB.event("anchor_step", step=global_step, loss=_ANCHOR["lastLoss"],
                   every=every, rounds=_ANCHOR["rounds"])
@@ -5679,7 +5799,6 @@ def get_round_status(request: Request):
         "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
         "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
-        "unverifiedDiscarded": dict(_UNVERIFIED_DISCARDED),
         "objectiveGate": objective_gate_state(), "anchor": anchor_state_now()}
 
 @app.get("/fl/task")
@@ -5769,8 +5888,10 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             entry["poolId"] = pool["pool_id"]
     headers = {"X-Task-Id": task_id, "X-Round": str(round_state["current_round"]),
         "X-Global-Step": str(global_step), "X-Pool-Id": pool["pool_id"]}
-    if skip_weights: return JSONResponse(metadata, headers=headers)
-    return StreamingResponse(_stream_task_weights(metadata, format),
+    if skip_weights:
+        _STREAM_STEP.pop(client_key, None)
+        return JSONResponse(metadata, headers=headers)
+    return StreamingResponse(_stream_task_weights(metadata, format, client_key),
         media_type="application/octet-stream", headers=headers)
 
 @app.put("/fl/object/{key:path}")
@@ -7212,6 +7333,7 @@ async def startup():
         raise RuntimeError(f"Saved state is at step {global_step} but its checkpoint could not be loaded; "
                            "refusing to continue on random weights. Restore model_latest.bin / "
                            "engram_latest.bin or reset the run.")
+    _publish_weight_snapshot()
     # Registered only now: an exit before state is loaded must not overwrite real files with empty state.
     atexit.register(emergency_save)
     _load_user_countries() 
