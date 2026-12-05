@@ -27,19 +27,41 @@ sys.path.insert(0, str(ROOT))
 from crowdgpt_ng.eval import evaluate, load_manifest  # noqa: E402
 
 
-def checkpoint_logits(path: Path, manifest, device_name: str):
+def checkpoint_logits(path: Path, manifest, device_name: str,
+                      engram_path: Path | None = None, use_engram: bool = True):
     import torch
     import client as ng_client
 
     device = torch.device(device_name)
-    model = ng_client.SotaGPT(device.type.upper() if device.type != "cpu" else "CPU",
-                              device, gpu_layers=ng_client.N_LAYERS, bs=1,
-                              sl=manifest.seq_len)
+    prev_engram_active = getattr(ng_client, "ENGRAM_ACTIVE", True)
+    ng_client.ENGRAM_ACTIVE = bool(use_engram)
+    try:
+        model = ng_client.SotaGPT(device.type.upper() if device.type != "cpu" else "CPU",
+                                  device, gpu_layers=ng_client.N_LAYERS, bs=1,
+                                  sl=manifest.seq_len)
+    finally:
+        ng_client.ENGRAM_ACTIVE = prev_engram_active
     weights = np.fromfile(path, dtype=np.float32)
     if weights.size != ng_client._calc_model_size():
         raise SystemExit(f"checkpoint has {weights.size} params, model expects "
                          f"{ng_client._calc_model_size()}")
     model.load_base_weights(torch.from_numpy(weights))
+    if use_engram:
+        if engram_path is None:
+            cand = path.with_name(path.name.replace("model_", "engram_"))
+            if cand != path and cand.exists():
+                engram_path = cand
+            elif (path.parent / "engram_latest.bin").exists():
+                engram_path = path.parent / "engram_latest.bin"
+        if engram_path is not None and engram_path.exists():
+            eng = np.fromfile(engram_path, dtype=np.float32)
+            expected_eng = int(model.engram.table.weight.numel())
+            if eng.size != expected_eng:
+                raise SystemExit(f"engram checkpoint has {eng.size} params, model expects "
+                                 f"{expected_eng}")
+            model.engram.table.weight.data.copy_(
+                torch.from_numpy(eng).view(model.engram.table.weight.shape)
+            )
     model.eval()
 
     def logits_fn(input_ids):
@@ -56,6 +78,10 @@ def main() -> int:
     parser.add_argument("--root", default=None)
     parser.add_argument("--mode", choices=("uniform", "checkpoint"), default="uniform")
     parser.add_argument("--checkpoint", default=str(ROOT / "checkpoints" / "model_latest.bin"))
+    parser.add_argument("--engram", default=None,
+                        help="Path to engram fp32 checkpoint (defaults to sibling engram_*.bin)")
+    parser.add_argument("--no-engram", action="store_true",
+                        help="Disable engram lookup during evaluation")
     parser.add_argument("--windows", type=int, default=16)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cpu")
@@ -70,7 +96,9 @@ def main() -> int:
             return np.full((manifest.seq_len, vocab), baseline, dtype=np.float64)
         model_id = "uniform-reference"
     else:
-        logits_fn = checkpoint_logits(Path(args.checkpoint), manifest, args.device)
+        eng_path = Path(args.engram) if args.engram else None
+        logits_fn = checkpoint_logits(Path(args.checkpoint), manifest, args.device,
+                                      engram_path=eng_path, use_engram=not args.no_engram)
         model_id = str(args.checkpoint)
 
     report = evaluate(manifest, logits_fn, root=args.root, count=args.windows,

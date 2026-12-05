@@ -27,6 +27,7 @@ from outer_step import (  # noqa: E402
     DEFAULT_MOMENTUM,
     MAX_MOMENTUM,
     buffer_bytes,
+    nesterov_step,
     nesterov_update,
     resolve_momentum,
     streaming_scales,
@@ -41,13 +42,12 @@ def _rounds(n_rounds=3, size=16, seed=0):
 
 def _vector_path(theta0, rounds, *, lr, momentum, nesterov=True):
     theta = theta0.clone()
-    prev_grad = None
+    vel = None
     for deltas in rounds:
         mean = theta + sum(eff * d for d, eff in deltas)
         grad = theta - mean
-        theta = nesterov_update(theta, grad, prev_grad, lr=lr, momentum=momentum,
-                                nesterov=nesterov)
-        prev_grad = grad
+        theta, vel = nesterov_step(theta, grad, vel, lr=lr, momentum=momentum,
+                                   nesterov=nesterov)
     return theta
 
 
@@ -58,7 +58,7 @@ def _streaming_path(theta0, rounds, *, lr, momentum, nesterov=True):
     for deltas in rounds:
         scales = streaming_scales(lr=lr, momentum=momentum, nesterov=nesterov)
         w = w + scales["carry"] * carried
-        carried = torch.zeros_like(w)
+        carried = carried * scales["decay"]
         for d, eff in deltas:
             w = w + scales["weight"] * eff * d
             carried = carried + scales["buffer"] * eff * d
@@ -122,6 +122,21 @@ def test_resolve_momentum_parses_and_clamps():
     assert resolve_momentum("nan") == 0.0
     assert resolve_momentum("garbage") == 0.0
     assert resolve_momentum("garbage", default=DEFAULT_MOMENTUM) == DEFAULT_MOMENTUM
+
+
+def test_streaming_matches_pytorch_sgd_nesterov():
+    """Exact equivalence to PyTorch's canonical DiLoCo outer optimizer."""
+    theta0 = torch.randn(16, generator=torch.Generator().manual_seed(21))
+    rounds = _rounds(6, seed=22)
+    for nesterov in (True, False):
+        p = torch.nn.Parameter(theta0.clone())
+        opt = torch.optim.SGD([p], lr=0.05, momentum=0.9, nesterov=nesterov)
+        for deltas in rounds:
+            opt.zero_grad()
+            p.grad = -sum(eff * d for d, eff in deltas)
+            opt.step()
+        got = _streaming_path(theta0, rounds, lr=0.05, momentum=0.9, nesterov=nesterov)
+        assert torch.allclose(p.detach(), got, atol=1e-6)
 
 
 def test_buffer_bytes_reports_the_memory_guard_cost():
