@@ -282,14 +282,11 @@ HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
 CROWDGPT_AGG_MODE = "online"
 
 # Outer momentum, as DiLoCo defines it (outer_step.streaming_scales).  The algebra is:
-#     w += carry * g                       # once, at the top of every aggregation call
-#     g  = 0
-#     per delta: w += weight * eff * d ; g += buffer * eff * d      # buffer = -1
-# so `g` ends up holding `-sum(eff_i * d_i)`, the round's gradient, and `carry = lr*beta`
-# applies it on the NEXT call.  It was off for a real reason: with `eff` summing to N instead
-# of 1 (see the weight budget below) the carry was applied N times per round and multiplied
-# the step by (1+beta)/(1-beta) * N/2.  Once the budget makes sum(eff) == 1 per round, one
-# carry per update is exactly beta over ~10 updates, and 0.9 is the published value.
+#     w += carry * v                       # once, at the start of every update
+#     v *= decay                           # beta: preserves velocity EMA v_t = beta*v_{t-1} + g_t
+#     per delta: w += weight * eff * d ; v += buffer * eff * d      # buffer = -1
+# so `v` holds the true velocity `v_t = beta*v_{t-1} - sum(eff_i * d_i)` and the update
+# matches PyTorch SGD(lr, momentum=beta, nesterov=True) exactly.
 CROWDGPT_OUTER_MOMENTUM = 0.9
 
 # Denominator for the online per-pool scale.  A pool contributing this many tokens gets
@@ -730,9 +727,15 @@ def _dense_delta_to_spk1(path: str, model_size: int, frac: float):
         probe.partition(probe.size - k)      # in place, on the throwaway copy
         thr = probe[probe.size - k]
         del probe
-        keep = np.flatnonzero(mag >= thr)    # `mag` is still in original order → ascending
+        # Keep every strictly larger entry first; only break ties at `thr` by index so
+        # bf16 ties in `wte` (early indices) cannot evict strictly larger block deltas.
+        gt = np.flatnonzero(mag > thr)
+        if gt.size < k:
+            eq = np.flatnonzero(mag == thr)[:k - gt.size]
+            keep = np.union1d(gt, eq)
+        else:
+            keep = gt[:k]
         del mag
-        if keep.size > k: keep = keep[:k]    # ties at the threshold: keep exactly k
         # Second read for the sign bits: the magnitude array above is masked, the values are not.
         bits = np.fromfile(path, dtype=np.uint16)
         idx = torch.from_numpy(keep.astype(np.int64))
@@ -1150,15 +1153,9 @@ FL_CONFIG = {
     "CONSENSUS_REQUIRED": 1, "CHECKPOINT_INTERVAL": 1,
     "MAX_CHECKPOINTS": int(os.getenv("CROWDGPT_MAX_CHECKPOINTS", "1")),
     "DELTA_NORM_BASE": 500.0, "DELTA_NORM_ABSOLUTE_MAX": 5000.0,
-    # In online mode a pool is scaled by tokens_pool / tokens_per_round, so the weights of a
-    # round sum to 1 exactly as they do in round mode: the movement per round is proportional
-    # to this LR in BOTH modes, and the LR therefore has the same meaning.  What online buys is
-    # ~N updates instead of 1, at a gradient ~sqrt(N) times noisier; the small-batch scaling
-    # that turns that into faster convergence is to go UP by up to sqrt(N) ~ 10.  3.0 is 3x the
-    # per-round movement of the round-mode lr=1.0, and ROUND_WEIGHT_BUDGET now guarantees the
-    # round cannot exceed 1.0 of weight, so 3.0 means 3.0.  Before the budget this same 3.0
-    # was measured at 7.9x, which is what "it moves but does not converge" looked like.
-    "SERVER_LR": 3.0, "WEIGHT_DECAY": 0.00,
+    # DiLoCo's standard outer LR with true Nesterov momentum (beta=0.9) is 0.7 (arXiv 2311.08105).
+    # Overridable via CROWDGPT_SERVER_LR.
+    "SERVER_LR": 0.7, "WEIGHT_DECAY": 0.00,
     "MAX_WEIGHT_NORM": 10000000000.0,
     # A3: per-delta clip is a tripwire, not a routine nonlinearity (~10x the norm a normal
     # round produces).  When it fires it is logged; tune it from the sweep's measured ‖Δ‖.
@@ -1180,9 +1177,10 @@ def _env_int(name, default):
 def _env_float(name, default):
     try: return float(os.getenv(name, str(default)))
     except Exception: return default
-# FL_CONFIG is built before _env_float exists; apply the env override here.
+# FL_CONFIG is built before _env_float exists; apply the env overrides here.
 FL_CONFIG["MAX_DELTA_APPLY_NORM"] = _env_float("CROWDGPT_MAX_DELTA_APPLY_NORM",
                                                FL_CONFIG["MAX_DELTA_APPLY_NORM"])
+FL_CONFIG["SERVER_LR"] = _env_float("CROWDGPT_SERVER_LR", FL_CONFIG["SERVER_LR"])
 def _parse_cidrs(raw):
     nets = []
     for part in (raw or "").split(","):
@@ -1279,7 +1277,7 @@ if CROSS_CHECK["COHORT_SIZE"] < 2: CROSS_CHECK["COHORT_SIZE"] = 3
 #   "strict" like "arch" but also the same card model (4090 with 4090 only)
 #   "on"     previous behaviour (bf16 pools may mix generations)
 # Power-solo pools are not cross-checked, so they keep the client's native precision in every mode.
-POOL_BF16 = False #os.getenv("CROWDGPT_POOL_BF16", "arch").strip().lower()
+POOL_BF16 = (os.getenv("CROWDGPT_POOL_BF16", "arch") or "arch").strip().lower()
 if POOL_BF16 not in ("off", "arch", "strict", "on"): POOL_BF16 = "arch"
 if CROSS_CHECK["MAX_OVERFLOW"] < 0: CROSS_CHECK["MAX_OVERFLOW"] = 0
 if CROSS_CHECK["MAX_OVERFLOW"] > 2: CROSS_CHECK["MAX_OVERFLOW"] = 2
@@ -2811,8 +2809,11 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         return new_pool
 
 def _build_task_payload(pool: dict, client_key: str) -> dict:
+    _task_meta = db["tasks"].get(pool["task_id"]) or {}
+    _created_ms = int(_task_meta.get("createdAt") or int(pool.get("activated_at", time.time()) * 1000))
     metadata = {
         "taskId": pool["task_id"], "globalStep": global_step,
+        "createdAt": _created_ms,
         "currentRound": round_state["current_round"],
         "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS, "modelConfig": MODEL_CONFIG,
         "weightFormat": "bf16",
@@ -3365,7 +3366,9 @@ def initialize_model():
     # clients compute their sparse deltas against.
     # NOTE: this only affects a cold start. load_engram_weights() replaces it from
     # the checkpoint right after, so a live run is untouched.
-    torch.manual_seed(42)
+    # Distinct seed from build_init_weights() (seed 42) so the first 151,669 engram
+    # rows do not start bit-for-bit identical to wte.weight.
+    torch.manual_seed(43)
     global_engram_weights = (torch.randn(ENG_PARAMS) * 0.02).float()
     wn = flat_norm(global_weights)
     exp = expected_init_norm(MODEL_CONFIG)
@@ -3543,17 +3546,22 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                 formats = [("model_bf16.safetensors", torch.bfloat16), ("engram_bf16.safetensors", torch.bfloat16)]
                 if _save_fp32: formats.extend([("model_fp32.safetensors", torch.float32), ("engram_fp32.safetensors", torch.float32)])
                 else: log.info("⚠️ Skipping FP32 HF uploads to preserve RAM")
-                for fn, dtype in formats:
-                    src = global_weights if fn.startswith("model_") else global_engram_weights
-                    w = src.cpu().to(dtype)
-                    save_file({"weights": w}, str(temp_dir / fn))
-                    del w; gc.collect(); _trim_heap()
+                # Snapshot under _apply_lock so online updates cannot tear the checkpoint
+                # mid-serialization or desync model_bf16, engram_bf16, and globalStep.
+                with _apply_lock:
+                    step_snap = int(global_step)
+                    round_snap = int(round_state["current_round"])
+                    for fn, dtype in formats:
+                        src = global_weights if fn.startswith("model_") else global_engram_weights
+                        w = src.cpu().to(dtype)
+                        save_file({"weights": w}, str(temp_dir / fn))
+                        del w; gc.collect(); _trim_heap()
                 config_data = {"architecture": MODEL_CONFIG["architecture"], "vocabSize": MODEL_CONFIG["vocabSize"],
                     "dim": MODEL_CONFIG["dim"], "nLayers": MODEL_CONFIG["nLayers"],
                     "nHeads": MODEL_CONFIG["nHeads"], "nKvHeads": MODEL_CONFIG["nKvHeads"],
                     "headDim": MODEL_CONFIG["headDim"], "maxSeqLen": MODEL_CONFIG["maxSeqLen"],
                     "mlpHidden": MODEL_CONFIG["mlpHidden"], "weightTying": MODEL_CONFIG["weightTying"],
-                    "globalStep": global_step, "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
+                    "globalStep": step_snap, "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
                     "uploadedAt": datetime.now(timezone.utc).isoformat()}
                 with open(temp_dir / "training_state.json", 'w', encoding='utf-8') as f: json.dump(config_data, f, indent=2)
                 _audit_jsonl = BASE_DIR / "data" / "public_rounds.jsonl"
@@ -3561,12 +3569,12 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                 _nutrition = DATA_DIR / "nutrition.json"
                 if _nutrition.exists(): shutil.copy2(_nutrition, temp_dir / "nutrition.json")
                 commit = api.upload_folder(folder_path=str(temp_dir), repo_id=HF_REPO_ID, repo_type="model",
-                    commit_message=f"Update step {global_step} round {round_state['current_round']}")
+                    commit_message=f"Update step {step_snap} round {round_snap}")
                 rev = _extract_commit_sha(commit) or _latest_hf_revision()
-                if rev and _set_hf_revision(rev, global_step):
+                if rev and _set_hf_revision(rev, step_snap):
                     last_hf_upload_time = time.time()
-                    PUB.event("hf_upload", step=global_step)
-                    log.info(f"✅ Uploaded to HF at step {global_step}")
+                    PUB.event("hf_upload", step=step_snap)
+                    log.info(f"✅ Uploaded to HF at step {step_snap}")
                     return True
             except Exception as e:
                 log.error(f"❌ HF upload failed (attempt {attempt}): {e}")
@@ -4102,11 +4110,14 @@ def round_watchdog():
                     else: log.warning("⚠️ Round ended with no completed pools")
                     ended_round_started_at = round_state["round_start_time"]
                     with shard_lock:
-                        # Next round's per-pool scale uses this round's real token count, so
-                        # TARGET_TOKENS_PER_ROUND is measured, never guessed.
+                        # Smooth next round's per-pool token denominator with a 50/50 EMA
+                        # floored at 10% of TARGET_TOKENS_PER_ROUND so one quiet round cannot
+                        # collapse `est` and zero out most of the next round's pools.
                         _spent = _ROUND_WEIGHT["applied"]
                         if _ROUND_TOKENS["seen"] > 0:
-                            _ROUND_TOKENS["est"] = float(_ROUND_TOKENS["seen"])
+                            _floor = max(1.0, 0.1 * float(TARGET_TOKENS_PER_ROUND))
+                            _ema = 0.5 * float(_ROUND_TOKENS["est"]) + 0.5 * float(_ROUND_TOKENS["seen"])
+                            _ROUND_TOKENS["est"] = max(_floor, _ema)
                             _save_round_tokens()
                         _ROUND_TOKENS["seen"] = 0
                         _ROUND_WEIGHT["applied"] = 0.0
@@ -4485,6 +4496,8 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 if delta_norm > max_allowed:
                     _scale = max_allowed / delta_norm
                     delta_metadata["normalized"] = True
+                    delta_metadata["unclipped_norm"] = float(delta_norm)
+                    delta_metadata["delta_norm"] = float(max_allowed)
                     log.warning(f"⚠️ {client_key}: sparse delta ‖δ‖={delta_norm:.1f} > "
                                 f"{max_allowed:.1f}; rescaling entry values by {_scale:.4f}")
                     sparse_vals = sparse_vals.mul(_scale)
@@ -4500,6 +4513,8 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             elif delta_norm > max_allowed:
                 scale_factor = max_allowed / delta_norm
                 delta_metadata["normalized"] = True
+                delta_metadata["unclipped_norm"] = float(delta_norm)
+                delta_metadata["delta_norm"] = float(max_allowed)
                 with open(temp_delta_path, 'rb') as in_f, open(final_delta_path, 'wb') as out_f:
                     mb = json.dumps(delta_metadata).encode('utf-8')
                     out_f.write(struct.pack('<I', len(mb))); out_f.write(mb)
@@ -5217,6 +5232,13 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     # would move the engram once per pool instead of once per round — ~N times too fast.
     # In round mode sum(pool_w) == 1.0 exactly, so this is a no-op there.
     pw_total = float(sum(pool_w)) if pool_w else 0.0
+    if pw_total <= 0.0:
+        log.warning("⚖️ Round weight budget exhausted (pw_total=0); skipping update without mutating weights or step")
+        for pool_result in ready_pool_list:
+            for path, _weight in pool_result.get("deltas", []):
+                try: os.remove(path)
+                except Exception: pass
+        return
     log.info(f"🧮 Merging {n_pools} pool result(s) "
              f"(lr={lr:.4f}, pool_w={[round(x, 4) for x in pool_w]}, wd={wd}, "
              f"delta_cap={cap}, max_norm={mxn}, targetOptSteps={n_ref or 'legacy'})")
@@ -5237,30 +5259,15 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     if mom > 0 and grad_buf is None:
         mom = 0.0
     oscale = _outer_scales(lr=lr, momentum=mom) if mom > 0 else None
-    with shard_lock:
-        if grad_buf is not None:
-            # The carried term is added once per round, then the buffer becomes this
-            # round's gradient (accumulated delta by delta below).
-            global_weights.add_(grad_buf, alpha=oscale["carry"])
-            grad_buf.zero_()
-        pre_norm_sq = 0.0; cs = 10_000_000
-        for i in range(0, MODEL_SIZE, cs):
-            chunk = global_weights[i:i + cs].float()
-            pre_norm_sq += torch.sum(chunk * chunk).item()
-            del chunk
-        pre_norm = math.sqrt(pre_norm_sq)
-        global_weights.mul_(1.0 - lr * wd)
     engram_accumulator = {}
     row_lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
     total_applied = 0; total_tokens = 0; clipped_count = 0; rejected_count = 0
     step_scaled = 0; legacy_steps = 0; step_scales = []; pool_n_refs = []
+    # Validate deltas before mutating global_weights or outer momentum so an all-rejected
+    # batch never shifts weights, decays velocity, or advances global_step.
+    validated = []
     for pool_result, pw in zip(ready_pool_list, pool_w):
         pool_id = pool_result["pool_id"]
-        # A3's reference is the step count *this pool's round* asked for: the round budget is
-        # hardware-scaled, so one global number would rescale a homogeneous pool on a bigger
-        # card (63 steps -> clamp(16/63) = 0.5) and silently halve its delta.  Pools that do not
-        # declare a budget fall back to the count their survivors agree on, then to the global
-        # nominal value.
         _ptarget = pool_result.get("target_steps")
         if _ptarget:
             pool_n_ref = _round_ref_steps(_ptarget) or n_ref
@@ -5269,91 +5276,109 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             pool_n_ref = int(_pstats.get("optimizerSteps") or 0) or n_ref
         pool_n_refs.append(pool_n_ref)
         for path, weight in pool_result["deltas"]:
-            try:
-                md = _delta_metadata(path)
-                if md is None:
-                    log.error(f"🚨 REJECTING {path}: metadata missing/corrupt")
-                    rejected_count += 1
-                    try: os.remove(path)
-                    except Exception: pass
-                    continue
-                dnorm = float(md.get("delta_norm", 0.0))
-                if not math.isfinite(dnorm) or dnorm <= 0:
-                    log.error(f"🚨 REJECTING {path}: delta_norm={dnorm}")
-                    rejected_count += 1
-                    try: os.remove(path)
-                    except Exception: pass
-                    continue
-                try:
-                    df = open_delta(path, MODEL_SIZE)
-                    actual_norm = _compute_norm_server(path, MODEL_SIZE)
-                    if actual_norm <= 0:
-                        log.error(f"🚨 REJECTING {path}: actual norm=0 or NaN/Inf")
-                        rejected_count += 1
-                        try: os.remove(path)
-                        except Exception: pass
-                        continue
-                    ratio_check = actual_norm / dnorm
-                    if ratio_check < 0.8 or ratio_check > 1.25:
-                        log.error(f"🚨 REJECTING {path}: metadata={dnorm:.2f} vs actual={actual_norm:.2f}")
-                        rejected_count += 1
-                        try: os.remove(path)
-                        except Exception: pass
-                        continue
-                except Exception as e:
-                    log.error(f"🚨 REJECTING {path}: open_delta failed: {e}")
-                    rejected_count += 1
-                    try: os.remove(path)
-                    except Exception: pass
-                    continue
-                scale = (cap / dnorm) if (dnorm > cap > 0) else 1.0
-                if scale < 1.0:
-                    clipped_count += 1
-                    log.warning(f"⚠️ Delta cap tripped for {path}: ‖δ‖={dnorm:.1f} > cap={cap:.1f}; scaled by {scale:.4f}")
-                # A3: normalise by the number of optimizer steps the delta actually took, so a
-                # volunteer that ran fewer/more steps than the round target contributes the
-                # right *rate*, not the right *distance*.  Legacy deltas are applied as-is.
-                if _delta_opt_steps(md) is None:
-                    step_scale = 1.0
-                    legacy_steps += 1
-                else:
-                    step_scale = _step_scale(pool_n_ref, md)
-                    if step_scale != 1.0: step_scaled += 1
-                step_scales.append(round(step_scale, 4))
-                eff = pw * weight * step_scale * scale
-                if weight > 0:
-                    with shard_lock:
-                        if grad_buf is None:
-                            stream_add_base_delta(global_weights, df, lr * eff)
-                        else:
-                            stream_add_base_delta_pair(global_weights,
-                                                       oscale["weight"] * eff,
-                                                       grad_buf, oscale["buffer"] * eff, df)
-                    eng_idx, eng_val = read_engram_tail(df, MODEL_CONFIG["dim"])
-                    if eng_idx is not None and len(eng_idx) > 0:
-                        evf = eng_val.float()
-                        rn = evf.norm(dim=1)
-                        ok = torch.isfinite(rn)
-                        rscale = torch.where(ok, torch.clamp(row_lim / rn.clamp_min(1e-12), max=1.0), torch.zeros_like(rn))
-                        evf = (torch.where(ok.unsqueeze(1), evf, torch.zeros_like(evf)) * rscale.unsqueeze(1))
-                        for idx, val, okk in zip(eng_idx.tolist(), evf, ok.tolist()):
-                            if not okk or not (0 <= idx < ENG_NUM_BUCKETS): continue
-                            if idx not in engram_accumulator:
-                                # [weighted sum, raw weight (trust ramp), effective weight (average)]
-                                engram_accumulator[idx] = [torch.zeros(MODEL_CONFIG["dim"], dtype=torch.float32), 0.0, 0.0]
-                            acc = engram_accumulator[idx]
-                            acc[0] += val * eff
-                            acc[1] += weight
-                            acc[2] += eff
-                total_applied += 1
-                total_tokens += df.tokens
-            except Exception as e:
-                log.error(f"Failed to apply {path} (pool {pool_id}): {e}")
-                import traceback; traceback.print_exc()
-            finally:
+            md = _delta_metadata(path)
+            if md is None:
+                log.error(f"🚨 REJECTING {path}: metadata missing/corrupt")
+                rejected_count += 1
                 try: os.remove(path)
                 except Exception: pass
-                gc.collect(); _trim_heap()
+                continue
+            dnorm = float(md.get("delta_norm", 0.0))
+            if not math.isfinite(dnorm) or dnorm <= 0:
+                log.error(f"🚨 REJECTING {path}: delta_norm={dnorm}")
+                rejected_count += 1
+                try: os.remove(path)
+                except Exception: pass
+                continue
+            try:
+                df = open_delta(path, MODEL_SIZE)
+                actual_norm = _compute_norm_server(path, MODEL_SIZE)
+                if actual_norm <= 0:
+                    log.error(f"🚨 REJECTING {path}: actual norm=0 or NaN/Inf")
+                    rejected_count += 1
+                    try: os.remove(path)
+                    except Exception: pass
+                    continue
+                ratio_check = actual_norm / dnorm
+                if ratio_check < 0.8 or ratio_check > 1.25:
+                    log.error(f"🚨 REJECTING {path}: metadata={dnorm:.2f} vs actual={actual_norm:.2f}")
+                    rejected_count += 1
+                    try: os.remove(path)
+                    except Exception: pass
+                    continue
+            except Exception as e:
+                log.error(f"🚨 REJECTING {path}: open_delta failed: {e}")
+                rejected_count += 1
+                try: os.remove(path)
+                except Exception: pass
+                continue
+            scale = (cap / dnorm) if (dnorm > cap > 0) else 1.0
+            if scale < 1.0:
+                clipped_count += 1
+                log.warning(f"⚠️ Delta cap tripped for {path}: ‖δ‖={dnorm:.1f} > cap={cap:.1f}; scaled by {scale:.4f}")
+            if _delta_opt_steps(md) is None:
+                step_scale = 1.0
+                legacy_steps += 1
+            else:
+                step_scale = _step_scale(pool_n_ref, md)
+                if step_scale != 1.0: step_scaled += 1
+            step_scales.append(round(step_scale, 4))
+            eff = pw * weight * step_scale * scale
+            validated.append((pool_id, path, weight, df, eff))
+    if not validated:
+        log.warning(f"⚠️ All {rejected_count} delta(s) rejected; skipping update without mutating weights or step")
+        return
+    with shard_lock:
+        # Measure pre_norm BEFORE momentum carry and weight decay so the sanity gate
+        # checks the true pre-update norm.
+        pre_norm_sq = 0.0; cs = 10_000_000
+        for i in range(0, MODEL_SIZE, cs):
+            chunk = global_weights[i:i + cs].float()
+            pre_norm_sq += torch.sum(chunk * chunk).item()
+            del chunk
+        pre_norm = math.sqrt(pre_norm_sq)
+        if grad_buf is not None:
+            # True DiLoCo Nesterov/heavy-ball velocity recurrence:
+            #   w += carry * v_{t-1}; v <- beta * v_{t-1}; then v += -sum(eff * d).
+            global_weights.add_(grad_buf, alpha=oscale["carry"])
+            grad_buf.mul_(oscale["decay"])
+        if wd > 0.0:
+            global_weights.mul_(1.0 - lr * wd * pw_total)
+    for pool_id, path, weight, df, eff in validated:
+        try:
+            if weight > 0:
+                with shard_lock:
+                    if grad_buf is None:
+                        stream_add_base_delta(global_weights, df, lr * eff)
+                    else:
+                        stream_add_base_delta_pair(global_weights,
+                                                   oscale["weight"] * eff,
+                                                   grad_buf, oscale["buffer"] * eff, df)
+                eng_idx, eng_val = read_engram_tail(df, MODEL_CONFIG["dim"])
+                if eng_idx is not None and len(eng_idx) > 0:
+                    evf = eng_val.float()
+                    rn = evf.norm(dim=1)
+                    ok = torch.isfinite(rn)
+                    rscale = torch.where(ok, torch.clamp(row_lim / rn.clamp_min(1e-12), max=1.0), torch.zeros_like(rn))
+                    evf = (torch.where(ok.unsqueeze(1), evf, torch.zeros_like(evf)) * rscale.unsqueeze(1))
+                    for idx, val, okk in zip(eng_idx.tolist(), evf, ok.tolist()):
+                        if not okk or not (0 <= idx < ENG_NUM_BUCKETS): continue
+                        if idx not in engram_accumulator:
+                            # [eff-weighted sum, raw weight (trust ramp), eff weight sum]
+                            engram_accumulator[idx] = [torch.zeros(MODEL_CONFIG["dim"], dtype=torch.float32), 0.0, 0.0]
+                        acc = engram_accumulator[idx]
+                        acc[0] += val * eff
+                        acc[1] += weight
+                        acc[2] += eff
+            total_applied += 1
+            total_tokens += df.tokens
+        except Exception as e:
+            log.error(f"Failed to apply {path} (pool {pool_id}): {e}")
+            import traceback; traceback.print_exc()
+        finally:
+            try: os.remove(path)
+            except Exception: pass
+            gc.collect(); _trim_heap()
     with shard_lock:
         norm_sq = 0.0; cs = 10_000_000
         for i in range(0, MODEL_SIZE, cs):
@@ -5369,16 +5394,10 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 if not (load_model_weights() and load_engram_weights()):
                     log.error("🚨 Revert reload FAILED; in-memory weights still contain the discarded round")
                 if grad_buf is not None:
-                    # The round was discarded, so its gradient is not a real gradient:
-                    # carrying it would push the next round with momentum from an
-                    # update that never happened.
+                    # The round was discarded, so its velocity is invalid: reset to zero.
                     grad_buf.zero_()
                     log.warning("Outer momentum buffer reset after revert")
                 with stats_lock: global_step = step_before
-                for pool_result in ready_pool_list:
-                    for path, _w in pool_result.get("deltas", []):
-                        try: os.remove(path)
-                        except Exception: pass
                 return
             else:
                 log.info(f"✅ Norm sanity: {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f})")
@@ -5391,9 +5410,11 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             for idx, (vs, ws, weff) in engram_accumulator.items():
                 if weff > 0:
                     trust = min(1.0, ws / ftw) if ftw > 0 else 1.0
-                    avg = vs / weff
                     sp = idx * MODEL_CONFIG["dim"]; ep = sp + MODEL_CONFIG["dim"]
-                    global_engram_weights[sp:ep] += avg * (lr * trust * pw_total)   # pool_w/step_scale/trust folded into avg
+                    # `vs` already carries `pw * weight * step_scale * scale`, matching
+                    # `stream_add_base_delta` so clipping, step scaling, and sparse-bucket
+                    # pool weighting are preserved instead of divided out.
+                    global_engram_weights[sp:ep] += vs * (lr * trust)
             del engram_accumulator
             gc.collect(); _trim_heap()
         every = anchor_every()
@@ -6605,9 +6626,14 @@ def _reset_weights_to_init():
     """Same initialisation as startup (initialize_model): mode-aware base init + N(0, 0.02) engram."""
     global global_weights, global_engram_weights, global_step, global_stats, lora_stats
     global_weights = build_init_weights()
-    torch.manual_seed(42)          # same stream as initialize_model: must match it
+    torch.manual_seed(43)          # same stream as initialize_model: must match it
     global_engram_weights = (torch.randn(ENG_PARAMS) * 0.02).float()
     global_step = 0
+    _ROUND_TOKENS.update(est=float(TARGET_TOKENS_PER_ROUND), seen=0)
+    _ROUND_WEIGHT["applied"] = 0.0
+    try:
+        if os.path.exists(_ROUND_TOKENS_FILE): os.unlink(_ROUND_TOKENS_FILE)
+    except OSError: pass
     _OUTER.update(grad=None, rounds=0)
     loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None, "history": []}); _save_loss_state()
     global_stats = {"totalTokens": 0, "totalSteps": 0, "lastLoss": 0.0, "lossHistory": []}

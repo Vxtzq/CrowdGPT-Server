@@ -1,35 +1,35 @@
 """DiLoCo's outer step, as the aggregator needs it.
 
 DiLoCo differs from plain federated averaging by one thing: the *outer* optimizer
-has momentum across rounds. Each round a peer trains locally from the current
-global weights and ships a delta; the aggregator moves the global weights by
-`lr * (delta + momentum * (delta - previous_delta))` instead of by the raw mean.
-Without that term the whole method degenerates into FedAvg, which is why the
-server had to grow this module: `client.py` can only declare inner steps, the
-momentum belongs to whoever merges.
+has Nesterov momentum across rounds (arXiv 2311.08105, Algorithm 1 / PyTorch
+``SGD(lr, momentum=beta, nesterov=True)``).
+
+Let ``g_t = theta_{t-1} - mean_client_weights = -s_t`` be round ``t``'s outer
+pseudo-gradient, where ``s_t = sum_i eff_i * d_i`` is the weighted delta sum.
+With velocity buffer ``v_t``:
+
+    v_t = beta * v_{t-1} + g_t
+    Nesterov:   theta_t = theta_{t-1} - lr * (g_t + beta * v_t)
+                        = theta_{t-1} + lr * (1 + beta) * s_t - lr * beta^2 * v_{t-1}
+    Heavy-ball: theta_t = theta_{t-1} - lr * v_t
+                        = theta_{t-1} + lr * s_t - lr * beta * v_{t-1}
 
 The complication is that the server never materialises the mean. It streams each
-delta straight into `global_weights` with a scale (`stream_add_base_delta`), so a
-second full vector would be needed to compute the mean, and a third to keep the
-previous gradient. This module supplies the coefficient algebra that makes the
-same update expressible as *two* streaming adds plus one carried vector.
+delta straight into ``global_weights`` with a scale (``stream_add_base_delta``).
+Because both forms depend linearly on ``v_{t-1}`` and ``s_t``, the exact same
+update is expressible in streaming form with one carried velocity vector ``v``:
 
-Convention warning: this follows `crowdgpt_ng.diloco.OuterOptimizer`, which is
-what the measured 306M run used. Its Nesterov form uses the previous *gradient*
-(not an EMA of gradients)::
-
-    step = grad + momentum * (grad - prev_grad)
-
-Textbook heavy-ball (`momentum * prev + grad`) is available via `nesterov=False`
-and gives a different trajectory. Keeping the two switchable is deliberate: the
-measured numbers belong to one of them.
+    w += carry * v                        # once at the start of the step
+    v *= decay                            # beta (NOT zero: preserves velocity EMA)
+    for each delta:
+        w += weight * eff * d
+        v += buffer * eff * d             # buffer = -1.0, so v becomes beta*v + g_t
 """
 
 from __future__ import annotations
 
 # Above this the update is not "momentum", it is divergence: 0.9-0.99 is the range
-# every DiLoCo variant uses, and the outer step is applied once per round (~10-30
-# inner steps), so a value near 1 compounds across very little real work.
+# every DiLoCo variant uses.
 MAX_MOMENTUM = 0.99
 DEFAULT_MOMENTUM = 0.9
 
@@ -52,46 +52,59 @@ def resolve_momentum(raw, *, default: float = 0.0) -> float:
     return max(0.0, min(MAX_MOMENTUM, value))
 
 
+def nesterov_step(theta, grad, velocity=None, *, lr: float,
+                  momentum: float = DEFAULT_MOMENTUM, nesterov: bool = True):
+    """One outer step in vector form, returning ``(new_theta, new_velocity)``.
+
+    Matches PyTorch ``torch.optim.SGD(lr=lr, momentum=momentum, nesterov=nesterov)``
+    with ``grad = theta - mean_client_weights``.
+    """
+    beta = max(0.0, min(MAX_MOMENTUM, float(momentum)))
+    v = grad if velocity is None else (beta * velocity + grad)
+    step = (grad + beta * v) if nesterov else v
+    return theta - lr * step, v
+
+
 def nesterov_update(theta, grad, prev_grad=None, *, lr: float,
                     momentum: float = DEFAULT_MOMENTUM, nesterov: bool = True):
-    """One outer step in vector form: the definition everything else must match.
+    """One outer step in vector form (returns ``new_theta`` only).
 
-    ``theta`` is the pre-round weights, ``grad = theta - mean_client_weights``.
-    Returns the new weights; the caller keeps ``grad`` as the next ``prev_grad``.
+    ``prev_grad`` is the carried velocity ``v_{t-1}`` (or ``None`` on step 1).
+    Callers that need to carry velocity across steps should use :func:`nesterov_step`.
     """
-    if prev_grad is None:
-        prev_grad = grad * 0.0
-    if nesterov:
-        step = grad + momentum * (grad - prev_grad)
-    else:
-        step = grad + momentum * prev_grad
-    return theta - lr * step
+    new_theta, _ = nesterov_step(theta, grad, prev_grad, lr=lr,
+                                 momentum=momentum, nesterov=nesterov)
+    return new_theta
 
 
 def streaming_scales(*, lr: float, momentum: float, nesterov: bool = True) -> dict:
     """Scales for the streaming form, which is what the aggregator can afford.
 
-    Per round, with ``g`` the carried vector and ``d_i`` a delta with effective
-    weight ``eff_i``::
+    Per step, with ``v`` the carried velocity vector (``v_0 = 0``) and ``d_i`` a
+    delta with effective weight ``eff_i``::
 
-        w += carry * g                        # the momentum term, once
-        g  = 0
-        for each delta: w += weight * eff * d ; g += buffer * eff * d
+        w += carry * v                        # apply carried velocity, once
+        v *= decay                            # v <- beta * v_{t-1}
+        for each delta:
+            w += weight * eff * d
+            v += buffer * eff * d             # v <- beta * v_{t-1} + g_t
 
-    The buffer holds the **gradient**, not the delta sum: with
-    ``s = sum(eff_i * d_i)`` the gradient is ``grad = theta - mean = -s``, so
-    ``buffer = -1`` in both variants. It is stored lr-free, so changing the
-    learning-rate schedule does not silently rescale history.
+    With ``s = sum(eff_i * d_i)`` and ``g = -s``, ``buffer = -1.0`` in both
+    variants, stored lr-free so changing the LR schedule does not rescale history.
 
-    Nesterov: ``theta - lr*(grad + b*(grad - grad_prev))``
-    ``= theta + lr*(1+b)*s + lr*b*grad_prev``, hence ``weight = lr*(1+b)`` and
-    ``carry = +lr*b``.
-    Heavy-ball: ``theta - lr*(grad + b*grad_prev) = theta + lr*s - lr*b*grad_prev``,
-    so only the carry sign flips.
+    Nesterov:
+        ``v_t = b*v_{t-1} + g_t``, ``theta - lr*(g_t + b*v_t)``
+        ``= theta + lr*(1+b)*s_t - lr*(b^2)*v_{t-1}``
+        -> ``carry = -lr * b^2``, ``decay = b``, ``weight = lr * (1 + b)``.
+    Heavy-ball:
+        ``v_t = b*v_{t-1} + g_t``, ``theta - lr*v_t``
+        ``= theta + lr*s_t - lr*b*v_{t-1}``
+        -> ``carry = -lr * b``, ``decay = b``, ``weight = lr``.
     """
     beta = max(0.0, min(MAX_MOMENTUM, float(momentum)))
     return {
-        "carry": float(lr) * beta if nesterov else -float(lr) * beta,
+        "carry": -float(lr) * (beta * beta) if nesterov else -float(lr) * beta,
+        "decay": beta,
         "weight": float(lr) * (1.0 + beta) if nesterov else float(lr),
         "buffer": -1.0,
         "factor": (1.0 + beta) if nesterov else 1.0,
@@ -99,5 +112,5 @@ def streaming_scales(*, lr: float, momentum: float, nesterov: bool = True) -> di
 
 
 def buffer_bytes(model_size: int, dtype_size: int = 4) -> float:
-    """Size of the carried gradient in GB, for the memory guard."""
+    """Size of the carried velocity in GB, for the memory guard."""
     return model_size * dtype_size / (1024 ** 3)

@@ -312,7 +312,7 @@ class AggregationV2Test(unittest.TestCase):
         self.assertAlmostEqual(float(server.global_weights.sum()), 3.6, places=2)
 
     def test_outer_momentum_carries_the_previous_gradient(self):
-        """DiLoCo's step: w_t = w_{t-1} + lr*S_t + lr*beta*(S_t - S_{t-1}).
+        """DiLoCo's Nesterov step: v_t = beta*v_{t-1} - S_t, w_t = w_{t-1} + lr*(1+beta)*S_t - lr*beta^2*v_{t-1}.
 
         S_t is the merged delta sum, recovered from a plain run of the same deltas so
         the assertion is against the vector definition, not against the code under test.
@@ -351,8 +351,9 @@ class AggregationV2Test(unittest.TestCase):
         s1 = (w_plain[0] - 0.0) / lr_plain[0]
         s2 = (w_plain[1] - w_plain[0]) / lr_plain[1]
         beta, lr = 0.9, lr_mom[1]
-        expected1 = lr_mom[0] * (1.0 + beta) * s1          # first round: no history
-        expected2 = w_mom[0] + lr * s2 + lr * beta * (s2 - s1)
+        v1 = -s1
+        expected1 = lr_mom[0] * (1.0 + beta) * s1                        # first round: v_0 = 0
+        expected2 = w_mom[0] + lr * (1.0 + beta) * s2 - lr * (beta * beta) * v1
         self.assertTrue(torch.allclose(w_mom[0], expected1, atol=1e-6),
                         (w_mom[0], expected1))
         self.assertTrue(torch.allclose(w_mom[1], expected2, atol=1e-6),
@@ -521,7 +522,7 @@ class AggregationV2Test(unittest.TestCase):
         server.CROSS_CHECK["TARGET_OPT_STEPS"] = 2
         server.FL_CONFIG["MAX_DELTA_APPLY_NORM"] = 12000.0
         # two equal pools: H=1 (step_scale 2) moves row 1 by (3,4); H=2 (step_scale 1) leaves it
-        # alone, so the weighted mean lands at 2/3 of (3,4) — not the unweighted 1/2.
+        # alone. Matching base weights (`eff * delta`), pool A contributes 0.5 * 2 * (3,4) = (3,4).
         pa = self.delta_path("eng_a")
         pb = self.delta_path("eng_b")
         tiny = [0.01] + [0.0] * (MODEL_SIZE - 1)
@@ -533,15 +534,15 @@ class AggregationV2Test(unittest.TestCase):
             self.pool("b", [(pb, 1.0)], tokens=1_000_000, target_steps=64),
         ])
         row = server.global_engram_weights[1 * ENG_DIM:2 * ENG_DIM]
-        # eff_a = 0.5 * 2 = 1.0, eff_b = 0.5 * 1 = 0.5 -> mean = (3,4) * 1.0/1.5 * lr(1.0) * trust(1.0)
-        self.assertAlmostEqual(float(row[0]), 2.0, places=3)
-        self.assertAlmostEqual(float(row[1]), 8.0 / 3.0, places=3)
+        # eff_a = 0.5 * 2 = 1.0, eff_b = 0.5 * 1 = 0.5 -> sum = (3,4) * 1.0 * lr(1.0) * trust(1.0)
+        self.assertAlmostEqual(float(row[0]), 3.0, places=3)
+        self.assertAlmostEqual(float(row[1]), 4.0, places=3)
 
     def test_single_pool_engram_row_is_applied_verbatim(self):
         server.HARDEN["ENGRAM_FULL_TRUST_WEIGHT"] = 0.2
         server.CROSS_CHECK["TARGET_OPT_STEPS"] = 2
         p = self.delta_path("eng_solo")
-        write_delta(p, [0.01] + [0.0] * (MODEL_SIZE - 1), opt_steps=1, eng=([1], [[3.0, 4.0]]))
+        write_delta(p, [0.01] + [0.0] * (MODEL_SIZE - 1), opt_steps=2, eng=([1], [[3.0, 4.0]]))
         server.global_engram_weights = torch.zeros(ENG_BUCKETS * ENG_DIM)
         server.apply_round_aggregation([self.pool("solo", [(p, 1.0)], tokens=1_000_000)])
         row = server.global_engram_weights[1 * ENG_DIM:2 * ENG_DIM]
