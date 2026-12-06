@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Tuple
 
 SERVER = Path(__file__).resolve().parents[1] / "server.py"
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-NAMES = ("_parse_tokens_per_sec", "_throughput_step_cap", "_activate_pool")
+NAMES = ("_parse_tokens_per_sec", "_throughput_step_cap", "_round_time_left_s", "_round_step_cap", "_activate_pool")
 
 POOL_COMPLETE_S = 75 * 60
 FRACTION = 0.6
@@ -56,6 +56,7 @@ def _load(fraction=FRACTION):
         "CROSS_CHECK": {"TARGET_LOCAL_STEPS": 500, "TARGET_BATCH_SIZE": BS, "TARGET_ACCUM_STEPS": ACCUM},
         "MATCHMAKING": {"POOL_COMPLETE_S": POOL_COMPLETE_S, "STEP_BUDGET_FRACTION": fraction},
         "MODEL_CONFIG": {"maxSeqLen": SEQ},
+        "ROUND_END_MARGIN_S": 300,
         "HARDEN": {"MAX_TOKENS_PER_SEC": 1_000_000.0},
         "_pool_target_autocast": lambda pool: "bf16", "_pool_target_optimizer": lambda pool: "adamw_fp32",
         "db": {"tasks": {}}, "current_data_shard": {}, "_persist_pool_activated": lambda pool: None,
