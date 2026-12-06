@@ -281,14 +281,13 @@ HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
 #            same meaning in both modes and the per-round distance stays comparable.
 CROWDGPT_AGG_MODE = "online"
 
-# Outer momentum, as DiLoCo defines it (outer_step.streaming_scales).  The algebra is the
-# one that function returns, and it is a carried GRADIENT, not a velocity:
-#     w += carry * g                       # once, at the start of every update
-#     g  = 0
-#     per delta: w += weight * eff * d ; g += buffer * eff * d      # buffer = -1
-# With carry = lr*beta and weight = lr*(1+beta) that is exactly PyTorch
-# SGD(lr, momentum=beta, nesterov=True). There is no `decay` key: writing one here is what
-# made every aggregation raise KeyError at 23:17 on 2026-12-05 and froze the global step.
+# Outer momentum, as DiLoCo defines it (outer_step.streaming_scales).  The algebra is:
+#     w += carry * v                       # once, at the start of every update
+#     v *= decay                           # beta: preserves velocity EMA v_t = beta*v_{t-1} + g_t
+#     per delta: w += weight * eff * d ; v += buffer * eff * d      # buffer = -1
+# With carry = -lr*beta^2, decay = beta, weight = lr*(1+beta), that matches PyTorch
+# SGD(lr, momentum=beta, nesterov=True) exactly.  Note: server.py and outer_step.py must be
+# deployed together (an outdated outer_step.py without `decay` previously raised KeyError).
 CROWDGPT_OUTER_MOMENTUM = 0.9
 
 # Denominator for the online per-pool scale.  A pool contributing this many tokens gets
@@ -2542,12 +2541,14 @@ def _throughput_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, 
     return capped, tok_s, f", slowest {tok_s:,.0f} tok/s caps {steps}→{capped} ({budget_min:.0f} min budget)"
 
 def _round_time_left_s() -> float:
-    """Seconds until the round the coordinator is serving closes."""
+    """Seconds until the round the coordinator is serving closes (inf if unconfigured)."""
     try:
+        if "round_duration_hours" not in round_state or "round_start_time" not in round_state:
+            return float("inf")
         return (round_state["round_duration_hours"] * 3600.0
                 - (time.time() - round_state["round_start_time"]))
     except Exception:
-        return 0.0
+        return float("inf")
 
 def _round_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, str]:
     """Cut a pool's micro-steps so its training ends before the round does.
@@ -2559,8 +2560,11 @@ def _round_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, str]:
     throughput there is nothing to convert steps into seconds, so the count is left alone and
     the caller's window check (`ROUND_END_MIN_TRAIN_S`) does the work instead.
     """
-    left = _round_time_left_s() - ROUND_END_MARGIN_S
-    if left <= 0: return 0, f", round closes in {_round_time_left_s() / 60:.0f} min"
+    left_raw = _round_time_left_s()
+    if not math.isfinite(left_raw):
+        return steps, ""
+    left = left_raw - ROUND_END_MARGIN_S
+    if left <= 0: return 0, f", round closes in {left_raw / 60:.0f} min"
     rate = None
     for c in clients:
         r = (client_hardware.get(c) or {}).get("tok_s")
@@ -2593,10 +2597,11 @@ def _activate_pool(pool: dict):
     target_steps, slowest_tok_s, step_note = _throughput_step_cap(pool_id, pool["clients"], target_steps)
     # Then the round boundary, and this must happen BEFORE a chunk is taken: a pool that
     # cannot finish inside the round must not consume a chunk or open a task.
+    pre_round_steps = target_steps
     target_steps, round_note = _round_step_cap(pool_id, pool["clients"], target_steps)
     step_note += round_note
     accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
-    if target_steps < 2 * accum:
+    if target_steps <= 0 or (target_steps < pre_round_steps and target_steps < 2 * accum):
         log.info(f"⏳ Pool {pool_id} leaves {_round_time_left_s() / 60:.0f} min in round "
                  f"{round_state['current_round']}: not activating, clients stay waiting")
         return False
@@ -2981,7 +2986,27 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 starved_waiting=_starved_peer_waiting(best),
                 forming_age_s=time.time() - float(best.get("created_at", time.time())),
                 forming_timeout_s=MATCHMAKING["FORMING_TIMEOUT_S"])
-            if n >= target: _activate_pool(best)
+            if n >= target:
+                if _activate_pool(best) is False:
+                    # Round boundary is too close for this pair to finish even 2 optimizer steps:
+                    # undo the join so we do not jam a 2/2 pool in status='forming'.
+                    try: best["clients"].remove(client_key)
+                    except ValueError: pass
+                    if client_pool_map.get(client_key) == best["pool_id"]:
+                        client_pool_map.pop(client_key, None)
+                    if ORCH is not None:
+                        try: ORCH.scheduling.leave_pool(best["pool_id"], client_key)
+                        except Exception: pass
+                    if existing_solo is not None:
+                        if client_key not in existing_solo["clients"]:
+                            existing_solo["clients"].append(client_key)
+                        existing_solo["last_activity"] = time.time()
+                        pools[existing_solo["pool_id"]] = existing_solo
+                        client_pool_map[client_key] = existing_solo["pool_id"]
+                        _persist_pool_created(existing_solo)
+                        return existing_solo
+                    return {"pool_id": best["pool_id"], "clients": [], "status": "forming",
+                            "round": round_state["current_round"]}
             return best
 
         if existing_solo is not None:
@@ -3001,13 +3026,15 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         return new_pool
 
 def _build_task_payload(pool: dict, client_key: str) -> dict:
+    _task_meta = db["tasks"].get(pool["task_id"]) or {}
+    # Server-side pool creation time. Every member of the pool gets the same value, which is
+    # what the client's embedding-projection grace period keys on; a local clock would let two
+    # members of one pool straddle the switch.
+    _created_ms = int(_task_meta.get("createdAt") or int(pool.get("activated_at", time.time()) * 1000))
     metadata = {
         "taskId": pool["task_id"], "globalStep": global_step,
         "currentRound": round_state["current_round"],
-        # Server-side pool creation time. Every member of the pool gets the same value, which is
-        # what the client's embedding-projection grace period keys on; a local clock would let two
-        # members of one pool straddle the switch.
-        "createdAt": int((db["tasks"].get(pool["task_id"]) or {}).get("createdAt") or int(time.time() * 1000)),
+        "createdAt": _created_ms,
         "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS, "modelConfig": MODEL_CONFIG,
         "weightFormat": "bf16",
         "datasetConfig": {"repoId": DATASET_CONFIG["repoId"], "chunkIdx": pool["chunk_idx"],
@@ -5639,16 +5666,16 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             del chunk
         pre_norm = math.sqrt(pre_norm_sq)
         if grad_buf is not None:
-            # The streaming form outer_step.streaming_scales() actually defines, and the only
-            # one whose keys exist: the buffer holds the PREVIOUS gradient (not a velocity),
-            # the momentum term is added once, then the buffer is emptied and refilled with
-            # -sum(eff * d) by stream_add_base_delta_pair below.
-            #   w += carry * g ; g = 0 ; per delta: w += weight*eff*d , g += buffer*eff*d
-            # `oscale["decay"]` never existed, and reading it raised KeyError on every
-            # aggregation: the carry had already been added, so the weights drifted while the
-            # step and the engram stayed frozen.
+            # True DiLoCo Nesterov/heavy-ball velocity recurrence (outer_step.streaming_scales):
+            #   w += carry * v_{t-1}; v <- decay * v_{t-1}; then v += -sum(eff * d).
+            # Guard against a partial deploy where an older outer_step.py lacks "decay" so
+            # we log loudly instead of raising KeyError and freezing global_step.
             global_weights.add_(grad_buf, alpha=oscale["carry"])
-            grad_buf.zero_()
+            if "decay" in oscale:
+                grad_buf.mul_(oscale["decay"])
+            else:
+                log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
+                grad_buf.zero_()
         if wd > 0.0:
             global_weights.mul_(1.0 - lr * wd * pw_total)
     for pool_id, path, weight, df, eff in validated:
@@ -6072,11 +6099,21 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         wait_time = int(ROUND_CONFIG["AGGREGATION_COOLDOWN_SEC"] - (time.time() - round_state["last_aggregation_time"]))
         return Response(content=json.dumps({"status": "wait", "message": f"Aggregating, wait {wait_time}s"}).encode(),
                         media_type="application/json", headers={"X-Status": "wait"})
-    # Never start a task that cannot finish inside the round: the watchdog would force-complete
-    # the pool at the boundary and a one-delta pool is discarded, so the peer's whole cycle is
-    # lost.  The client waits instead, and picks up the next round.
+    # Never start a NEW task that cannot finish inside the round: the watchdog would
+    # force-complete the pool at the boundary and a one-delta pool is discarded.  However, a
+    # client already assigned to a live training pool MUST still be allowed to fetch its task
+    # and weights so its partner is not stranded alone.
+    _in_active_training = False
+    with pool_lock:
+        _pid = client_pool_map.get(client_key)
+        _p = pools.get(_pid) if _pid else None
+        if (_p is not None and _p.get("status") == "training"
+                and _p.get("round", round_state["current_round"]) == round_state["current_round"]):
+            _tm = db["tasks"].get(_p.get("task_id") or "")
+            if _tm and _tm.get("round") == round_state["current_round"]:
+                _in_active_training = True
     _left = _round_time_left_s()
-    if _left < ROUND_END_MIN_TRAIN_S + ROUND_END_MARGIN_S:
+    if not _in_active_training and _left < ROUND_END_MIN_TRAIN_S + ROUND_END_MARGIN_S:
         return Response(content=json.dumps({
             "status": "wait",
             "message": f"Round {round_state['current_round']} closes in {max(0, int(_left))}s, too "
