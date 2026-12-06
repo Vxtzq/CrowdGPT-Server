@@ -877,6 +877,12 @@ global_step = 0
 # in place with add_: a download spanning an update stitched two checkpoints into one client's
 # base, so two members of a pool trained from different mosaics and their deltas were unrelated.
 _WEIGHT_SNAPSHOT = {"model": None, "engram": None, "step": None}
+_WEIGHT_SNAPSHOTS: Dict[int, dict] = {}
+# Default 1 preserves zero extra resident RAM (lazy snapshot dropped after each aggregation).
+# Set CROWDGPT_SNAPSHOT_RING=3 on servers with headroom to pin per-pool base snapshots across
+# overlapping online aggregations.
+SNAPSHOT_RING_MAX = max(1, int(os.getenv("CROWDGPT_SNAPSHOT_RING", "1")))
+_LAST_SAVED_STEP: Optional[int] = None
 _STREAM_STEP: Dict[str, int] = {}
 global_stats = {"totalTokens": 0, "totalSteps": 0, "lastLoss": 0.0, "lossHistory": []}
 lora_stats = {"total_submissions": 0, "rank_distribution": {}, "avg_effective_rank": 0, "last_update": None}
@@ -1251,7 +1257,7 @@ HARDEN = {
     "MIN_FREE_DISK_TASK_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_TASK_BYTES", 10 * 1024**3),
     "MIN_FREE_DISK_UPLOAD_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_UPLOAD_BYTES", 4 * 1024**3),
     "MAX_OPEN_UPLOADS": _env_int("CROWDGPT_MAX_OPEN_UPLOADS", 0),   # 0 = no cap, everyone can upload
-    "MAX_CONCURRENT_UPLOADS": _env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 2),
+    "MAX_CONCURRENT_UPLOADS": _env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6),
     "UPLOAD_SLOT_WAIT_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 800),
     "MAX_PENDING_DELTAS": _env_int("CROWDGPT_MAX_PENDING_DELTAS", 0),
     "LOSS_CHECK_MODE": os.getenv("CROWDGPT_LOSS_CHECK_MODE", "off").strip().lower(),
@@ -1379,7 +1385,13 @@ MATCHMAKING = {
     # Prevents the pathological loop where 1 fp32 + 1 bf16 client both dissolve
     # at the same time, both retry, both create solo pools, repeat forever.
     "FP32_SOLO_DISSOLVE_S": _env_int("CROWDGPT_FP32_SOLO_DISSOLVE_S", 60 * 60),
+    # After waiting solo for FALLBACK_WAIT_S, allow cross-generation bf16 peers to pair in
+    # forced-fp32 and adamw8bit/adamw_fp32 peers to pair in forced-adamw_fp32 so multi-GPU
+    # and mixed-hardware fleets don't deadlock for 30 min. Same-actor guard and mandatory
+    # cross-check remain strictly enforced. 0 disables fallback.
+    "FALLBACK_WAIT_S": _env_int("CROWDGPT_MATCH_FALLBACK_S", 90),
 }
+if MATCHMAKING["FALLBACK_WAIT_S"] < 0: MATCHMAKING["FALLBACK_WAIT_S"] = 0
 if MATCHMAKING["POOL_SIZE"] < 2: MATCHMAKING["POOL_SIZE"] = 2
 if MATCHMAKING["BF16_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["BF16_SOLO_DISSOLVE_S"] = 60
 if MATCHMAKING["FP32_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["FP32_SOLO_DISSOLVE_S"] = 60
@@ -1695,6 +1707,26 @@ def _compute_cap_for(client_key: str) -> str:
 def _pool_ccs(pool: dict) -> set:
     """Distinct compute capabilities across the pool's clients. Empty if unknown."""
     return {cc for c in pool["clients"] if (cc := _compute_cap_for(c))}
+
+def _pool_archs(pool: dict) -> set:
+    """Distinct GPU arch classes across the pool's clients."""
+    out = set()
+    for c in pool["clients"]:
+        gpu = (client_hardware.get(c) or {}).get("gpu") or ""
+        a = _gpu_arch_class(gpu)
+        if a and a != "unknown":
+            out.add(a)
+    return out
+
+def _pool_cards(pool: dict) -> set:
+    """Distinct GPU card classes across the pool's clients."""
+    out = set()
+    for c in pool["clients"]:
+        gpu = (client_hardware.get(c) or {}).get("gpu") or ""
+        card = _gpu_card_class(gpu)
+        if card and card != "unknown":
+            out.add(card)
+    return out
 
 def _parse_bool_header(v) -> Optional[bool]:
     if v is None: return None
@@ -2420,21 +2452,24 @@ def _hw_signature(client_key: str) -> tuple:
     engram   = bool(hw.get("engram", True))
     return (backend, bucket, autocast, optim, _gpu_arch_class(gpu), _gpu_card_class(gpu), cc, engram)
 
-def _pools_compatible(client_sig: tuple, pool_sig: tuple) -> bool:
+def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: bool = False) -> bool:
     """v2.3 ASYMMETRIC matching — backend exact, optimizer normalize+wildcard,
     autocast asymmetric (FP32 pool accepts anyone; BF16 pool requires bf16).
 
     Optimizer aliases:
       adamw32 / adamw_fp32 / adamw / fp32  → adamw_fp32
       adamw8 / adamw_8bit / 8bit           → adamw8bit
-    fp32-AdamW and 8bit-AdamW are no longer allowed to mix in the same pool: the optimizer
-    has to match (or be unknown on either side). Real divergence is still caught by the
-    mandatory cross-check.
+    By default (allow_fallback=False) fp32-AdamW and 8bit-AdamW do not mix, and bf16 pools
+    require matching generation/cc. When allow_fallback=True (after FALLBACK_WAIT_S solo wait),
+    cross-gen bf16 peers may pair into a forced-fp32 pool and adamw8bit/adamw_fp32 peers may
+    pair into a forced-adamw_fp32 pool; _pool_target_autocast and _pool_target_optimizer then
+    align every member on the exact same numerical path for the mandatory cross-check.
 
     Autocast rule (asymmetric):
       * FP32 pool: accepts bf16 OR fp32 clients (joiner trains in fp32 via
         task-payload crossCheck.targetAutocast).
-      * BF16 pool: accepts only bf16-native clients.
+      * BF16 pool: accepts only bf16-native clients (or fp32 clients under fallback,
+        which forces the whole pool to fp32).
       * Other / any: require exact autocast match.
 
     Arch is intentionally ignored (cross-arch tolerated at 5× threshold)."""
@@ -2448,23 +2483,24 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple) -> bool:
     def _norm_opt(s):
         s = str(s or "any").lower()
         if s in ("adamw32", "adamw_fp32", "adamw", "fp32"): return "adamw_fp32"
-        if s in ("adamw8", "adamw_8bit", "8bit"):           return "adamw8bit"
+        if s in ("adamw8", "adamw_8bit", "8bit", "adamw8bit"): return "adamw8bit"
         return s
     c_opt = _norm_opt(client_sig[3])
     p_opt = _norm_opt(pool_sig[3])
-    # Optimizers must match exactly. fp32-AdamW and 8-bit AdamW used to be allowed to mix
-    # because the cross-check was expected to catch the divergence; since the 4.13 projection
-    # removes the shared embedding mode, two different optimizers produce deltas that are
-    # 3x apart in norm and ~86 degrees apart in direction, which the duo gate can only reject.
+    # Optimizers must match strictly unless starvation fallback is active, in which case
+    # adamw8bit and adamw_fp32 may pair and _pool_target_optimizer forces adamw_fp32 for all.
     if c_opt != "any" and p_opt != "any" and c_opt != p_opt:
-        return False
+        if not (allow_fallback and {c_opt, p_opt} == {"adamw_fp32", "adamw8bit"}):
+            return False
 
     pool_ac   = str((pool_sig[2]   if len(pool_sig)   > 2 else "any") or "any").lower()
     client_ac = str((client_sig[2] if len(client_sig) > 2 else "any") or "any").lower()
     if pool_ac == "fp32": return True
     if pool_ac == "bf16":
+        if client_ac == "fp32" and allow_fallback:
+            return True
         if client_ac != "bf16": return False
-        if POOL_BF16 in ("arch", "strict"):
+        if not allow_fallback and POOL_BF16 in ("arch", "strict"):
             # sig = (backend, bucket, autocast, optim, arch_class, card_class, cc)
             if len(client_sig) < 7 or len(pool_sig) < 7: return False
             if not client_sig[6] or client_sig[6] != pool_sig[6] or client_sig[4] != pool_sig[4]: return False   # same generation
@@ -2496,14 +2532,22 @@ def _pool_target_autocast(pool: dict) -> str:
         return native if native in ("bf16", "fp32") else "fp32"
 
     if POOL_BF16 == "off": return "fp32"
+    # If any member is native fp32, force fp32 for the whole pool.
+    for c in pool["clients"]:
+        if str((client_hardware.get(c) or {}).get("autocast") or "").lower() == "fp32":
+            return "fp32"
     pccs = _pool_ccs(pool)
-    if len(pccs) <= 1:
-        # Homogeneous (or unknown) → use the pool's creation autocast.
-        pool_ac = str((pool["hardware_sig"][2] if len(pool["hardware_sig"]) > 2 else "any") or "any").lower()
-        if pool_ac in ("fp32", "bf16"): return pool_ac
-        return "bf16"   # unknown native → safe default for homogeneous pools
-    # Mixed compute capabilities → fp32 for numerical alignment.
-    return "fp32"
+    if len(pccs) > 1:
+        # Mixed compute capabilities → fp32 for numerical alignment.
+        return "fp32"
+    if POOL_BF16 in ("arch", "strict") and len(_pool_archs(pool)) > 1:
+        return "fp32"
+    if POOL_BF16 == "strict" and len(_pool_cards(pool)) > 1:
+        return "fp32"
+    # Homogeneous (or unknown) → use the pool's creation autocast.
+    pool_ac = str((pool["hardware_sig"][2] if len(pool["hardware_sig"]) > 2 else "any") or "any").lower()
+    if pool_ac in ("fp32", "bf16"): return pool_ac
+    return "bf16"   # unknown native → safe default for homogeneous pools
 
 def _throughput_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, Optional[float], str]:
     """Lower a pool's micro-step count so its slowest MEASURED member finishes in time.
@@ -2615,6 +2659,14 @@ def _activate_pool(pool: dict):
     pool_optimizer = _pool_target_optimizer(pool)
     pool["target_autocast"] = pool_autocast
     pool["target_optimizer"] = pool_optimizer
+    _gs = globals().get("global_step")
+    if _gs is not None:
+        pool["base_step"] = int(_gs)
+        if int(globals().get("SNAPSHOT_RING_MAX", 1)) > 1:
+            _snap_fn = globals().get("_weight_snapshot_for")
+            if callable(_snap_fn):
+                try: _snap_fn("bf16", target_step=int(_gs))
+                except Exception: pass
     log.info(f"⚙️ Pool {pool_id} pacing: Slowest VRAM={vram_gb:.1f}GB{step_note} → "
              f"targetLocalSteps={target_steps}; targetAutocast={pool_autocast}; "
              f"targetOptimizer={pool_optimizer}")
@@ -2628,6 +2680,7 @@ def _activate_pool(pool: dict):
         "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
         "targetAutocast": pool_autocast,
         "targetOptimizer": pool_optimizer,
+        **({"baseStep": int(_gs)} if _gs is not None else {}),
     }
     with shard_lock:
         current_data_shard.update({"chunkIdx": chunk_idx, "shardId": pool_id,
@@ -2910,16 +2963,33 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
 
         # Scan candidates, EXCLUDING our own solo pool
         candidates = []
+        now_mm = time.time()
+        fallback_s = float(MATCHMAKING.get("FALLBACK_WAIT_S", 90))
+        client_waited = _waited_s(client_key)
+        my_can_fp32, my_8bit = _client_opt_caps(client_key)
         for pool in pools.values():
             if pool is existing_solo: continue
             if pool["status"] != "forming": continue
             n_pool = len(pool["clients"])
-            if not POOL_POLICY.admits(n_pool, _waited_s(client_key),
+            if not POOL_POLICY.admits(n_pool, client_waited,
                                       pool_size=MATCHMAKING["POOL_SIZE"],
                                       overflow_max=MATCHMAKING["POOL_OVERFLOW_MAX"],
                                       starved_s=MATCHMAKING["STARVED_ADMIT_S"]):
                 continue
-            if not _pools_compatible(hw_sig, pool["hardware_sig"]): continue
+            strict_ok = _pools_compatible(hw_sig, pool["hardware_sig"])
+            used_fallback = False
+            if not strict_ok:
+                pool_waited = max(0.0, now_mm - float(pool.get("created_at", now_mm)))
+                if fallback_s <= 0 or (client_waited < fallback_s and pool_waited < fallback_s):
+                    continue
+                # Safe starvation fallback: only if both sides can run fp32-AdamW when
+                # downgrading optimizer, and _pool_target_autocast/_pool_target_optimizer
+                # will force a single shared precision + optimizer for all pool members.
+                if not my_can_fp32 or not all(_client_opt_caps(c)[0] for c in pool["clients"]):
+                    continue
+                if not _pools_compatible(hw_sig, pool["hardware_sig"], allow_fallback=True):
+                    continue
+                used_fallback = True
             # NEW: never let one actor occupy two slots in the same pool.
             # Closes:
             #   - one account + multiple X-Client-Device headers
@@ -2929,11 +2999,13 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 log.info(f"🚫 {client_key}: skipping pool {pool['pool_id']} (same actor already present)")
                 continue
             if power and not POWER["JOIN_ANY_POOL"] and n_pool + 1 < MATCHMAKING["POOL_SIZE"]: continue
-            candidates.append(pool)
+            candidates.append((pool, used_fallback))
 
         best = None
+        best_fallback = False
         if candidates:
-            def _priority(p):
+            def _priority(item):
+                p, is_fb = item
                 pccs = _pool_ccs(p)
                 # 0 = same-cc (all pool members share my cc) → bf16 fast path
                 # 1 = anything else (mixed or unknown) → will be forced to fp32 at activation
@@ -2942,7 +3014,6 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 # NEW v2.7: prefer pools that stay on 8bit if we can do 8bit,
                 # so 8bit-capable clients cluster and fp32-only clients don't
                 # force a whole pool of 8bit-native GPUs down to fp32.
-                _my_fp32, my_8bit = _client_opt_caps(client_key)
                 pool_all_8bit = all(
                     _client_opt_caps(c)[1] for c in p["clients"]
                 )
@@ -2953,8 +3024,11 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                     # We can only do fp32; any pool we join becomes fp32 anyway.
                     opt_pref = 0
 
-                return (same_cc, opt_pref, _autocast_rank(p), -len(p["clients"]))
-            best = min(candidates, key=_priority)
+                # Strict native matches always beat starvation fallbacks; within equal
+                # compatibility, oldest waiting pool (FIFO) is filled first to prevent starvation.
+                return (1 if is_fb else 0, same_cc, opt_pref, _autocast_rank(p),
+                        -len(p["clients"]), float(p.get("created_at", 0.0)))
+            best, best_fallback = min(candidates, key=_priority)
 
         if best is not None:
             if existing_solo is not None:
@@ -2979,7 +3053,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
             pool_ac = (best["hardware_sig"][2] if len(best["hardware_sig"]) > 2 else "any")
             log.info(f"👥 {client_key} → pool {best['pool_id']} ({n}/{MATCHMAKING['POOL_SIZE']}, "
                      f"backend={hw_sig[0]}, client_ac={hw_sig[2]}, optim={hw_sig[3]}, "
-                     f"pool_ac={pool_ac}, priority=fp32-first)")
+                     f"pool_ac={pool_ac}, priority={'fallback-fp32' if best_fallback else 'fp32-first'})")
             target = POOL_POLICY.activation_target(
                 pool_size=MATCHMAKING["POOL_SIZE"],
                 overflow_max=MATCHMAKING["POOL_OVERFLOW_MAX"],
@@ -3031,8 +3105,18 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     # what the client's embedding-projection grace period keys on; a local clock would let two
     # members of one pool straddle the switch.
     _created_ms = int(_task_meta.get("createdAt") or int(pool.get("activated_at", time.time()) * 1000))
+    _base_step = pool.get("base_step")
+    if _base_step is None:
+        _base_step = _task_meta.get("baseStep")
+    hf = _build_hf_weights_metadata("bf16", target_step=_base_step)
+    if hf is not None and hf.get("step") is not None:
+        _reported_step = int(hf["step"])
+    elif _base_step is not None and int(_base_step) in _WEIGHT_SNAPSHOTS:
+        _reported_step = int(_base_step)
+    else:
+        _reported_step = int(global_step)
     metadata = {
-        "taskId": pool["task_id"], "globalStep": global_step,
+        "taskId": pool["task_id"], "globalStep": _reported_step,
         "currentRound": round_state["current_round"],
         "createdAt": _created_ms,
         "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS, "modelConfig": MODEL_CONFIG,
@@ -3071,22 +3155,35 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     }
     ticket = _ticket_info(client_key, pool["task_id"])
     if ticket: metadata["ticket"] = ticket
-    hf = _build_hf_weights_metadata("bf16")
     metadata["weights"] = hf or {"source": "coordinator", "reason": "hf_unavailable_or_step_mismatch"}
     return metadata
 
 def _publish_weight_snapshot() -> bool:
-    """Freeze the live weights into one bf16 tensor readers can serialise safely."""
+    """Freeze the live weights into an immutable bf16 snapshot and retain a small ring buffer
+    keyed by global_step so members of a pool activated just before an online aggregation still
+    download identical base weights."""
     global _WEIGHT_SNAPSHOT
     if global_weights is None: return False
+    step = int(global_step)
+    # On reset/rollback, discard snapshots from invalidated future or same steps.
+    for old_step in [s for s in list(_WEIGHT_SNAPSHOTS.keys()) if s >= step]:
+        _WEIGHT_SNAPSHOTS.pop(old_step, None)
     need = 1.9 if global_engram_weights is not None else 1.3
-    # Release the previous pair FIRST. Building the new one while the old one is still
-    # referenced peaks at 2 x 1.7 GB on top of the fp32 model and engram, which is the one
-    # allocation this process cannot afford at 657 M parameters.
-    if _WEIGHT_SNAPSHOT["model"] is not None or _WEIGHT_SNAPSHOT["engram"] is not None:
+    # Release the previous pair FIRST when not retaining a multi-step ring buffer: building
+    # the new snapshot while the old one is still referenced peaks at 2 x 1.7 GB on top of
+    # the fp32 model and engram.
+    if SNAPSHOT_RING_MAX <= 1 and (_WEIGHT_SNAPSHOT["model"] is not None or _WEIGHT_SNAPSHOT["engram"] is not None or _WEIGHT_SNAPSHOTS):
         _WEIGHT_SNAPSHOT = {"model": None, "engram": None, "step": None}
-        gc.collect(); _trim_heap()
+        _WEIGHT_SNAPSHOTS.clear()
+        gc.collect()
+        _th = globals().get("_trim_heap")
+        if callable(_th): _th()
     try:
+        # Evict oldest buffered snapshots if RAM is tight before allocating a new one.
+        while _WEIGHT_SNAPSHOTS and _avail_mem_gb() < need + 0.4:
+            oldest = min(_WEIGHT_SNAPSHOTS.keys())
+            _WEIGHT_SNAPSHOTS.pop(oldest, None)
+            gc.collect()
         if _avail_mem_gb() < need + 0.4:
             log.warning(f"⚠️ Not enough RAM for a bf16 weight snapshot ({_avail_mem_gb():.1f} GB free)")
             return False
@@ -3095,40 +3192,65 @@ def _publish_weight_snapshot() -> bool:
     except Exception as e:
         log.warning(f"⚠️ bf16 weight snapshot failed: {e}")
         return False
-    _WEIGHT_SNAPSHOT = {"model": model, "engram": engram, "step": int(global_step)}
+    snap = {"model": model, "engram": engram, "step": step}
+    _WEIGHT_SNAPSHOT = snap
+    _WEIGHT_SNAPSHOTS[step] = snap
+    while len(_WEIGHT_SNAPSHOTS) > SNAPSHOT_RING_MAX:
+        oldest = min(_WEIGHT_SNAPSHOTS.keys())
+        if oldest == step:
+            break
+        _WEIGHT_SNAPSHOTS.pop(oldest, None)
     return True
 
 def _release_weight_snapshot() -> None:
     """Drop the resident bf16 pair (1.7 GB) once it is stale.
 
-    The snapshot only exists to serve /fl/task. After an update it is stale by definition
-    (`step` no longer matches), so republishing it eagerly kept 1.7 GB resident for nothing and
-    rebuilt it on every pool. It is now built on demand by `_weight_snapshot_for` and dropped
-    after each aggregation. With HF direct downloads on, most fleets never allocate it at all.
+    With SNAPSHOT_RING_MAX == 1 (default), both the active snapshot and the ring dict are
+    cleared so 0 extra RAM stays resident after an aggregation; with SNAPSHOT_RING_MAX > 1,
+    up to SNAPSHOT_RING_MAX recent snapshots remain available for pinned pools.
     """
     global _WEIGHT_SNAPSHOT
-    if _WEIGHT_SNAPSHOT["model"] is None and _WEIGHT_SNAPSHOT["engram"] is None: return
+    had_any = (_WEIGHT_SNAPSHOT["model"] is not None or _WEIGHT_SNAPSHOT["engram"] is not None
+               or (SNAPSHOT_RING_MAX <= 1 and bool(_WEIGHT_SNAPSHOTS)))
+    if not had_any: return
     _WEIGHT_SNAPSHOT = {"model": None, "engram": None, "step": None}
-    gc.collect(); _trim_heap()
+    if SNAPSHOT_RING_MAX <= 1:
+        _WEIGHT_SNAPSHOTS.clear()
+    gc.collect()
+    _th = globals().get("_trim_heap")
+    if callable(_th): _th()
 
-def _weight_snapshot_for(fmt: str):
-    """Return a checkpoint that cannot change under the reader, or None to use the live path."""
+def _weight_snapshot_for(fmt: str, target_step: Optional[int] = None):
+    """Return a checkpoint that cannot change under the reader, or None to use the live path.
+    When `target_step` is given (e.g. pool['base_step']), prefer that pinned snapshot from the
+    ring buffer so all members of a duo train from the exact same base weights."""
     if fmt != "bf16": return None
     with shard_lock:
+        if target_step is not None:
+            pinned = _WEIGHT_SNAPSHOTS.get(int(target_step))
+            if pinned is not None and pinned.get("model") is not None:
+                return pinned
         if _WEIGHT_SNAPSHOT["model"] is None or _WEIGHT_SNAPSHOT["step"] != global_step:
             if not _publish_weight_snapshot(): return None
+        if target_step is not None:
+            pinned = _WEIGHT_SNAPSHOTS.get(int(target_step))
+            if pinned is not None and pinned.get("model") is not None:
+                return pinned
         return _WEIGHT_SNAPSHOT
 
 def _snapshot_bytes(src, start: int, count: int) -> bytes:
     # No lock: the snapshot is never mutated, only replaced by a new tensor.
     return src[start:start + count].view(torch.uint16).numpy().tobytes()
 
-def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional[str] = None):
+def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional[str] = None,
+                         target_step: Optional[int] = None):
+    snapshot = _weight_snapshot_for(fmt, target_step=target_step)
+    if snapshot is not None:
+        metadata["globalStep"] = int(snapshot["step"])
+        if client_key:
+            _STREAM_STEP[client_key] = snapshot["step"]
     metadata_json = json.dumps(metadata).encode('utf-8')
     metadata_length = struct.pack('<I', len(metadata_json))
-    snapshot = _weight_snapshot_for(fmt)
-    if snapshot is not None and client_key:
-        _STREAM_STEP[client_key] = snapshot["step"]
 
     def _encode_chunk(src, start, count, fmt):
         # global_weights is a CPU tensor, so a slice is a view: clone it under the lock,
@@ -3715,7 +3837,10 @@ def save_engram_weights():
         gc.collect(); _trim_heap(); os.replace(temp_file, ENGRAM_CHECKPOINT_FILE)
     except Exception as e: log.error(f"❌ Failed to save engram weights: {e}")
 
-def save_latest_checkpoint(): save_global_state(); save_model_weights(); save_engram_weights()
+def save_latest_checkpoint():
+    global _LAST_SAVED_STEP
+    save_global_state(); save_model_weights(); save_engram_weights()
+    _LAST_SAVED_STEP = int(global_step)
 
 # ============ HUGGINGFACE UPLOAD ============
 last_hf_upload_time = 0
@@ -3790,9 +3915,13 @@ def _set_hf_revision(revision: Optional[str], step: int) -> bool:
     current_hf_revision = revision; hf_revision_global_step = int(step)
     log.info(f"🤗 HF direct weights enabled: revision={revision[:12]} step={hf_revision_global_step}")
     return True
-def _build_hf_weights_metadata(fmt: str) -> Optional[dict]:
+HF_STALE_STEPS = max(0, _env_int("CROWDGPT_HF_STALE_STEPS", 0))
+
+def _build_hf_weights_metadata(fmt: str, target_step: Optional[int] = None) -> Optional[dict]:
     if fmt != "bf16" or not HF_ENABLED or not current_hf_revision: return None
-    if hf_revision_global_step != global_step: return None
+    ref_step = int(global_step if target_step is None else target_step)
+    lag = ref_step - int(hf_revision_global_step)
+    if lag < 0 or lag > HF_STALE_STEPS: return None
     with hf_info_lock: info = dict(hf_files_info)
     files = {}
     for role, fn in (("model", "model_bf16.safetensors"), ("engram", "engram_bf16.safetensors")):
@@ -3801,7 +3930,8 @@ def _build_hf_weights_metadata(fmt: str) -> Optional[dict]:
         files[role] = {"path": fn, "url": _hf_resolve_url(current_hf_revision, fn),
                        "size": int(fi["size"]), "dtype": "bf16", "layout": "flat",
                        "tensorKey": "weights", "sha256": fi.get("sha256")}
-    return {"source": "huggingface", "repo": HF_REPO_ID, "revision": current_hf_revision, "format": "bf16", "files": files}
+    return {"source": "huggingface", "repo": HF_REPO_ID, "revision": current_hf_revision,
+            "step": int(hf_revision_global_step), "format": "bf16", "files": files}
 
 def upload_to_huggingface(retries: int = 3) -> bool:
     global last_hf_upload_time
@@ -5724,14 +5854,26 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             ratio = norm / pre_norm
             if ratio < 0.70 or ratio > 1.50:
                 PUB.event("aggregation_reverted", step=step_before, norm_before=pre_norm, norm_after=norm, ratio=ratio)
-                log.error(f"🚨🚨 AGGREGATION SANITY FAIL: norm {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f}). Reverting from disk, NOT advancing step.")
-                if not (load_model_weights() and load_engram_weights()):
+                log.error(f"🚨🚨 AGGREGATION SANITY FAIL: norm {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f}). Reverting, NOT advancing step.")
+                reverted_step = step_before
+                _pre_snap = _WEIGHT_SNAPSHOTS.get(int(step_before))
+                if (CROWDGPT_AGG_MODE == "online" and _LAST_SAVED_STEP != step_before
+                        and _pre_snap is not None and _pre_snap.get("model") is not None):
+                    global_weights.copy_(_pre_snap["model"].to(dtype=global_weights.dtype))
+                    if global_engram_weights is not None and _pre_snap.get("engram") is not None:
+                        global_engram_weights.copy_(_pre_snap["engram"].to(dtype=global_engram_weights.dtype))
+                    log.warning(f"↩️ Restored exact pre-step weights from in-memory snapshot (step {step_before})")
+                elif load_model_weights() and load_engram_weights():
+                    if _LAST_SAVED_STEP is not None and _LAST_SAVED_STEP < step_before:
+                        reverted_step = int(_LAST_SAVED_STEP)
+                        log.warning(f"↩️ Disk checkpoint is from step {reverted_step}; syncing global_step {step_before} → {reverted_step}")
+                else:
                     log.error("🚨 Revert reload FAILED; in-memory weights still contain the discarded round")
                 if grad_buf is not None:
                     # The round was discarded, so its velocity is invalid: reset to zero.
                     grad_buf.zero_()
                     log.warning("Outer momentum buffer reset after revert")
-                with stats_lock: global_step = step_before
+                with stats_lock: global_step = reverted_step
                 return
             else:
                 log.info(f"✅ Norm sanity: {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f})")
@@ -6145,11 +6287,11 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             entry["ultimatum_sent"] = False
             entry["poolId"] = pool["pool_id"]
     headers = {"X-Task-Id": task_id, "X-Round": str(round_state["current_round"]),
-        "X-Global-Step": str(global_step), "X-Pool-Id": pool["pool_id"]}
+        "X-Global-Step": str(metadata.get("globalStep", global_step)), "X-Pool-Id": pool["pool_id"]}
     if skip_weights:
         _STREAM_STEP.pop(client_key, None)
         return JSONResponse(metadata, headers=headers)
-    return StreamingResponse(_stream_task_weights(metadata, format, client_key),
+    return StreamingResponse(_stream_task_weights(metadata, format, client_key, target_step=pool.get("base_step")),
         media_type="application/octet-stream", headers=headers)
 
 @app.put("/fl/object/{key:path}")
