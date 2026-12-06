@@ -281,12 +281,14 @@ HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
 #            same meaning in both modes and the per-round distance stays comparable.
 CROWDGPT_AGG_MODE = "online"
 
-# Outer momentum, as DiLoCo defines it (outer_step.streaming_scales).  The algebra is:
-#     w += carry * v                       # once, at the start of every update
-#     v *= decay                           # beta: preserves velocity EMA v_t = beta*v_{t-1} + g_t
-#     per delta: w += weight * eff * d ; v += buffer * eff * d      # buffer = -1
-# so `v` holds the true velocity `v_t = beta*v_{t-1} - sum(eff_i * d_i)` and the update
-# matches PyTorch SGD(lr, momentum=beta, nesterov=True) exactly.
+# Outer momentum, as DiLoCo defines it (outer_step.streaming_scales).  The algebra is the
+# one that function returns, and it is a carried GRADIENT, not a velocity:
+#     w += carry * g                       # once, at the start of every update
+#     g  = 0
+#     per delta: w += weight * eff * d ; g += buffer * eff * d      # buffer = -1
+# With carry = lr*beta and weight = lr*(1+beta) that is exactly PyTorch
+# SGD(lr, momentum=beta, nesterov=True). There is no `decay` key: writing one here is what
+# made every aggregation raise KeyError at 23:17 on 2026-12-05 and froze the global step.
 CROWDGPT_OUTER_MOMENTUM = 0.9
 
 # Denominator for the online per-pool scale.  A pool contributing this many tokens gets
@@ -961,6 +963,33 @@ def _persist_pool_removed(pool_id: str):
     try: ORCH.scheduling.remove_pool(pool_id)
     except Exception as e: log.warning(f"⚠️ pool removal persist failed: {e}")
 
+def _ticket_key(client_key: str, task_id: str) -> str:
+    return f"{client_key}|{task_id}"
+
+def _remember_ticket(client_key: str, task_id: str, ticket) -> None:
+    """Keep the ticket that was issued for this (client, task) pair."""
+    if ticket is None: return
+    with shard_lock:
+        tickets_by_task[_ticket_key(client_key, task_id)] = ticket
+        if len(tickets_by_task) > 5000:
+            now = time.time()
+            for k, v in list(tickets_by_task.items()):
+                if getattr(v, "expires_at", 0) < now: tickets_by_task.pop(k, None)
+            if len(tickets_by_task) > 5000:
+                for k, _ in sorted(tickets_by_task.items(),
+                                   key=lambda kv: getattr(kv[1], "expires_at", 0))[:1000]:
+                    tickets_by_task.pop(k, None)
+
+def _ticket_for_task(client_key: str, task_id: str):
+    """The ticket this client was given for this exact task, if it is still valid."""
+    if not task_id: return None
+    t = tickets_by_task.get(_ticket_key(client_key, task_id))
+    if t is None: return None
+    if getattr(t, "expires_at", 0) < time.time():
+        tickets_by_task.pop(_ticket_key(client_key, task_id), None)
+        return None
+    return t
+
 def _persist_ticket(client_key: str, task_id: str, pool: Optional[dict] = None):
     if ORCH is None: return None
     try:
@@ -970,6 +999,7 @@ def _persist_ticket(client_key: str, task_id: str, pool: Optional[dict] = None):
                                      token_budget=HARDEN["MAX_TOKENS_PER_STEP"] * max(1, (pool or {}).get("target_steps", 1)),
                                      ttl_s=MATCHMAKING["POOL_TIMEOUT_S"],
                                      base_weights=f"step:{global_step}")
+        _remember_ticket(client_key, task_id, ticket)
         t = task_tickets.get(client_key)
         if t is not None and t.get("taskId") == task_id:
             t["expiresAt"] = ticket.expires_at
@@ -985,7 +1015,8 @@ def _ticket_info(client_key: str, task_id: str) -> Optional[dict]:
     if ORCH is None: return None
     try:
         t = ORCH.admission.get(client_key)
-        if not t or t.task_id != task_id: return None
+        if not t or t.task_id != task_id: t = _ticket_for_task(client_key, task_id)
+        if t is None: return None
         return {"schema": "ng-ticket-1", "ticketId": t.ticket_id, "nonce": t.nonce,
                 "round": t.round, "taskId": t.task_id, "poolId": t.pool_id,
                 "stepBudget": t.step_budget, "tokenBudget": t.token_budget,
@@ -1008,6 +1039,11 @@ def _ticket_rejection(client_key: str, task_id: Optional[str] = None,
         return None
     try:
         t = ORCH.admission.get(client_key)
+        # The client re-polls /fl/task as soon as a task ends, which replaces its single
+        # admission ticket while the delta of the previous task is still uploading.  The
+        # submission is legitimate: validate it against the ticket issued for that task.
+        if t is None or (task_id and t.task_id != task_id):
+            t = _ticket_for_task(client_key, task_id or "") or t
         if t is None: return "ticket_missing" if HARDEN["REQUIRE_TASK_TICKET"] else None
         if ticket_id and t.ticket_id != ticket_id: return "ticket_mismatch"
         if task_id and t.task_id != task_id: return "ticket_task_mismatch"
@@ -1305,6 +1341,16 @@ if CROSS_CHECK["TARGET_OPTIMIZER"] not in ("adamw_fp32", "adamw8bit", "any"):
     CROSS_CHECK["TARGET_OPTIMIZER"] = "any"
 
 # ============ MATCHMAKING CONFIG ============
+# A pool whose training runs past the round boundary is force-completed by the watchdog with
+# however many deltas arrived, and a single delta is never merged: that is how ~25% of pools
+# were discarded (a 30-45 min task started at a uniform point in a 180 min round crosses the
+# end one time in four).  So a pool is only activated with a step count that fits the round
+# that is left, and no task is handed out when the remaining time cannot hold training plus
+# the upload.  MARGIN is the reserve for the delta upload and the merge; MIN_TRAIN is the
+# shortest training that is still worth a pool.
+ROUND_END_MARGIN_S = _env_int("CROWDGPT_ROUND_END_MARGIN_S", 300)
+ROUND_END_MIN_TRAIN_S = _env_int("CROWDGPT_ROUND_END_MIN_TRAIN_S", 600)
+
 MATCHMAKING = {
     # A pool is a DUO.  The rescue seat made it a trio whenever anybody was starved, and a
     # trio needs 3/3 deltas before it can complete: measured on 2026-12-02 with 22 clients,
@@ -1398,6 +1444,11 @@ def _cohort_seed(shard_id: str) -> int:
     return int(hashlib.sha256(f"crowdgpt_cohort:{shard_id}".encode()).hexdigest()[:8], 16) % (2**31)
 
 task_tickets: Dict[str, dict] = {}
+# The admission store keeps one ticket per client_key, so the next /fl/task replaces the
+# ticket of a task whose delta is still uploading and its finalize answers 403
+# ticket_task_mismatch.  Keep the last ticket per task as well, for the length of one
+# upload, so a legitimate in-flight submission still validates.
+tickets_by_task: Dict[str, object] = {}
 submit_counts_client: Dict[tuple, int] = {}
 submit_counts_subnet: Dict[tuple, int] = {}
 client_last_submit: Dict[str, float] = {}
@@ -2490,14 +2541,42 @@ def _throughput_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, 
                     f"micro-steps in {budget_min:.0f} min; using {capped} (floor: 2 optimizer steps)")
     return capped, tok_s, f", slowest {tok_s:,.0f} tok/s caps {steps}→{capped} ({budget_min:.0f} min budget)"
 
+def _round_time_left_s() -> float:
+    """Seconds until the round the coordinator is serving closes."""
+    try:
+        return (round_state["round_duration_hours"] * 3600.0
+                - (time.time() - round_state["round_start_time"]))
+    except Exception:
+        return 0.0
+
+def _round_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, str]:
+    """Cut a pool's micro-steps so its training ends before the round does.
+
+    The completion deadline (75 min) and the round boundary are two different clocks, and a
+    pool that respects the first can still cross the second: the watchdog force-completes it
+    with one delta and the cross-check discards both.  Sizing the pool to the time left, minus
+    the upload margin, is what keeps a duo alive across a round end.  With no measured
+    throughput there is nothing to convert steps into seconds, so the count is left alone and
+    the caller's window check (`ROUND_END_MIN_TRAIN_S`) does the work instead.
+    """
+    left = _round_time_left_s() - ROUND_END_MARGIN_S
+    if left <= 0: return 0, f", round closes in {_round_time_left_s() / 60:.0f} min"
+    rate = None
+    for c in clients:
+        r = (client_hardware.get(c) or {}).get("tok_s")
+        if r and (rate is None or r < rate): rate = r
+    if not rate: return steps, ""
+    bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int((client_hardware.get(clients[0]) or {}).get("bs") or 1))
+    accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
+    fit = int(left * rate // (bs * MODEL_CONFIG["maxSeqLen"])) // accum * accum
+    if fit >= steps: return steps, ""
+    if fit < 2 * accum:
+        log.info(f"⏳ Pool {pool_id}: {left / 60:.0f} min of training left in the round — too "
+                 f"short for {2 * accum} optimizer steps, not activating")
+    return fit, f", {left / 60:.0f} min left caps {steps}→{max(0, fit)}"
+
 def _activate_pool(pool: dict):
     global current_data_shard
-    with shard_lock:
-        if not dataset_info["initialized"]: initialize_dataset()
-        _ensure_permutation()
-        chunk_idx = data_position["currentChunkIdx"]
-        _advance_chunk_pointer()
-        save_dataset_state()
     pool_id = pool["pool_id"]
     task_id = f"round_{round_state['current_round']}_{pool_id}"
     target_seed = _cohort_seed(pool_id)
@@ -2512,6 +2591,21 @@ def _activate_pool(pool: dict):
     target_steps = max(max(1, BASE_STEPS // 5), min(BASE_STEPS * 5, scaled_steps))
     vram_steps = target_steps
     target_steps, slowest_tok_s, step_note = _throughput_step_cap(pool_id, pool["clients"], target_steps)
+    # Then the round boundary, and this must happen BEFORE a chunk is taken: a pool that
+    # cannot finish inside the round must not consume a chunk or open a task.
+    target_steps, round_note = _round_step_cap(pool_id, pool["clients"], target_steps)
+    step_note += round_note
+    accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
+    if target_steps < 2 * accum:
+        log.info(f"⏳ Pool {pool_id} leaves {_round_time_left_s() / 60:.0f} min in round "
+                 f"{round_state['current_round']}: not activating, clients stay waiting")
+        return False
+    with shard_lock:
+        if not dataset_info["initialized"]: initialize_dataset()
+        _ensure_permutation()
+        chunk_idx = data_position["currentChunkIdx"]
+        _advance_chunk_pointer()
+        save_dataset_state()
     pool_autocast = _pool_target_autocast(pool)
     pool_optimizer = _pool_target_optimizer(pool)
     pool["target_autocast"] = pool_autocast
@@ -2540,6 +2634,7 @@ def _activate_pool(pool: dict):
     log.info(f"🎯 Pool {pool_id} activated → chunk {chunk_idx}, {len(pool['clients'])} clients, "
              f"seed {target_seed}, steps={target_steps}, "
              f"autocast={pool_autocast}, optimizer={pool_optimizer}")
+    return True
 
 # ============ POWER USERS ============
 # Admin-designated accounts (see /api/admin/power_user).  They behave exactly like everybody else when a pool is
@@ -2906,11 +3001,8 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         return new_pool
 
 def _build_task_payload(pool: dict, client_key: str) -> dict:
-    _task_meta = db["tasks"].get(pool["task_id"]) or {}
-    _created_ms = int(_task_meta.get("createdAt") or int(pool.get("activated_at", time.time()) * 1000))
     metadata = {
         "taskId": pool["task_id"], "globalStep": global_step,
-        "createdAt": _created_ms,
         "currentRound": round_state["current_round"],
         # Server-side pool creation time. Every member of the pool gets the same value, which is
         # what the client's embedding-projection grace period keys on; a local clock would let two
@@ -2961,6 +3053,12 @@ def _publish_weight_snapshot() -> bool:
     global _WEIGHT_SNAPSHOT
     if global_weights is None: return False
     need = 1.9 if global_engram_weights is not None else 1.3
+    # Release the previous pair FIRST. Building the new one while the old one is still
+    # referenced peaks at 2 x 1.7 GB on top of the fp32 model and engram, which is the one
+    # allocation this process cannot afford at 657 M parameters.
+    if _WEIGHT_SNAPSHOT["model"] is not None or _WEIGHT_SNAPSHOT["engram"] is not None:
+        _WEIGHT_SNAPSHOT = {"model": None, "engram": None, "step": None}
+        gc.collect(); _trim_heap()
     try:
         if _avail_mem_gb() < need + 0.4:
             log.warning(f"⚠️ Not enough RAM for a bf16 weight snapshot ({_avail_mem_gb():.1f} GB free)")
@@ -2972,6 +3070,19 @@ def _publish_weight_snapshot() -> bool:
         return False
     _WEIGHT_SNAPSHOT = {"model": model, "engram": engram, "step": int(global_step)}
     return True
+
+def _release_weight_snapshot() -> None:
+    """Drop the resident bf16 pair (1.7 GB) once it is stale.
+
+    The snapshot only exists to serve /fl/task. After an update it is stale by definition
+    (`step` no longer matches), so republishing it eagerly kept 1.7 GB resident for nothing and
+    rebuilt it on every pool. It is now built on demand by `_weight_snapshot_for` and dropped
+    after each aggregation. With HF direct downloads on, most fleets never allocate it at all.
+    """
+    global _WEIGHT_SNAPSHOT
+    if _WEIGHT_SNAPSHOT["model"] is None and _WEIGHT_SNAPSHOT["engram"] is None: return
+    _WEIGHT_SNAPSHOT = {"model": None, "engram": None, "step": None}
+    gc.collect(); _trim_heap()
 
 def _weight_snapshot_for(fmt: str):
     """Return a checkpoint that cannot change under the reader, or None to use the live path."""
@@ -3385,7 +3496,9 @@ def _complete_pool_sync(pool: dict):
                 with pool_lock:
                     ready_pools.append(out_entry)
     except Exception as e:
+        PUB.event("pool_completion_failed", pool=pool_id, error=str(e)[:180], kind=type(e).__name__)
         log.error(f"❌ Pool {pool_id} completion failed: {e}")
+        import traceback; traceback.print_exc()
         with pool_lock: pools.pop(pool_id, None)
         _persist_pool_removed(pool_id)
 
@@ -4143,9 +4256,21 @@ def _cleanup_tick():
     stale_shards = [sid for sid, meta in list(db["shardMeta"].items()) if now_ms - meta.get("createdAt", 0) > FL_CONFIG["SHARD_TIMEOUT_S"] * 1000]
     for sid in stale_shards:
         db["shardMeta"].pop(sid, None); db["pendingSubmissions"].pop(sid, None)
+    # A stored delta whose pool died is never referenced again: an exception between the apply
+    # and its `finally`, an admin dissolve, a crash. Those were kept for 5 h regardless, which is
+    # how `pending_deltas` reached 27 GB. Anything no live pool references goes after 30 min.
+    with pool_lock:
+        _live = set()
+        for _p in pools.values():
+            _live.update(str(x) for x in _p.get("deltas", {}).values())
+        for _e in ready_pools:
+            for _it in _e.get("deltas", []):
+                _live.add(str(_it[0]))
+    _tn = time.time()
     for f in DELTA_TEMP_DIR.glob("delta_*.bin"):
         try:
-            if time.time() - f.stat().st_mtime > 18000: f.unlink()
+            _age = _tn - f.stat().st_mtime
+            if _age > 18000 or (_age > 1800 and str(f) not in _live): f.unlink()
         except FileNotFoundError:
             pass  # removed by aggregation between glob and stat
     _cleanup_expired_uploads()
@@ -5421,6 +5546,8 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     # failure this guard causes more often than it prevents.
     _dense_present = any(pr.get("deltas") and not _any_sparse(pr["deltas"]) for pr in ready_pool_list)
     if not _mem_guard(1.5 if _dense_present else 0.4, "pool aggregation"):
+        PUB.event("agg_skipped", reason="memory", needGB=(1.5 if _dense_present else 0.4),
+                  availGB=round(_avail_mem_gb(), 2))
         log.error("❌ Skipping aggregation — memory pressure. Round advances WITHOUT model update.")
         for pool_result in ready_pool_list:
             for path, _weight in pool_result.get("deltas", []):
@@ -5499,6 +5626,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             eff = pw * weight * step_scale * scale
             validated.append((pool_id, path, weight, df, eff))
     if not validated:
+        PUB.event("agg_skipped", reason="all_rejected", rejected=rejected_count)
         log.warning(f"⚠️ All {rejected_count} delta(s) rejected; skipping update without mutating weights or step")
         return
     with shard_lock:
@@ -5511,10 +5639,16 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             del chunk
         pre_norm = math.sqrt(pre_norm_sq)
         if grad_buf is not None:
-            # True DiLoCo Nesterov/heavy-ball velocity recurrence:
-            #   w += carry * v_{t-1}; v <- beta * v_{t-1}; then v += -sum(eff * d).
+            # The streaming form outer_step.streaming_scales() actually defines, and the only
+            # one whose keys exist: the buffer holds the PREVIOUS gradient (not a velocity),
+            # the momentum term is added once, then the buffer is emptied and refilled with
+            # -sum(eff * d) by stream_add_base_delta_pair below.
+            #   w += carry * g ; g = 0 ; per delta: w += weight*eff*d , g += buffer*eff*d
+            # `oscale["decay"]` never existed, and reading it raised KeyError on every
+            # aggregation: the carry had already been added, so the weights drifted while the
+            # step and the engram stayed frozen.
             global_weights.add_(grad_buf, alpha=oscale["carry"])
-            grad_buf.mul_(oscale["decay"])
+            grad_buf.zero_()
         if wd > 0.0:
             global_weights.mul_(1.0 - lr * wd * pw_total)
     for pool_id, path, weight, df, eff in validated:
@@ -5605,7 +5739,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             anchored = False
         with stats_lock: global_step += 1
         save_global_state()
-        _publish_weight_snapshot()
+        _release_weight_snapshot()      # stale by construction; rebuilt on demand
     if anchored:
         PUB.event("anchor_step", step=global_step, loss=_ANCHOR["lastLoss"],
                   every=every, rounds=_ANCHOR["rounds"])
@@ -5938,6 +6072,16 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         wait_time = int(ROUND_CONFIG["AGGREGATION_COOLDOWN_SEC"] - (time.time() - round_state["last_aggregation_time"]))
         return Response(content=json.dumps({"status": "wait", "message": f"Aggregating, wait {wait_time}s"}).encode(),
                         media_type="application/json", headers={"X-Status": "wait"})
+    # Never start a task that cannot finish inside the round: the watchdog would force-complete
+    # the pool at the boundary and a one-delta pool is discarded, so the peer's whole cycle is
+    # lost.  The client waits instead, and picks up the next round.
+    _left = _round_time_left_s()
+    if _left < ROUND_END_MIN_TRAIN_S + ROUND_END_MARGIN_S:
+        return Response(content=json.dumps({
+            "status": "wait",
+            "message": f"Round {round_state['current_round']} closes in {max(0, int(_left))}s, too "
+                       f"short for a task; waiting for the next round"}).encode(),
+            media_type="application/json", headers={"X-Status": "wait"})
     if _is_power_client(client_key):
         with pool_lock:      # atomic: nobody can slip into the pool between creation and solo activation
             pool = _power_solo_start(client_key, _matchmake(client_key, power=True))
@@ -7415,7 +7559,7 @@ async def startup():
         raise RuntimeError(f"Saved state is at step {global_step} but its checkpoint could not be loaded; "
                            "refusing to continue on random weights. Restore model_latest.bin / "
                            "engram_latest.bin or reset the run.")
-    _publish_weight_snapshot()
+    _release_weight_snapshot()     # lazy: built by _weight_snapshot_for on the first /fl/task that needs it
     # Registered only now: an exit before state is loaded must not overwrite real files with empty state.
     atexit.register(emergency_save)
     _load_user_countries() 
