@@ -1,0 +1,331 @@
+"""Regression tests for per-pool snapshot pinning, HF staleness window, and safe matchmaking fallback."""
+
+import ast
+import gc
+import logging
+import secrets
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Dict, Optional
+
+import pool_policy as POOL_POLICY
+
+SERVER = Path(__file__).resolve().parents[1] / "server.py"
+SOURCE = SERVER.read_text(encoding="utf-8")
+TREE = ast.parse(SOURCE)
+
+
+def _load(names, ns):
+    body = []
+    for node in TREE.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+            node.decorator_list = []
+            body.append(node)
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
+    return ns
+
+
+class _FakeTensor:
+    def __init__(self, tag):
+        self.tag = tag
+
+    def to(self, dtype=None):
+        return _FakeTensor((self.tag, dtype))
+
+
+class SnapshotRingBufferTests(unittest.TestCase):
+    def _make_ns(self, ring_max=3, mem_gb=16.0):
+        log = logging.getLogger("test_snap")
+        log.addHandler(logging.NullHandler())
+        mem = {"gb": mem_gb}
+        ns = {
+            "Optional": Optional, "Dict": Dict, "gc": gc, "log": log,
+            "shard_lock": threading.Lock(),
+            "torch": SimpleNamespace(bfloat16="bf16"),
+            "global_weights": _FakeTensor("w0"),
+            "global_engram_weights": _FakeTensor("e0"),
+            "global_step": 100,
+            "_WEIGHT_SNAPSHOT": {"model": None, "engram": None, "step": None},
+            "_WEIGHT_SNAPSHOTS": {},
+            "SNAPSHOT_RING_MAX": ring_max,
+            "_avail_mem_gb": lambda: mem["gb"],
+            "_mem": mem,
+        }
+        return _load(("_publish_weight_snapshot", "_weight_snapshot_for"), ns)
+
+    def test_pinned_pool_snapshot_survives_online_step_advances(self):
+        ns = self._make_ns(ring_max=3)
+        self.assertTrue(ns["_publish_weight_snapshot"]())
+        ns["global_weights"] = _FakeTensor("w1")
+        ns["global_step"] = 101
+        self.assertTrue(ns["_publish_weight_snapshot"]())
+        ns["global_weights"] = _FakeTensor("w2")
+        ns["global_step"] = 102
+        self.assertTrue(ns["_publish_weight_snapshot"]())
+
+        # Peer B downloading for a pool activated at step 100 still gets step 100!
+        s100 = ns["_weight_snapshot_for"]("bf16", target_step=100)
+        self.assertEqual(s100["step"], 100)
+        self.assertEqual(s100["model"].tag[0], "w0")
+
+        # Advancing to step 103 evicts step 100 and falls back to latest (103)
+        ns["global_weights"] = _FakeTensor("w3")
+        ns["global_step"] = 103
+        self.assertTrue(ns["_publish_weight_snapshot"]())
+        self.assertNotIn(100, ns["_WEIGHT_SNAPSHOTS"])
+        self.assertEqual(sorted(ns["_WEIGHT_SNAPSHOTS"].keys()), [101, 102, 103])
+        fallback = ns["_weight_snapshot_for"]("bf16", target_step=100)
+        self.assertEqual(fallback["step"], 103)
+
+    def test_reset_clears_stale_higher_step_snapshots(self):
+        ns = self._make_ns(ring_max=3)
+        ns["_publish_weight_snapshot"]()
+        ns["global_step"] = 101
+        ns["_publish_weight_snapshot"]()
+        ns["global_step"] = 0
+        ns["global_weights"] = _FakeTensor("w_reset")
+        ns["_publish_weight_snapshot"]()
+        self.assertEqual(list(ns["_WEIGHT_SNAPSHOTS"].keys()), [0])
+        self.assertEqual(ns["_weight_snapshot_for"]("bf16", target_step=0)["model"].tag[0], "w_reset")
+
+    def test_low_ram_evicts_old_snapshots_before_failing(self):
+        ns = self._make_ns(ring_max=3, mem_gb=16.0)
+        ns["_publish_weight_snapshot"]()
+        ns["global_step"] = 101
+        # Simulate tight RAM until old snapshot is evicted
+        calls = {"n": 0}
+
+        def avail():
+            calls["n"] += 1
+            return 1.5 if ns["_WEIGHT_SNAPSHOTS"] else 4.0
+
+        ns["_avail_mem_gb"] = avail
+        self.assertTrue(ns["_publish_weight_snapshot"]())
+        self.assertEqual(list(ns["_WEIGHT_SNAPSHOTS"].keys()), [101])
+
+
+class TaskPayloadAndHfStalenessTests(unittest.TestCase):
+    def test_build_task_payload_has_no_duplicate_createdAt_key(self):
+        fn = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "_build_task_payload")
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Dict):
+                keys = [k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+                self.assertEqual(keys.count("createdAt"), min(1, keys.count("createdAt")),
+                                 f"Duplicate createdAt key in dict: {keys}")
+
+    def test_hf_stale_steps_window(self):
+        ns = {
+            "Optional": Optional,
+            "HF_ENABLED": True,
+            "HF_REPO_ID": "org/model",
+            "current_hf_revision": "abcdef123456",
+            "hf_revision_global_step": 100,
+            "global_step": 103,
+            "HF_STALE_STEPS": 0,
+            "hf_info_lock": threading.Lock(),
+            "hf_files_info": {
+                "model_bf16.safetensors": {"size": 100, "sha256": "a" * 64},
+                "engram_bf16.safetensors": {"size": 50, "sha256": "b" * 64},
+            },
+            "_hf_resolve_url": lambda rev, fn: f"https://hf/{rev}/{fn}",
+        }
+        _load(("_build_hf_weights_metadata",), ns)
+        # Default HF_STALE_STEPS=0 requires exact step match
+        self.assertIsNone(ns["_build_hf_weights_metadata"]("bf16"))
+        self.assertIsNotNone(ns["_build_hf_weights_metadata"]("bf16", target_step=100))
+
+        # With bounded staleness window of 5 steps, lag=3 succeeds and reports step=100
+        ns["HF_STALE_STEPS"] = 5
+        meta = ns["_build_hf_weights_metadata"]("bf16")
+        self.assertIsNotNone(meta)
+        self.assertEqual(meta["step"], 100)
+
+        # Lag beyond window still returns None
+        ns["global_step"] = 106
+        self.assertIsNone(ns["_build_hf_weights_metadata"]("bf16"))
+
+
+class SafeMatchmakingFallbackTests(unittest.TestCase):
+    def _make_mm_ns(self, pool_bf16="arch", fallback_wait_s=90):
+        log = logging.getLogger("test_mm")
+        log.addHandler(logging.NullHandler())
+        activated = []
+        ns = {
+            "Optional": Optional, "Dict": Dict, "time": time, "secrets": secrets, "log": log,
+            "POOL_BF16": pool_bf16,
+            "POOL_POLICY": POOL_POLICY,
+            "ORCH": None,
+            "pool_lock": threading.Lock(),
+            "pools": {},
+            "client_pool_map": {},
+            "client_hardware": {},
+            "round_state": {"current_round": 1},
+            "db": {"tasks": {}},
+            "_WAITERS": {},
+            "MATCHMAKING": {
+                "POOL_SIZE": 2,
+                "POOL_OVERFLOW_MAX": 0,
+                "STARVED_ADMIT_S": 600,
+                "FORMING_TIMEOUT_S": 1800,
+                "FALLBACK_WAIT_S": fallback_wait_s,
+            },
+            "POWER": {"JOIN_ANY_POOL": False},
+            "_persist_pool_created": lambda p: None,
+            "_persist_pool_join": lambda p, c: None,
+            "_persist_pool_removed": lambda pid: None,
+            "_starved_peer_waiting": lambda p: False,
+            "_activated": activated,
+        }
+        _load((
+            "_gpu_arch_class", "_gpu_card_class", "_compute_cap_for",
+            "_pool_ccs", "_pool_archs", "_pool_cards",
+            "_client_opt_caps", "_norm_opt", "_pool_target_optimizer",
+            "_hw_signature", "_pools_compatible", "_autocast_rank",
+            "_pool_target_autocast", "_mark_waiting", "_clear_waiting", "_waited_s",
+            "_matchmake",
+        ), ns)
+
+        def same_actor(pool, ck):
+            my_ip = (ns["client_hardware"].get(ck) or {}).get("client_ip")
+            for c in pool["clients"]:
+                if c == ck:
+                    return True
+                if my_ip and (ns["client_hardware"].get(c) or {}).get("client_ip") == my_ip:
+                    return True
+            return False
+
+        def activate(pool):
+            pool["status"] = "training"
+            pool["target_autocast"] = ns["_pool_target_autocast"](pool)
+            pool["target_optimizer"] = ns["_pool_target_optimizer"](pool)
+            pool["task_id"] = f"t_{pool['pool_id']}"
+            ns["db"]["tasks"][pool["task_id"]] = {"round": 1}
+            activated.append(pool)
+
+        ns["_pool_contains_same_actor"] = same_actor
+        ns["_activate_pool"] = activate
+        return ns
+
+    def test_cross_gen_bf16_waits_then_falls_back_to_fp32(self):
+        ns = self._make_mm_ns(pool_bf16="arch", fallback_wait_s=90)
+        ns["client_hardware"]["user:a"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "optim_can_fp32": True, "optim_can_8bit": True,
+            "gpu": "RTX 4090", "compute_cap": "sm_89", "engram": True, "client_ip": "1.1.1.1",
+        }
+        ns["client_hardware"]["user:b"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "optim_can_fp32": True, "optim_can_8bit": True,
+            "gpu": "RTX 3090", "compute_cap": "sm_86", "engram": True, "client_ip": "2.2.2.2",
+        }
+        # Immediately: strict matching keeps 4090 and 3090 separate
+        pa = ns["_matchmake"]("user:a")
+        pb = ns["_matchmake"]("user:b")
+        self.assertNotEqual(pa["pool_id"], pb["pool_id"])
+        self.assertEqual(pa["status"], "forming")
+        self.assertEqual(pb["status"], "forming")
+
+        # After waiting > 90s: 3090 joins 4090 via safe fallback and pool activates in fp32
+        pa["created_at"] = time.time() - 120
+        ns["_WAITERS"]["user:b"]["since"] = time.time() - 120
+        joined = ns["_matchmake"]("user:b")
+        self.assertEqual(joined["pool_id"], pa["pool_id"])
+        self.assertEqual(joined["status"], "training")
+        self.assertEqual(joined["target_autocast"], "fp32")
+        self.assertEqual(joined["target_optimizer"], "adamw8bit")
+
+    def test_adamw8bit_and_fp32_fall_back_to_adamw_fp32(self):
+        ns = self._make_mm_ns(pool_bf16="arch", fallback_wait_s=60)
+        ns["client_hardware"]["user:a"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "optim_can_fp32": True, "optim_can_8bit": True,
+            "gpu": "RTX 4090", "compute_cap": "sm_89", "engram": True, "client_ip": "1.1.1.1",
+        }
+        ns["client_hardware"]["user:b"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw_fp32",
+            "optim_can_fp32": True, "optim_can_8bit": False,
+            "gpu": "RTX 4090", "compute_cap": "sm_89", "engram": True, "client_ip": "2.2.2.2",
+        }
+        pa = ns["_matchmake"]("user:a")
+        pa["created_at"] = time.time() - 100
+        joined = ns["_matchmake"]("user:b")
+        self.assertEqual(joined["pool_id"], pa["pool_id"])
+        self.assertEqual(joined["status"], "training")
+        self.assertEqual(joined["target_optimizer"], "adamw_fp32")
+        self.assertEqual(joined["target_autocast"], "bf16")
+
+    def test_same_actor_guard_still_blocks_under_fallback(self):
+        ns = self._make_mm_ns(pool_bf16="arch", fallback_wait_s=10)
+        ns["client_hardware"]["user:a:gpu0"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "optim_can_fp32": True, "optim_can_8bit": True,
+            "gpu": "RTX 4090", "compute_cap": "sm_89", "engram": True, "client_ip": "9.9.9.9",
+        }
+        ns["client_hardware"]["user:a:gpu1"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "optim_can_fp32": True, "optim_can_8bit": True,
+            "gpu": "RTX 3090", "compute_cap": "sm_86", "engram": True, "client_ip": "9.9.9.9",
+        }
+        p0 = ns["_matchmake"]("user:a:gpu0")
+        p0["created_at"] = time.time() - 600
+        p1 = ns["_matchmake"]("user:a:gpu1")
+        self.assertNotEqual(p0["pool_id"], p1["pool_id"])
+        self.assertEqual(p0["status"], "forming")
+        self.assertEqual(p1["status"], "forming")
+
+    def test_strict_match_beats_older_fallback_and_fifo_breaks_ties(self):
+        ns = self._make_mm_ns(pool_bf16="arch", fallback_wait_s=30)
+        base = {"backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+                "optim_can_fp32": True, "optim_can_8bit": True, "engram": True}
+        ns["client_hardware"]["user:old3090"] = {**base, "gpu": "RTX 3090", "compute_cap": "sm_86", "client_ip": "1.0.0.1"}
+        ns["client_hardware"]["user:old4090"] = {**base, "gpu": "RTX 4090", "compute_cap": "sm_89", "client_ip": "1.0.0.2"}
+        ns["client_hardware"]["user:new4090"] = {**base, "gpu": "RTX 4090", "compute_cap": "sm_89", "client_ip": "1.0.0.3"}
+        ns["client_hardware"]["user:joiner"]  = {**base, "gpu": "RTX 4090", "compute_cap": "sm_89", "client_ip": "1.0.0.4"}
+
+        # Create three forming pools directly (e.g., two 4090 solo pools waiting alongside an older 3090)
+        now = time.time()
+        p_3090 = {
+            "pool_id": "p_3090", "clients": ["user:old3090"],
+            "hardware_sig": ns["_hw_signature"]("user:old3090"),
+            "status": "forming", "created_at": now - 500, "last_activity": now,
+            "round": 1, "deltas": {},
+        }
+        p_old4090 = {
+            "pool_id": "p_old4090", "clients": ["user:old4090"],
+            "hardware_sig": ns["_hw_signature"]("user:old4090"),
+            "status": "forming", "created_at": now - 200, "last_activity": now,
+            "round": 1, "deltas": {},
+        }
+        p_new4090 = {
+            "pool_id": "p_new4090", "clients": ["user:new4090"],
+            "hardware_sig": ns["_hw_signature"]("user:new4090"),
+            "status": "forming", "created_at": now - 10, "last_activity": now,
+            "round": 1, "deltas": {},
+        }
+        for p in (p_3090, p_old4090, p_new4090):
+            ns["pools"][p["pool_id"]] = p
+            ns["client_pool_map"][p["clients"][0]] = p["pool_id"]
+        # Joiner (4090) must prefer strict 4090 match over older 3090 fallback,
+        # and among the two 4090 pools pick the older one (FIFO)!
+        joined = ns["_matchmake"]("user:joiner")
+        self.assertEqual(joined["pool_id"], p_old4090["pool_id"])
+        self.assertEqual(joined["target_autocast"], "bf16")
+
+    def test_cross_backend_and_engram_mismatch_never_fallback(self):
+        ns = self._make_mm_ns(pool_bf16="arch", fallback_wait_s=10)
+        ok = ns["_pools_compatible"]
+        cuda_engram = ("CUDA", 2, "bf16", "adamw8bit", "ada", "4090", "sm_89", True)
+        rocm_engram = ("ROCM", 2, "bf16", "adamw_fp32", "rocm", "rocm", "gfx", True)
+        cuda_noeng  = ("CUDA", 2, "bf16", "adamw8bit", "ada", "4090", "sm_89", False)
+        self.assertFalse(ok(rocm_engram, cuda_engram, allow_fallback=True))
+        self.assertFalse(ok(cuda_noeng, cuda_engram, allow_fallback=True))
+
+    def test_upload_concurrency_default_raised(self):
+        self.assertIn('_env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6)', SOURCE)
+
+
+if __name__ == "__main__":
+    unittest.main()
