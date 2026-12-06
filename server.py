@@ -290,9 +290,13 @@ CROWDGPT_AGG_MODE = "online"
 # deployed together (an outdated outer_step.py without `decay` previously raised KeyError).
 CROWDGPT_OUTER_MOMENTUM = 0.9
 
-# Denominator for the online per-pool scale.  A pool contributing this many tokens gets
-# weight 1.0, i.e. "one round's worth of work".  It starts from a guess and is then replaced
-# at every round end by the round's real token count, so the number is never magic.
+# Fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online mode.
+# Standard DiLoCo uses ~32M-64M tokens per outer step (50M -> ~400 true outer steps per
+# 20B tokens, independent of fleet size or 3h round length). Set CROWDGPT_ONLINE_STEP_TOKENS=0
+# to fall back to the legacy adaptive round-EMA denominator (_ROUND_TOKENS["est"]).
+ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "50000000") or 0)
+
+# Denominator for the legacy adaptive online per-pool scale (when ONLINE_STEP_TOKENS == 0).
 TARGET_TOKENS_PER_ROUND = 200_000_000
 _ROUND_TOKENS = {"est": float(TARGET_TOKENS_PER_ROUND), "seen": 0}
 
@@ -4527,16 +4531,21 @@ def round_watchdog():
                         # floored at 10% of TARGET_TOKENS_PER_ROUND so one quiet round cannot
                         # collapse `est` and zero out most of the next round's pools.
                         _spent = _ROUND_WEIGHT["applied"]
-                        if _ROUND_TOKENS["seen"] > 0:
+                        _seen_tokens = _ROUND_TOKENS["seen"]
+                        if _seen_tokens > 0:
                             _floor = max(1.0, 0.1 * float(TARGET_TOKENS_PER_ROUND))
-                            _ema = 0.5 * float(_ROUND_TOKENS["est"]) + 0.5 * float(_ROUND_TOKENS["seen"])
+                            _ema = 0.5 * float(_ROUND_TOKENS["est"]) + 0.5 * float(_seen_tokens)
                             _ROUND_TOKENS["est"] = max(_floor, _ema)
                             _save_round_tokens()
                         _ROUND_TOKENS["seen"] = 0
                         _ROUND_WEIGHT["applied"] = 0.0
-                        log.info(f"🔢 Round budget: {_spent:.3f} weight applied of "
-                                 f"{ROUND_WEIGHT_BUDGET:.2f}; next round est="
-                                 f"{_ROUND_TOKENS['est']:,.0f} tokens")
+                        if ONLINE_STEP_TOKENS > 0:
+                            log.info(f"🔢 Round outer steps: {_spent:.2f} DiLoCo step(s) applied "
+                                     f"(unit={ONLINE_STEP_TOKENS:,} tokens, round={_seen_tokens:,} tokens)")
+                        else:
+                            log.info(f"🔢 Round budget: {_spent:.3f} weight applied of "
+                                     f"{ROUND_WEIGHT_BUDGET:.2f}; next round est="
+                                     f"{_ROUND_TOKENS['est']:,.0f} tokens")
                         if success or loss_rejected:
                             current_data_shard["consumed"] = True
                             if data_position.get("permutation"):
@@ -5654,11 +5663,15 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     # Unknown counts count as one average pool so a pool is never silently dropped.
     raw_tokens = [_pool_token_count(pr) for pr in ready_pool_list]
     if CROWDGPT_AGG_MODE == "online":
-        # One pool per update, so normalising across "the pools present" would give every pool
-        # weight 1.0 and multiply the round's movement by N.  Normalise by the round's token
-        # total instead, which also stops a 1-token delta from weighing as much as a 20 M one.
-        _denom = max(1.0, _ROUND_TOKENS["est"])
-        pool_w = [(t / _denom) if t > 0 else (1.0 / _denom) for t in raw_tokens]
+        # One pool per update: scale by tokens / ONLINE_STEP_TOKENS (fixed DiLoCo outer step
+        # unit, capped at 1.0 per pool) so outer step size and momentum horizon stay invariant
+        # to fleet size and round duration. Set CROWDGPT_ONLINE_STEP_TOKENS=0 for legacy round EMA.
+        if ONLINE_STEP_TOKENS > 0:
+            _denom = float(ONLINE_STEP_TOKENS)
+            pool_w = [min(1.0, (t / _denom) if t > 0 else (1.0 / _denom)) for t in raw_tokens]
+        else:
+            _denom = max(1.0, _ROUND_TOKENS["est"])
+            pool_w = [(t / _denom) if t > 0 else (1.0 / _denom) for t in raw_tokens]
     elif sum(raw_tokens) > 0:
         known = [t for t in raw_tokens if t > 0]
         fill = max(1, int(sum(known) / len(known)))
@@ -5669,19 +5682,19 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         pool_w = [1.0 / n_pools] * n_pools if n_pools else []
     if len(pool_w) != n_pools:            # never silently drop a pool
         pool_w = [1.0 / n_pools] * n_pools if n_pools else []
-    # Cap the round's total weight.  `est` is the PREVIOUS round's token count, so when the
-    # fleet grows sum(pool_w) exceeds 1.0 (2.634 measured) and SERVER_LR stops being a rate.
-    # Late pools are scaled down rather than dropped, and `est` is re-measured from this
-    # round's real tokens at round end, so the cap only binds on a growth spike.
     if CROWDGPT_AGG_MODE == "online":
-        _left = max(0.0, ROUND_WEIGHT_BUDGET - _ROUND_WEIGHT["applied"])
         _want = float(sum(pool_w)) if pool_w else 0.0
-        if _want > _left and _want > 0:
-            _shrink = _left / _want
-            pool_w = [w * _shrink for w in pool_w]
-            log.warning(f"⚖️ Round weight budget: requested {_want:.4f}, "
-                        f"left {_left:.4f} → pools scaled by {_shrink:.4f}")
-        _ROUND_WEIGHT["applied"] += min(_want, _left)
+        if ONLINE_STEP_TOKENS > 0:
+            _ROUND_WEIGHT["applied"] += _want
+        else:
+            # Legacy adaptive mode: cap the round's total weight against ROUND_WEIGHT_BUDGET.
+            _left = max(0.0, ROUND_WEIGHT_BUDGET - _ROUND_WEIGHT["applied"])
+            if _want > _left and _want > 0:
+                _shrink = _left / _want
+                pool_w = [w * _shrink for w in pool_w]
+                log.warning(f"⚖️ Round weight budget: requested {_want:.4f}, "
+                            f"left {_left:.4f} → pools scaled by {_shrink:.4f}")
+            _ROUND_WEIGHT["applied"] += min(_want, _left)
     # The engram step below is written per *call*, not per delta, and `avg` is already
     # normalised, so it does not carry the pool weight.  Without this factor an online round
     # would move the engram once per pool instead of once per round — ~N times too fast.
@@ -5715,7 +5728,6 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     grad_buf = _outer_grad_buffer() if mom > 0 else None
     if mom > 0 and grad_buf is None:
         mom = 0.0
-    oscale = _outer_scales(lr=lr, momentum=mom) if mom > 0 else None
     engram_accumulator = {}
     row_lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
     total_applied = 0; total_tokens = 0; clipped_count = 0; rejected_count = 0
@@ -5781,11 +5793,23 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 if step_scale != 1.0: step_scaled += 1
             step_scales.append(round(step_scale, 4))
             eff = pw * weight * step_scale * scale
-            validated.append((pool_id, path, weight, df, eff))
+            validated.append((pool_id, path, weight, df, eff, pw))
     if not validated:
         PUB.event("agg_skipped", reason="all_rejected", rejected=rejected_count)
         log.warning(f"⚠️ All {rejected_count} delta(s) rejected; skipping update without mutating weights or step")
         return
+    # Exact fractional DiLoCo step applied by this call (1.0 in round mode; applied pool weight
+    # in online mode). Scaling momentum continuously (beta ** dt, carry *= dt) preserves the
+    # multi-step DiLoCo time constant and cuts online single-pool noise by ~4x.
+    applied_pw = sum(pw_i * w_i for _pid, _p, w_i, _df, _eff, pw_i in validated)
+    step_fraction = min(1.0, max(0.0, applied_pw)) if CROWDGPT_AGG_MODE == "online" else 1.0
+    if mom > 0:
+        try:
+            oscale = _outer_scales(lr=lr, momentum=mom, step_fraction=step_fraction)
+        except TypeError:
+            oscale = _outer_scales(lr=lr, momentum=mom)
+    else:
+        oscale = None
     with shard_lock:
         # Measure pre_norm BEFORE momentum carry and weight decay so the sanity gate
         # checks the true pre-update norm.
@@ -5807,8 +5831,8 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
                 grad_buf.zero_()
         if wd > 0.0:
-            global_weights.mul_(1.0 - lr * wd * pw_total)
-    for pool_id, path, weight, df, eff in validated:
+            global_weights.mul_(1.0 - lr * wd * applied_pw)
+    for pool_id, path, weight, df, eff, _pw in validated:
         try:
             if weight > 0:
                 with shard_lock:
@@ -5918,7 +5942,8 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
               poolWeights=[round(x, 4) for x in pool_w], stepScales=sorted(set(step_scales)),
               poolNRefs=pool_n_refs,
               stepScaled=step_scaled, legacySteps=legacy_steps, maxDeltaApplyNorm=cap,
-              outerMomentum=mom)
+              outerMomentum=mom, stepFraction=round(step_fraction, 4),
+              outerDecay=round(oscale.get("decay", 0.0), 5) if oscale else 0.0)
     # The single number that decides whether learning is fast or slow: how much of ||W|| the
     # update actually moved. 0.3%/round over 3h is what v1.5 was doing; the LR is the knob.
     drel = ((norm - pre_norm) / pre_norm) if pre_norm > 0 else 0.0
@@ -5927,7 +5952,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
              f"tokens={total_tokens:,}, norm={norm:.2f}, moved={drel * 100:+.4f}% of ||W||, "
              f"lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
              f"step_scaled={step_scaled}, legacy_steps={legacy_steps}"
-             + (f", outer_momentum={mom} (x{1.0 + mom:.2f} update)" if mom > 0 else ""))
+             + (f", outer_momentum={mom} (dt={step_fraction:.4f}, decay={oscale.get('decay', 0.0):.5f}, x{oscale.get('factor', 1.0):.3f} update)" if (mom > 0 and oscale) else ""))
     if HARDEN["LOSS_CHECK_MODE"] == "off":
         # A checkpoint is 2.6 GB of model + 1.4 GB of engram.  Writing it per update would be
         # ~4 GB every few minutes in online mode; every AGG_CHECKPOINT_EVERY updates keeps the

@@ -1,0 +1,152 @@
+"""Regression tests for fractional-step DiLoCo outer momentum in online mode
+and fixed-token DiLoCo outer step units (ONLINE_STEP_TOKENS).
+
+Runs with stdlib + numpy only (no torch/fastapi/pytest required).
+"""
+from __future__ import annotations
+
+import ast
+import math
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import outer_step  # noqa: E402
+
+
+def _sim_round(grads_per_step, *, lr=0.7, beta=0.9, nesterov=True):
+    w = 0.0
+    v = 0.0
+    ws = []
+    for g_pools in grads_per_step:
+        s = -float(np.mean(g_pools))
+        sc = outer_step.streaming_scales(lr=lr, momentum=beta, nesterov=nesterov, step_fraction=1.0)
+        w += sc["carry"] * v
+        v *= sc["decay"]
+        w += sc["weight"] * s
+        v += sc["buffer"] * s
+        ws.append(w)
+    return np.asarray(ws, dtype=np.float64)
+
+
+def _sim_online(grads_per_step, *, lr=0.7, beta=0.9, nesterov=True, use_dt=True):
+    w = 0.0
+    v = 0.0
+    ws = []
+    for g_pools in grads_per_step:
+        dt = 1.0 / len(g_pools)
+        for g_pool in g_pools:
+            sc = outer_step.streaming_scales(
+                lr=lr,
+                momentum=beta,
+                nesterov=nesterov,
+                step_fraction=(dt if use_dt else 1.0),
+            )
+            s = -dt * float(g_pool)
+            w += sc["carry"] * v
+            v *= sc["decay"]
+            w += sc["weight"] * s
+            v += sc["buffer"] * s
+        ws.append(w)
+    return np.asarray(ws, dtype=np.float64)
+
+
+class FractionalOuterMomentumTests(unittest.TestCase):
+    def test_unit_step_fraction_is_bit_identical_to_default(self):
+        for nesterov in (True, False):
+            for beta in (0.0, 0.5, 0.9, 0.95):
+                s_def = outer_step.streaming_scales(lr=0.7, momentum=beta, nesterov=nesterov)
+                s_one = outer_step.streaming_scales(lr=0.7, momentum=beta, nesterov=nesterov, step_fraction=1.0)
+                self.assertEqual(s_def, s_one)
+
+    def test_compounded_decay_matches_beta_across_any_subdivision(self):
+        for beta in (0.8, 0.9, 0.95):
+            for n in (5, 10, 50, 100):
+                sc = outer_step.streaming_scales(lr=0.7, momentum=beta, step_fraction=1.0 / n)
+                self.assertAlmostEqual(sc["decay"] ** n, beta, places=12)
+
+    def test_constant_signal_matches_batched_diloco_without_round1_overshoot(self):
+        const = [np.ones(100) for _ in range(20)]
+        r_ref = _sim_round(const, lr=0.7, beta=0.9, nesterov=True)
+        o_bug = _sim_online(const, lr=0.7, beta=0.9, nesterov=True, use_dt=False)
+        o_fix = _sim_online(const, lr=0.7, beta=0.9, nesterov=True, use_dt=True)
+
+        # Unscaled online mode overshoots round 1 by nearly 5x (-6.43 vs -1.33).
+        self.assertGreater(abs(o_bug[0]) / abs(r_ref[0]), 4.0)
+        # Fixed fractional-step online mode stays aligned on round 1 and after 20 steps.
+        self.assertAlmostEqual(o_fix[0], r_ref[0], delta=0.35)
+        self.assertAlmostEqual(o_fix[-1] / r_ref[-1], 1.0, delta=0.05)
+
+    def test_noise_variance_matches_batched_diloco_and_beats_unscaled_online(self):
+        rng = np.random.default_rng(42)
+        noise = [rng.normal(0.0, 1.0, size=100) for _ in range(200)]
+        r_ref = _sim_round(noise, lr=0.7, beta=0.9, nesterov=True)
+        o_bug = _sim_online(noise, lr=0.7, beta=0.9, nesterov=True, use_dt=False)
+        o_fix = _sim_online(noise, lr=0.7, beta=0.9, nesterov=True, use_dt=True)
+
+        std_ref = float(np.std(np.diff(r_ref)))
+        std_bug = float(np.std(np.diff(o_bug)))
+        std_fix = float(np.std(np.diff(o_fix)))
+
+        # Unscaled online amplifies noise >3x; fixed fractional-step matches round mode.
+        self.assertGreater(std_bug / std_ref, 3.0)
+        self.assertLess(abs(std_fix - std_ref) / std_ref, 0.15)
+        self.assertLess(std_fix, std_bug * 0.35)
+
+    def test_impulse_memory_horizon_persists_across_steps(self):
+        imp = [np.zeros(100) for _ in range(15)]
+        imp[0][0] = 100.0
+        r_ref = _sim_round(imp, lr=0.7, beta=0.9, nesterov=True)
+        o_fix = _sim_online(imp, lr=0.7, beta=0.9, nesterov=True, use_dt=True)
+        # Impulse continues accelerating across rounds 0 -> 5 -> 14, matching round mode.
+        self.assertGreater(abs(o_fix[5]), 2.0 * abs(o_fix[0]))
+        self.assertAlmostEqual(o_fix[-1] / r_ref[-1], 1.0, delta=0.08)
+
+    def test_heavy_ball_fractional_matches_batched_heavy_ball(self):
+        const = [np.ones(20) for _ in range(20)]
+        r_ref = _sim_round(const, lr=0.7, beta=0.9, nesterov=False)
+        o_fix = _sim_online(const, lr=0.7, beta=0.9, nesterov=False, use_dt=True)
+        # Continuous-time limit ratio is (1 - beta) / (-ln beta) ~= 0.949 plus ramp lag.
+        self.assertAlmostEqual(o_fix[-1] / r_ref[-1], 1.0, delta=0.10)
+
+    def test_edge_cases_are_finite_and_safe(self):
+        for bad_dt in (0.0, -0.5, float("nan"), float("inf")):
+            for beta in (0.0, 0.9):
+                for nesterov in (True, False):
+                    sc = outer_step.streaming_scales(
+                        lr=0.7, momentum=beta, nesterov=nesterov, step_fraction=bad_dt
+                    )
+                    for k, v in sc.items():
+                        self.assertTrue(math.isfinite(v), f"{k}={v} for dt={bad_dt}, beta={beta}")
+        # beta == 0 with dt == 0 must not compute 0.0 ** 0.0 == 1.0 for decay.
+        sc0 = outer_step.streaming_scales(lr=0.7, momentum=0.0, step_fraction=0.0)
+        self.assertEqual(sc0["carry"], 0.0)
+        self.assertEqual(sc0["decay"], 0.0)
+        self.assertEqual(sc0["weight"], 0.7)
+
+
+class ServerOnlineDilocoContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.src = (REPO_ROOT / "server.py").read_text(encoding="utf-8")
+
+    def test_server_parses_cleanly(self):
+        ast.parse(self.src)
+
+    def test_online_step_tokens_env_and_default_present(self):
+        self.assertIn('ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "50000000") or 0)', self.src)
+
+    def test_streaming_scales_receives_step_fraction_with_fallback(self):
+        self.assertIn("_outer_scales(lr=lr, momentum=mom, step_fraction=step_fraction)", self.src)
+        self.assertIn("stepFraction=round(step_fraction, 4)", self.src)
+        self.assertIn('outerDecay=round(oscale.get("decay", 0.0), 5)', self.src)
+
+
+if __name__ == "__main__":
+    unittest.main()
