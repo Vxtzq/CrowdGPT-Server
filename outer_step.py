@@ -28,6 +28,8 @@ update is expressible in streaming form with one carried velocity vector ``v``:
 
 from __future__ import annotations
 
+import math
+
 # Above this the update is not "momentum", it is divergence: 0.9-0.99 is the range
 # every DiLoCo variant uses.
 MAX_MOMENTUM = 0.99
@@ -77,37 +79,62 @@ def nesterov_update(theta, grad, prev_grad=None, *, lr: float,
     return new_theta
 
 
-def streaming_scales(*, lr: float, momentum: float, nesterov: bool = True) -> dict:
+def streaming_scales(*, lr: float, momentum: float, nesterov: bool = True,
+                     step_fraction: float = 1.0) -> dict:
     """Scales for the streaming form, which is what the aggregator can afford.
 
     Per step, with ``v`` the carried velocity vector (``v_0 = 0``) and ``d_i`` a
     delta with effective weight ``eff_i``::
 
         w += carry * v                        # apply carried velocity, once
-        v *= decay                            # v <- beta * v_{t-1}
+        v *= decay                            # v <- b_eff * v_{t-1}
         for each delta:
             w += weight * eff * d
-            v += buffer * eff * d             # v <- beta * v_{t-1} + g_t
+            v += buffer * eff * d             # v <- b_eff * v_{t-1} + g_t
 
     With ``s = sum(eff_i * d_i)`` and ``g = -s``, ``buffer = -1.0`` in both
     variants, stored lr-free so changing the LR schedule does not rescale history.
 
-    Nesterov:
-        ``v_t = b*v_{t-1} + g_t``, ``theta - lr*(g_t + b*v_t)``
-        ``= theta + lr*(1+b)*s_t - lr*(b^2)*v_{t-1}``
-        -> ``carry = -lr * b^2``, ``decay = b``, ``weight = lr * (1 + b)``.
-    Heavy-ball:
-        ``v_t = b*v_{t-1} + g_t``, ``theta - lr*v_t``
-        ``= theta + lr*s_t - lr*b*v_{t-1}``
-        -> ``carry = -lr * b``, ``decay = b``, ``weight = lr``.
+    ``step_fraction`` (``dt``, default ``1.0``) supports fractional-step online
+    updates where each call applies a ``dt`` share of one full DiLoCo outer step
+    (``s_sub`` already carries ``dt`` via ``eff_i``):
+
+        ``b_eff = beta ** dt``
+        ``v_t   = b_eff * v_{t-1} + g_sub``
+        Nesterov:   ``theta_t = theta_{t-1} - lr * (g_sub + dt * b_eff * v_t)``
+                    -> ``carry = -lr * dt * b_eff^2``, ``decay = b_eff``,
+                       ``weight = lr * (1 + dt * b_eff)``.
+        Heavy-ball: ``theta_t = theta_{t-1} - lr * dt * v_t``
+                    -> ``carry = -lr * dt * b_eff``, ``decay = b_eff``,
+                       ``weight = lr * dt``.
+
+    At ``step_fraction == 1.0`` (round mode) this is bit-identical to PyTorch
+    ``SGD(lr, momentum=beta, nesterov=nesterov)``. For ``0 < dt < 1`` (online
+    mode), ``1/dt`` consecutive pools compound to ``(beta ** dt)^(1/dt) == beta``
+    across a full step instead of decaying velocity by ``beta^(1/dt)``.
     """
     beta = max(0.0, min(MAX_MOMENTUM, float(momentum)))
+    try:
+        dt = float(step_fraction)
+    except (TypeError, ValueError):
+        dt = 1.0
+    if not math.isfinite(dt) or dt < 0.0:
+        dt = 0.0
+    if beta == 0.0:
+        return {
+            "carry": 0.0,
+            "decay": 0.0,
+            "weight": float(lr),
+            "buffer": -1.0,
+            "factor": 1.0,
+        }
+    b_eff = beta ** dt
     return {
-        "carry": -float(lr) * (beta * beta) if nesterov else -float(lr) * beta,
-        "decay": beta,
-        "weight": float(lr) * (1.0 + beta) if nesterov else float(lr),
+        "carry": -float(lr) * dt * (b_eff * b_eff) if nesterov else -float(lr) * dt * b_eff,
+        "decay": b_eff,
+        "weight": float(lr) * (1.0 + dt * b_eff) if nesterov else float(lr) * dt,
         "buffer": -1.0,
-        "factor": (1.0 + beta) if nesterov else 1.0,
+        "factor": (1.0 + dt * b_eff) if nesterov else dt,
     }
 
 
