@@ -135,17 +135,47 @@ class ServerOnlineDilocoContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.src = (REPO_ROOT / "server.py").read_text(encoding="utf-8")
+        cls.tree = ast.parse(cls.src)
+
+    def _load_fn(self, names, ns):
+        body = []
+        for node in self.tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in names:
+                body.append(node)
+        exec(compile(ast.Module(body=body, type_ignores=[]), "server.py", "exec"), ns)
+        return ns
 
     def test_server_parses_cleanly(self):
         ast.parse(self.src)
 
-    def test_online_step_tokens_env_and_default_present(self):
-        self.assertIn('ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "50000000") or 0)', self.src)
+    def test_online_step_tokens_defaults_to_zero_preserving_lr_scale(self):
+        self.assertIn('ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "0") or 0)', self.src)
 
     def test_streaming_scales_receives_step_fraction_with_fallback(self):
         self.assertIn("_outer_scales(lr=lr, momentum=mom, step_fraction=step_fraction)", self.src)
         self.assertIn("stepFraction=round(step_fraction, 4)", self.src)
         self.assertIn('outerDecay=round(oscale.get("decay", 0.0), 5)', self.src)
+
+    def test_pool_verified_tokens_clamps_inflated_client_reports_to_server_budget(self):
+        ns = self._load_fn(("_pool_token_count", "_pool_verified_tokens"), {
+            "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2, "TARGET_LOCAL_STEPS": 500},
+            "MODEL_CONFIG": {"maxSeqLen": 2048},
+            "_delta_metadata": lambda _p: {},
+        })
+        fn = ns["_pool_verified_tokens"]
+        # 2 peers assigned 500 steps * bs 2 * seq 2048 = 2,048,000 unique tokens.
+        # Even if clients inflate tokensProcessed 50x (100M each = 200M summed), clamped to 2,048,000!
+        inflated = {"tokens": 200_000_000, "target_steps": 500, "target_bs": 2, "deltas": [("a", 0.5), ("b", 0.5)]}
+        self.assertEqual(fn(inflated), 2_048_000)
+        # Honest 2-peer pool reporting 2,048,000 each (= 4,096,000 summed) -> exact 2,048,000 unique tokens.
+        honest = {"tokens": 4_096_000, "target_steps": 500, "target_bs": 2, "deltas": [("a", 0.5), ("b", 0.5)]}
+        self.assertEqual(fn(honest), 2_048_000)
+        # Partial early finish (250 steps reported = 1,024,000 each) still proportionally down-weights.
+        partial = {"tokens": 2_048_000, "target_steps": 500, "target_bs": 2, "deltas": [("a", 0.5), ("b", 0.5)]}
+        self.assertEqual(fn(partial), 1_024_000)
+        # Multi-GPU / larger bs=8 solo pool assigned 1000 steps -> 16,384,000 unique tokens.
+        solo = {"tokens": 16_384_000, "target_steps": 1000, "target_bs": 8, "deltas": [("a", 1.0)]}
+        self.assertEqual(fn(solo), 16_384_000)
 
 
 if __name__ == "__main__":

@@ -290,11 +290,12 @@ CROWDGPT_AGG_MODE = "online"
 # deployed together (an outdated outer_step.py without `decay` previously raised KeyError).
 CROWDGPT_OUTER_MOMENTUM = 0.9
 
-# Fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online mode.
-# Standard DiLoCo uses ~32M-64M tokens per outer step (50M -> ~400 true outer steps per
-# 20B tokens, independent of fleet size or 3h round length). Set CROWDGPT_ONLINE_STEP_TOKENS=0
-# to fall back to the legacy adaptive round-EMA denominator (_ROUND_TOKENS["est"]).
-ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "50000000") or 0)
+# Optional fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online
+# mode (e.g. CROWDGPT_ONLINE_STEP_TOKENS=50000000 for ~400 true DiLoCo outer steps per 20B
+# tokens, using server-assigned pool token bounds). Default 0 preserves the existing adaptive
+# round-EMA denominator (_ROUND_TOKENS["est"]) + ROUND_WEIGHT_BUDGET cap so SERVER_LR keeps
+# its exact existing scale out of the box.
+ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "0") or 0)
 
 # Denominator for the legacy adaptive online per-pool scale (when ONLINE_STEP_TOKENS == 0).
 TARGET_TOKENS_PER_ROUND = 200_000_000
@@ -3610,15 +3611,18 @@ def _complete_pool_sync(pool: dict):
                 else:
                     _merge_power_solo(pool, survivors)
             elif survivors:
+                _pool_bs = int((pool.get("hardware_sig") or (None, CROSS_CHECK["TARGET_BATCH_SIZE"]))[1] or CROSS_CHECK["TARGET_BATCH_SIZE"])
                 if online:
                     out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
                                  "deltas": survivors,
-                                 "target_steps": pool.get("target_steps"), **stats}
+                                 "target_steps": pool.get("target_steps"),
+                                 "target_bs": _pool_bs, **stats}
                 elif len(survivors) > 1:
                     if merged:
                         out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
                                      "deltas": [(merged, 1.0)],
-                                     "target_steps": pool.get("target_steps"), **stats}
+                                     "target_steps": pool.get("target_steps"),
+                                     "target_bs": _pool_bs, **stats}
                         log.info(f"📦 Pool {pool_id}: merged {len(survivors)} deltas into 1 "
                                  f"(tokens={stats['tokens']:,}, optSteps={stats['optimizerSteps'] or 'legacy'})")
                     else:
@@ -3630,11 +3634,13 @@ def _complete_pool_sync(pool: dict):
                             log.warning(f"⚠️ Pool {pool_id}: merge failed, keeping {len(survivors)} deltas")
                         out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
                                      "deltas": survivors,
-                                     "target_steps": pool.get("target_steps"), **stats}
+                                     "target_steps": pool.get("target_steps"),
+                                     "target_bs": _pool_bs, **stats}
                 else:
                     out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
                                  "deltas": survivors,
-                                 "target_steps": pool.get("target_steps"), **stats}
+                                 "target_steps": pool.get("target_steps"),
+                                 "target_bs": _pool_bs, **stats}
             pools.pop(pool_id, None)
             _persist_pool_removed(pool_id)
         if out_entry is not None:
@@ -5663,13 +5669,16 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     # Unknown counts count as one average pool so a pool is never silently dropped.
     raw_tokens = [_pool_token_count(pr) for pr in ready_pool_list]
     if CROWDGPT_AGG_MODE == "online":
-        # One pool per update: scale by tokens / ONLINE_STEP_TOKENS (fixed DiLoCo outer step
-        # unit, capped at 1.0 per pool) so outer step size and momentum horizon stay invariant
-        # to fleet size and round duration. Set CROWDGPT_ONLINE_STEP_TOKENS=0 for legacy round EMA.
         if ONLINE_STEP_TOKENS > 0:
+            # Fixed DiLoCo token step unit (opt-in via CROWDGPT_ONLINE_STEP_TOKENS): bound
+            # each pool's tokens by its server-assigned work budget (target_steps * target_bs
+            # * maxSeqLen) so inflated client-reported tokensProcessed cannot inflate dt.
             _denom = float(ONLINE_STEP_TOKENS)
-            pool_w = [min(1.0, (t / _denom) if t > 0 else (1.0 / _denom)) for t in raw_tokens]
+            verified_tokens = [_pool_verified_tokens(pr) for pr in ready_pool_list]
+            pool_w = [min(1.0, (t / _denom) if t > 0 else (1.0 / _denom)) for t in verified_tokens]
         else:
+            # Default adaptive round-EMA denominator + ROUND_WEIGHT_BUDGET cap (preserves
+            # existing SERVER_LR scale while fractional-step momentum fixes noise/decay).
             _denom = max(1.0, _ROUND_TOKENS["est"])
             pool_w = [(t / _denom) if t > 0 else (1.0 / _denom) for t in raw_tokens]
     elif sum(raw_tokens) > 0:
@@ -7338,6 +7347,27 @@ def _pool_token_count(pool_result: dict) -> int:
         try: total += max(0, int(md.get("tokensProcessed") or md.get("tokens") or 0))
         except (TypeError, ValueError): pass
     return total
+
+
+def _pool_verified_tokens(pool_result: dict) -> int:
+    """Server-bounded unique token count for fixed-unit online weighting.
+
+    Client-reported ``tokensProcessed`` is untrusted and summed across duplicate
+    cross-check peers. Bounding per-peer reported tokens by the server-assigned
+    ``target_steps * target_bs * maxSeqLen`` prevents inflated client headers from
+    scaling up ``pool_w`` / ``step_fraction`` without reintroducing a fleet-size cap.
+    """
+    raw = _pool_token_count(pool_result)
+    n_deltas = max(1, len(pool_result.get("deltas") or []))
+    per_peer = (raw // n_deltas) if raw > 0 else 0
+    t_steps = int(pool_result.get("target_steps") or 0)
+    t_bs = int(pool_result.get("target_bs") or CROSS_CHECK.get("TARGET_BATCH_SIZE") or 2)
+    seq = int(MODEL_CONFIG.get("maxSeqLen") or 2048)
+    if t_steps > 0:
+        assigned = max(1, t_steps * max(1, t_bs) * max(1, seq))
+        return min(per_peer, assigned) if per_peer > 0 else assigned
+    fallback_cap = max(1, int(CROSS_CHECK.get("TARGET_LOCAL_STEPS") or 500) * max(1, t_bs) * max(1, seq))
+    return min(per_peer, fallback_cap) if per_peer > 0 else 0
 
 def _find_user_uuid(user_id: str = "", username: str = "") -> Optional[str]:
     if user_id and user_id in users_db["users"]: return user_id
