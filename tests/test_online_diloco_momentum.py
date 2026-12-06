@@ -176,6 +176,9 @@ class ServerOnlineDilocoContractTests(unittest.TestCase):
         # Multi-GPU / larger bs=8 solo pool assigned 1000 steps -> 16,384,000 unique tokens.
         solo = {"tokens": 16_384_000, "target_steps": 1000, "target_bs": 8, "deltas": [("a", 1.0)]}
         self.assertEqual(fn(solo), 16_384_000)
+        # Zero/missing token report must NEVER be credited with full assigned tokens!
+        zero = {"tokens": 0, "target_steps": 500, "target_bs": 2, "deltas": [("a", 1.0)]}
+        self.assertEqual(fn(zero), 0)
 
 
 if __name__ == "__main__":

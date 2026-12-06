@@ -3603,15 +3603,21 @@ def _complete_pool_sync(pool: dict):
         if survivors and not power_solo and len(survivors) > 1 and not online and not sparse_pool:
             merged = _merge_pool_deltas(pool_id, survivors)
         with pool_lock:
+            _sig = pool.get("hardware_sig")
+            _pool_bs = (
+                int(_sig[1])
+                if isinstance(_sig, (tuple, list)) and len(_sig) > 1 and _sig[1]
+                else CROSS_CHECK["TARGET_BATCH_SIZE"]
+            )
             if power_solo:
                 if online:
                     out_entry = {"pool_id": POWER_POOL_ID, "chunk_idx": pool.get("chunk_idx"),
                                  "deltas": [(p, POWER["SOLO_WEIGHT"]) for p, _w in survivors],
-                                 "target_steps": pool.get("target_steps"), **stats}
+                                 "target_steps": pool.get("target_steps"),
+                                 "target_bs": _pool_bs, **stats}
                 else:
                     _merge_power_solo(pool, survivors)
             elif survivors:
-                _pool_bs = int((pool.get("hardware_sig") or (None, CROSS_CHECK["TARGET_BATCH_SIZE"]))[1] or CROSS_CHECK["TARGET_BATCH_SIZE"])
                 if online:
                     out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
                                  "deltas": survivors,
@@ -5691,19 +5697,15 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         pool_w = [1.0 / n_pools] * n_pools if n_pools else []
     if len(pool_w) != n_pools:            # never silently drop a pool
         pool_w = [1.0 / n_pools] * n_pools if n_pools else []
-    if CROWDGPT_AGG_MODE == "online":
+    if CROWDGPT_AGG_MODE == "online" and ONLINE_STEP_TOKENS <= 0:
+        # Legacy adaptive mode: cap the round's total weight against ROUND_WEIGHT_BUDGET.
         _want = float(sum(pool_w)) if pool_w else 0.0
-        if ONLINE_STEP_TOKENS > 0:
-            _ROUND_WEIGHT["applied"] += _want
-        else:
-            # Legacy adaptive mode: cap the round's total weight against ROUND_WEIGHT_BUDGET.
-            _left = max(0.0, ROUND_WEIGHT_BUDGET - _ROUND_WEIGHT["applied"])
-            if _want > _left and _want > 0:
-                _shrink = _left / _want
-                pool_w = [w * _shrink for w in pool_w]
-                log.warning(f"⚖️ Round weight budget: requested {_want:.4f}, "
-                            f"left {_left:.4f} → pools scaled by {_shrink:.4f}")
-            _ROUND_WEIGHT["applied"] += min(_want, _left)
+        _left = max(0.0, ROUND_WEIGHT_BUDGET - _ROUND_WEIGHT["applied"])
+        if _want > _left and _want > 0:
+            _shrink = _left / _want
+            pool_w = [w * _shrink for w in pool_w]
+            log.warning(f"⚖️ Round weight budget: requested {_want:.4f}, "
+                        f"left {_left:.4f} → pools scaled by {_shrink:.4f}")
     # The engram step below is written per *call*, not per delta, and `avg` is already
     # normalised, so it does not carry the pool weight.  Without this factor an online round
     # would move the engram once per pool instead of once per round — ~N times too fast.
@@ -5940,6 +5942,9 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         else:
             anchored = False
         with stats_lock: global_step += 1
+        if CROWDGPT_AGG_MODE == "online":
+            # Credit round weight only once validation and the norm guard both pass.
+            _ROUND_WEIGHT["applied"] += applied_pw
         save_global_state()
         _release_weight_snapshot()      # stale by construction; rebuilt on demand
     if anchored:
@@ -7365,7 +7370,7 @@ def _pool_verified_tokens(pool_result: dict) -> int:
     seq = int(MODEL_CONFIG.get("maxSeqLen") or 2048)
     if t_steps > 0:
         assigned = max(1, t_steps * max(1, t_bs) * max(1, seq))
-        return min(per_peer, assigned) if per_peer > 0 else assigned
+        return min(per_peer, assigned) if per_peer > 0 else 0
     fallback_cap = max(1, int(CROSS_CHECK.get("TARGET_LOCAL_STEPS") or 500) * max(1, t_bs) * max(1, seq))
     return min(per_peer, fallback_cap) if per_peer > 0 else 0
 
