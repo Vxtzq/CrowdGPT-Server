@@ -148,8 +148,8 @@ class ServerOnlineDilocoContractTests(unittest.TestCase):
     def test_server_parses_cleanly(self):
         ast.parse(self.src)
 
-    def test_online_step_tokens_defaults_to_zero_preserving_lr_scale(self):
-        self.assertIn('ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "0") or 0)', self.src)
+    def test_online_step_tokens_defaults_to_50m(self):
+        self.assertIn('ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "50000000") or 0)', self.src)
 
     def test_streaming_scales_receives_step_fraction_with_fallback(self):
         self.assertIn("_outer_scales(lr=lr, momentum=mom, step_fraction=step_fraction)", self.src)

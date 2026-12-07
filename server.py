@@ -304,12 +304,11 @@ CROWDGPT_AGG_MODE = "online"
 # deployed together (an outdated outer_step.py without `decay` previously raised KeyError).
 CROWDGPT_OUTER_MOMENTUM = 0.9
 
-# Optional fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online
-# mode (e.g. CROWDGPT_ONLINE_STEP_TOKENS=50000000 for ~400 true DiLoCo outer steps per 20B
-# tokens, using server-assigned pool token bounds). Default 0 preserves the existing adaptive
-# round-EMA denominator (_ROUND_TOKENS["est"]) + ROUND_WEIGHT_BUDGET cap so SERVER_LR keeps
-# its exact existing scale out of the box.
-ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "0") or 0)
+# Fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online mode
+# (default 50M tokens = ~400 true DiLoCo outer steps per 20B tokens, using server-assigned
+# pool token bounds). Set CROWDGPT_ONLINE_STEP_TOKENS=0 to fall back to the legacy adaptive
+# round-EMA denominator (_ROUND_TOKENS["est"]) + ROUND_WEIGHT_BUDGET cap.
+ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "50000000") or 0)
 
 # Denominator for the legacy adaptive online per-pool scale (when ONLINE_STEP_TOKENS == 0).
 TARGET_TOKENS_PER_ROUND = 200_000_000
@@ -1343,7 +1342,7 @@ CROSS_CHECK = {
     "TARGET_LOCAL_STEPS": _env_int("CROWDGPT_TARGET_LOCAL_STEPS", 500),
     "TARGET_AUTOCAST": os.getenv("CROWDGPT_TARGET_AUTOCAST", "any").strip().lower(),
     "TARGET_OPTIMIZER": os.getenv("CROWDGPT_TARGET_OPTIMIZER", "any").strip().lower(),
-    "TARGET_LR": _env_float("CROWDGPT_TARGET_LR", LEGACY_CLIENT_LR),
+    "TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 2e-4),
     "TARGET_WARMUP_STEPS": _env_int("CROWDGPT_TARGET_WARMUP_STEPS", DEFAULT_TARGET_WARMUP_STEPS),
     # v2.0: threshold raised to 5.0 — cross-arch tolerated, same backend/prec/optim
     "DISTANCE_THRESHOLD_RATIO": _env_float("CROWDGPT_CROSS_CHECK_THRESHOLD", 5.0),
