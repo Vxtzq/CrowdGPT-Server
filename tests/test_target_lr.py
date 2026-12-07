@@ -58,7 +58,8 @@ def _load_pool_target_lr():
         "math": math,
         "LEGACY_CLIENT_LR": 1e-4,
         "MAX_TARGET_LR": 1e-2,
-        "CROSS_CHECK": {"TARGET_LR": 1e-4},
+        "MAX_TARGET_WARMUP_STEPS": 32,
+        "CROSS_CHECK": {"TARGET_LR": 1e-4, "TARGET_WARMUP_STEPS": 10},
         "client_hardware": {},
     }
     exec(fn_src, ns)
@@ -76,8 +77,8 @@ class PoolTargetLrTests(unittest.TestCase):
     def test_all_capable_members_receive_configured_target_lr(self):
         fn, ns = _load_pool_target_lr()
         ns["CROSS_CHECK"]["TARGET_LR"] = 2e-4
-        ns["client_hardware"]["c1"] = {"supports_target_lr": True}
-        ns["client_hardware"]["c2"] = {"supports_target_lr": True}
+        ns["client_hardware"]["c1"] = {"supports_target_lr": True, "supports_target_warmup": True}
+        ns["client_hardware"]["c2"] = {"supports_target_lr": True, "supports_target_warmup": True}
         self.assertAlmostEqual(fn({"clients": ["c1", "c2"]}), 2e-4)
         # Power-solo capable client also receives configured LR
         self.assertAlmostEqual(fn({"clients": ["c1"], "power": True}), 2e-4)
