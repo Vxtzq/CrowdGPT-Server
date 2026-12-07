@@ -1227,6 +1227,7 @@ FL_CONFIG = {
     # DiLoCo's standard outer LR with true Nesterov momentum (beta=0.9) is 0.7 (arXiv 2311.08105).
     # Overridable via CROWDGPT_SERVER_LR.
     "SERVER_LR": 0.7, "WEIGHT_DECAY": 0.00,
+    "TARGET_LR":2e-4,
     "MAX_WEIGHT_NORM": 10000000000.0,
     # A3: per-delta clip is a tripwire, not a routine nonlinearity (~10x the norm a normal
     # round produces).  When it fires it is logged; tune it from the sweep's measured ‖Δ‖.
