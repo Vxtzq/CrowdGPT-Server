@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS pools (
     target_optimizer TEXT,
     target_steps INTEGER,
     target_lr REAL,
+    target_warmup_steps INTEGER,
     power INTEGER NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL
 );
@@ -207,7 +208,7 @@ class StateStore:
     def _migrate(self) -> None:
         """Add columns introduced after the first deployment."""
         wanted = {
-            "pools": {"target_lr": "REAL"},
+            "pools": {"target_lr": "REAL", "target_warmup_steps": "INTEGER"},
             "tickets": {"base_weights": "TEXT", "signature": "TEXT", "public_key": "TEXT"},
             "uploads": {"result": "TEXT"},
             "submissions": {"user_uuid": "TEXT"},
