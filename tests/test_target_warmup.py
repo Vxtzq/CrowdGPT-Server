@@ -51,7 +51,7 @@ def _load_pool_lr_and_warmup():
         "LEGACY_CLIENT_LR": 1e-4,
         "MAX_TARGET_LR": 1e-2,
         "DEFAULT_TARGET_WARMUP_STEPS": 10,
-        "MAX_TARGET_WARMUP_STEPS": 500,
+        "MAX_TARGET_WARMUP_STEPS": 32,
         "CROSS_CHECK": {"TARGET_LR": 1e-4, "TARGET_WARMUP_STEPS": 10},
         "client_hardware": {},
     }
@@ -89,20 +89,23 @@ class PoolTargetWarmupTests(unittest.TestCase):
         self.assertEqual(warmup_fn({"clients": ["v422"]}), 0)
         self.assertAlmostEqual(lr_fn({"clients": ["v422"]}), 1e-4)
 
-    def test_operator_can_explicitly_disable_warmup(self):
+    def test_zero_warmup_unconditionally_blocks_raised_lr(self):
         warmup_fn, lr_fn, ns = _load_pool_lr_and_warmup()
         ns["CROSS_CHECK"]["TARGET_LR"] = 2e-4
         ns["CROSS_CHECK"]["TARGET_WARMUP_STEPS"] = 0
-        ns["client_hardware"]["v422"] = {"supports_target_lr": True, "supports_target_warmup": False}
-        self.assertEqual(warmup_fn({"clients": ["v422"]}), 0)
-        self.assertAlmostEqual(lr_fn({"clients": ["v422"]}), 2e-4)
+        ns["client_hardware"]["v423"] = {"supports_target_lr": True, "supports_target_warmup": True}
+        self.assertEqual(warmup_fn({"clients": ["v423"]}), 0)
+        # Unconditional guard: never allow >1e-4 without warmup
+        self.assertAlmostEqual(lr_fn({"clients": ["v423"]}), 1e-4)
 
     def test_out_of_range_warmup_clamped_safely(self):
-        warmup_fn, _lr_fn, ns = _load_pool_lr_and_warmup()
-        ns["client_hardware"]["c1"] = {"supports_target_warmup": True}
-        for bad in (-5, 0, 9999):
+        warmup_fn, lr_fn, ns = _load_pool_lr_and_warmup()
+        ns["CROSS_CHECK"]["TARGET_LR"] = 2e-4
+        ns["client_hardware"]["c1"] = {"supports_target_lr": True, "supports_target_warmup": True}
+        for bad in (-5, 0, 33, 9999):
             ns["CROSS_CHECK"]["TARGET_WARMUP_STEPS"] = bad
             self.assertEqual(warmup_fn({"clients": ["c1"]}), 0)
+            self.assertAlmostEqual(lr_fn({"clients": ["c1"]}), 1e-4)
 
 
 class TargetWarmupPersistenceTests(unittest.TestCase):
@@ -183,7 +186,29 @@ class ServerWarmupContractTests(unittest.TestCase):
         # Ensure dead unused key from FL_CONFIG is cleaned up and defaults are ready out of the box
         self.assertNotIn('"TARGET_LR":2e-4', src)
         self.assertIn('"TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 2e-4)', src)
-        self.assertIn('LEGACY_CLIENT_LR = 1e-4', src)
+        self.assertIn("LEGACY_CLIENT_LR = 1e-4", src)
+        self.assertIn("MAX_TARGET_WARMUP_STEPS = 32", src)
+        self.assertIn("X-Client-Compiled", src)
+
+    def test_compiled_vs_eager_matchmaking_separates_strictly_and_allows_fallback(self):
+        src = SERVER_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(SERVER_PATH))
+        ns = {"POOL_BF16": "arch"}
+        for name in ("_pools_compatible",):
+            for node in tree.body:
+                if isinstance(node, ast.FunctionDef) and node.name == name:
+                    exec(ast.get_source_segment(src, node), ns)
+        compat = ns["_pools_compatible"]
+        sig_comp = ("CUDA", 2, "bf16", "adamw_fp32", "ada", "4090", "8.9", True, True)
+        sig_eager = ("CUDA", 2, "bf16", "adamw_fp32", "ada", "4090", "8.9", True, False)
+        sig_legacy = ("CUDA", 2, "bf16", "adamw_fp32", "ada", "4090", "8.9", True)
+        self.assertTrue(compat(sig_comp, sig_comp))
+        self.assertTrue(compat(sig_eager, sig_eager))
+        self.assertFalse(compat(sig_comp, sig_eager, allow_fallback=False))
+        self.assertTrue(compat(sig_comp, sig_eager, allow_fallback=True))
+        # Legacy 8-tuple signatures remain compatible with both
+        self.assertTrue(compat(sig_legacy, sig_comp))
+        self.assertTrue(compat(sig_comp, sig_legacy))
 
 
 if __name__ == "__main__":

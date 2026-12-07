@@ -1331,7 +1331,7 @@ def _admin_secret(request: Optional[Request], secret: str = "") -> str:
 LEGACY_CLIENT_LR = 1e-4
 MAX_TARGET_LR = 1e-2
 DEFAULT_TARGET_WARMUP_STEPS = 10
-MAX_TARGET_WARMUP_STEPS = 500
+MAX_TARGET_WARMUP_STEPS = 32
 
 CROSS_CHECK = {
     "ENABLED": os.getenv("CROWDGPT_CROSS_CHECK_ENABLED", "1") == "1",
@@ -1843,11 +1843,11 @@ def _pool_target_warmup_steps(pool: dict) -> int:
 
 def _pool_target_lr(pool: dict) -> float:
     """Pool-wide inner learning rate, negotiated by client capability.
-    - Every member advertised `X-Client-Target-Lr: 1` → use `CROSS_CHECK["TARGET_LR"]`.
-    - When `TARGET_LR > 1e-4` and `TARGET_WARMUP_STEPS > 0`, also require every member to
-      advertise `X-Client-Target-Warmup: 1` so older 4.22 clients without per-pool warmup
-      cannot suffer cold-AdamW step-1 divergence during a rolling upgrade.
-    - Otherwise keep the whole pool at `LEGACY_CLIENT_LR` (`1e-4`).
+    - Every member advertised `X-Client-Target-Lr: 1` → eligible for `CROSS_CHECK["TARGET_LR"]`.
+    - Whenever `TARGET_LR > 1e-4`, unconditionally require `TARGET_WARMUP_STEPS > 0` AND every
+      member advertising `X-Client-Target-Warmup: 1`. Cold-start AdamW without warmup diverges
+      on step 1 above `1e-4`, so disabling warmup or pairing any `<= 4.22` client always falls
+      back safely to `LEGACY_CLIENT_LR` (`1e-4`).
     """
     configured = float(CROSS_CHECK.get("TARGET_LR", LEGACY_CLIENT_LR))
     if not math.isfinite(configured) or configured <= 0.0 or configured > MAX_TARGET_LR:
@@ -1857,15 +1857,15 @@ def _pool_target_lr(pool: dict) -> float:
     clients = pool.get("clients") or []
     if not clients:
         return LEGACY_CLIENT_LR
-    require_warmup = (
-        configured > LEGACY_CLIENT_LR
-        and int(CROSS_CHECK.get("TARGET_WARMUP_STEPS") or 0) > 0
-    )
+    if configured > LEGACY_CLIENT_LR:
+        warmup_cfg = int(CROSS_CHECK.get("TARGET_WARMUP_STEPS") or 0)
+        if warmup_cfg <= 0 or warmup_cfg > MAX_TARGET_WARMUP_STEPS:
+            return LEGACY_CLIENT_LR
     for c in clients:
         hw = client_hardware.get(c) or {}
         if not hw.get("supports_target_lr"):
             return LEGACY_CLIENT_LR
-        if require_warmup and not hw.get("supports_target_warmup"):
+        if configured > LEGACY_CLIENT_LR and not hw.get("supports_target_warmup"):
             return LEGACY_CLIENT_LR
     return configured
 
@@ -2534,7 +2534,8 @@ def _hw_signature(client_key: str) -> tuple:
     gpu      = hw.get("gpu") or ""
     cc       = (hw.get("compute_cap") or "").lower()
     engram   = bool(hw.get("engram", True))
-    return (backend, bucket, autocast, optim, _gpu_arch_class(gpu), _gpu_card_class(gpu), cc, engram)
+    compiled = hw.get("compiled")   # True / False from 4.23+ X-Client-Compiled, None for legacy
+    return (backend, bucket, autocast, optim, _gpu_arch_class(gpu), _gpu_card_class(gpu), cc, engram, compiled)
 
 def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: bool = False) -> bool:
     """v2.3 ASYMMETRIC matching — backend exact, optimizer normalize+wildcard,
@@ -2563,6 +2564,13 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: boo
     c_engram = client_sig[7] if len(client_sig) > 7 else True
     p_engram = pool_sig[7] if len(pool_sig) > 7 else True
     if c_engram != p_engram: return False  # an Engram-less delta has no Engram tail to merge
+
+    # Separate compiled vs eager peers under strict matching when both report X-Client-Compiled
+    # (legacy 8-entry signatures have None and stay compatible; starvation fallback still pairs).
+    c_comp = client_sig[8] if len(client_sig) > 8 else None
+    p_comp = pool_sig[8] if len(pool_sig) > 8 else None
+    if not allow_fallback and c_comp is not None and p_comp is not None and c_comp != p_comp:
+        return False
 
     def _norm_opt(s):
         s = str(s or "any").lower()
@@ -6382,6 +6390,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
                             request.headers.get("X-Client-Backend") or "")),
         "client_ip": client_ip,             # ← NEW: used by same-actor pool check
         "engram": request.headers.get("X-Client-Engram", "1") != "0",
+        "compiled": _parse_bool_header(request.headers.get("X-Client-Compiled")),
         "supports_target_lr": _parse_bool_header(request.headers.get("X-Client-Target-Lr")) is True,
         "supports_target_warmup": _parse_bool_header(request.headers.get("X-Client-Target-Warmup")) is True,
         "last_seen": time.time(),
