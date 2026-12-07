@@ -180,8 +180,10 @@ class ServerWarmupContractTests(unittest.TestCase):
         self.assertIn("X-Client-Target-Warmup", src)
         self.assertIn('"targetWarmupSteps":', src)
         self.assertIn("def _pool_target_warmup_steps(", src)
-        # Ensure dead unused key from FL_CONFIG is cleaned up
+        # Ensure dead unused key from FL_CONFIG is cleaned up and defaults are ready out of the box
         self.assertNotIn('"TARGET_LR":2e-4', src)
+        self.assertIn('"TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 2e-4)', src)
+        self.assertIn('LEGACY_CLIENT_LR = 1e-4', src)
 
 
 if __name__ == "__main__":
