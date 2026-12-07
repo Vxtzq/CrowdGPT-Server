@@ -30,6 +30,20 @@ _CAP_N = _cap_os.environ.get("CROWDGPT_TORCH_THREADS", "4")
 for _k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     _cap_os.environ.setdefault(_k, _CAP_N)
 
+# RSS ratchet mitigation (glibc only). Every worker thread gets its own malloc arena and the
+# dynamic mmap threshold drifts up after the first big free, so mid-size buffers (8-32 MB chunks,
+# per-row engram tensors) end up on fragmented heaps that malloc_trim cannot give back.
+# M_ARENA_MAX=2 and a fixed 1 MiB mmap threshold keep large buffers on mmap, which is returned to
+# the OS on free. Tunable/disable with CROWDGPT_MALLOC_TUNE=0.
+if _cap_os.environ.get("CROWDGPT_MALLOC_TUNE", "1") != "0":
+    try:
+        import ctypes as _cap_ct
+        _libc = _cap_ct.CDLL("libc.so.6")
+        _libc.mallopt(-8, int(_cap_os.environ.get("CROWDGPT_MALLOC_ARENAS", "2")))   # M_ARENA_MAX
+        _libc.mallopt(-3, 1 << 20)                                                   # M_MMAP_THRESHOLD (fixes it, no drift)
+    except Exception:
+        pass   # musl / non-Linux: nothing to tune
+
 # ==================================================================
 # VOCAB DIAGNOSTIC — read-only. Remove after diagnosis.
 # ==================================================================
@@ -262,7 +276,7 @@ print(f"🌐 Listening on: 0.0.0.0:{PORT}")
 print("=" * 60)
 
 HF_TOKEN = ""
-HF_REPO_ID = "Vxtzq/Crowd-v1.5"
+HF_REPO_ID = "Vxtzq/Crowd-v1.6"
 DATASET_REPO_ID = "Vxtzq/CrowdGPT"
 HF_UPLOAD_INTERVAL_HOURS = 2
 HF_ENABLED = HF_AVAILABLE and bool(HF_TOKEN)
@@ -3937,6 +3951,43 @@ def _build_hf_weights_metadata(fmt: str, target_step: Optional[int] = None) -> O
     return {"source": "huggingface", "repo": HF_REPO_ID, "revision": current_hf_revision,
             "step": int(hf_revision_global_step), "format": "bf16", "files": files}
 
+_ST_DTYPES = {"bf16": ("BF16", 2), "fp32": ("F32", 4), "fp16": ("F16", 2)}
+
+def _write_flat_safetensors(path, n, st_dtype, chunk_bytes, piece=8_000_000, key="weights"):
+    """Write ONE flat 1-D tensor as a safetensors file, `piece` elements at a time.
+
+    `safetensors.torch.save_file` serialises the whole tensor into a bytes object first, so saving
+    the 2.6 GB fp32 model (or a 1.3 GB bf16 copy of it) costs another 1.3-2.6 GB of RAM on top of
+    the resident weights. The format is a u64 header length, a JSON header padded to 8 bytes, then
+    the raw little-endian data, so a single tensor can be streamed with a ~16 MB working set.
+    `chunk_bytes(start, count)` returns the raw bytes of elements [start, start+count).
+    """
+    tag, bpe = _ST_DTYPES[st_dtype]
+    nbytes = int(n) * bpe
+    header = json.dumps({key: {"dtype": tag, "shape": [int(n)], "data_offsets": [0, nbytes]}},
+                        separators=(",", ":")).encode("utf-8")
+    header += b" " * ((8 - len(header) % 8) % 8)
+    written = 0
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(header))); f.write(header)
+        for i in range(0, int(n), piece):
+            b = chunk_bytes(i, min(piece, int(n) - i))
+            f.write(b); written += len(b)
+    if written != nbytes or os.path.getsize(path) != 8 + len(header) + nbytes:
+        raise RuntimeError(f"streamed safetensors size mismatch for {path}: wrote {written} of {nbytes} bytes")
+    return os.path.getsize(path)
+
+def _save_flat_safetensors_torch(path, src, dtype):
+    """Stream a CPU torch tensor (any shape, flattened) into `path` without a full-size copy."""
+    flat = src.detach().reshape(-1)
+    if dtype == torch.bfloat16:
+        name = "bf16"; conv = lambda c: c.to(torch.bfloat16).contiguous().view(torch.int16).numpy().tobytes()
+    elif dtype == torch.float32:
+        name = "fp32"; conv = lambda c: c.to(torch.float32).contiguous().numpy().tobytes()
+    else:
+        raise ValueError(f"unsupported dtype {dtype}")
+    return _write_flat_safetensors(path, flat.numel(), name, lambda i, k: conv(flat[i:i + k]))
+
 def upload_to_huggingface(retries: int = 3) -> bool:
     global last_hf_upload_time
     if not HF_ENABLED: return False
@@ -3958,9 +4009,9 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                     round_snap = int(round_state["current_round"])
                     for fn, dtype in formats:
                         src = global_weights if fn.startswith("model_") else global_engram_weights
-                        w = src.cpu().to(dtype)
-                        save_file({"weights": w}, str(temp_dir / fn))
-                        del w; gc.collect(); _trim_heap()
+                        # Streamed: no full-size bf16 copy and no full-size bytes() copy.
+                        _save_flat_safetensors_torch(temp_dir / fn, src.cpu(), dtype)
+                        gc.collect(); _trim_heap()
                 config_data = {"architecture": MODEL_CONFIG["architecture"], "vocabSize": MODEL_CONFIG["vocabSize"],
                     "dim": MODEL_CONFIG["dim"], "nLayers": MODEL_CONFIG["nLayers"],
                     "nHeads": MODEL_CONFIG["nHeads"], "nKvHeads": MODEL_CONFIG["nKvHeads"],
