@@ -969,7 +969,8 @@ def _persist_pool_activated(pool: dict):
         ORCH.scheduling.activate_pool(
             pool["pool_id"], chunk_idx=pool.get("chunk_idx"), task_id=pool.get("task_id"),
             target_seed=pool.get("target_seed"), target_autocast=pool.get("target_autocast"),
-            target_optimizer=pool.get("target_optimizer"), target_steps=pool.get("target_steps"))
+            target_optimizer=pool.get("target_optimizer"), target_steps=pool.get("target_steps"),
+            target_lr=pool.get("target_lr"))
         if pool.get("power"): ORCH.scheduling.set_pool_status(pool["pool_id"], pool["status"], power=True)
     except Exception as e:
         log.warning(f"⚠️ pool activation persist failed: {e}")
@@ -1169,6 +1170,7 @@ def _restore_orchestrator_state() -> bool:
         with pool_lock:
             pools.clear(); client_pool_map.clear(); ready_pools.clear()
             for pv in pools_view:
+                _restored_lr = pv.target_lr if pv.target_lr is not None else LEGACY_CLIENT_LR
                 p = {
                     "pool_id": pv.pool_id, "clients": list(pv.clients),
                     "hardware_sig": tuple(pv.hardware_sig), "status": pv.status,
@@ -1176,6 +1178,7 @@ def _restore_orchestrator_state() -> bool:
                     "chunk_idx": pv.chunk_idx, "task_id": pv.task_id,
                     "target_seed": pv.target_seed, "target_autocast": pv.target_autocast,
                     "target_optimizer": pv.target_optimizer, "target_steps": pv.target_steps,
+                    "target_lr": _restored_lr,
                     "round": pv.round, "deltas": dict(by_pool.get(pv.pool_id, {})),
                     "power": pv.power,
                 }
@@ -1193,6 +1196,7 @@ def _restore_orchestrator_state() -> bool:
                         "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
                         "targetAutocast": pv.target_autocast or CROSS_CHECK["TARGET_AUTOCAST"],
                         "targetOptimizer": pv.target_optimizer or CROSS_CHECK["TARGET_OPTIMIZER"],
+                        "targetLr": _restored_lr,
                     }
         with shard_lock:
             task_tickets.clear()
@@ -1320,6 +1324,9 @@ def _admin_secret(request: Optional[Request], secret: str = "") -> str:
     return secret
 
 # ============ CROSS-CHECK CONFIG ============
+LEGACY_CLIENT_LR = 1e-4
+MAX_TARGET_LR = 1e-2
+
 CROSS_CHECK = {
     "ENABLED": os.getenv("CROWDGPT_CROSS_CHECK_ENABLED", "1") == "1",
     "COHORT_SIZE": _env_int("CROWDGPT_COHORT_SIZE", 3),
@@ -1329,6 +1336,7 @@ CROSS_CHECK = {
     "TARGET_LOCAL_STEPS": _env_int("CROWDGPT_TARGET_LOCAL_STEPS", 500),
     "TARGET_AUTOCAST": os.getenv("CROWDGPT_TARGET_AUTOCAST", "any").strip().lower(),
     "TARGET_OPTIMIZER": os.getenv("CROWDGPT_TARGET_OPTIMIZER", "any").strip().lower(),
+    "TARGET_LR": _env_float("CROWDGPT_TARGET_LR", LEGACY_CLIENT_LR),
     # v2.0: threshold raised to 5.0 — cross-arch tolerated, same backend/prec/optim
     "DISTANCE_THRESHOLD_RATIO": _env_float("CROWDGPT_CROSS_CHECK_THRESHOLD", 5.0),
     "BAN_THRESHOLD": _env_int("CROWDGPT_BYZANTINE_BAN_THRESHOLD", 3),
@@ -1362,6 +1370,10 @@ if CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"] < 1.01: CROSS_CHECK["DISTANCE_THRESHO
 if CROSS_CHECK["TARGET_AUTOCAST"] not in ("bf16", "fp32", "any"): CROSS_CHECK["TARGET_AUTOCAST"] = "bf16"
 if CROSS_CHECK["TARGET_OPTIMIZER"] not in ("adamw_fp32", "adamw8bit", "any"):
     CROSS_CHECK["TARGET_OPTIMIZER"] = "any"
+if (not math.isfinite(CROSS_CHECK["TARGET_LR"])
+        or CROSS_CHECK["TARGET_LR"] <= 0.0
+        or CROSS_CHECK["TARGET_LR"] > MAX_TARGET_LR):
+    CROSS_CHECK["TARGET_LR"] = LEGACY_CLIENT_LR
 
 # ============ MATCHMAKING CONFIG ============
 # A pool whose training runs past the round boundary is force-completed by the watchdog with
@@ -1802,6 +1814,26 @@ def _pool_target_optimizer(pool: dict) -> str:
         if not can_8bit:
             return "adamw_fp32"
     return "adamw8bit"
+
+def _pool_target_lr(pool: dict) -> float:
+    """Pool-wide inner learning rate, negotiated by client capability.
+    - Every member advertised `X-Client-Target-Lr: 1` → use `CROSS_CHECK["TARGET_LR"]`.
+    - Any member is an older client that hardcodes `1e-4` → keep the whole pool at
+      `LEGACY_CLIENT_LR` (`1e-4`) so mixed cohorts during a rolling upgrade stay aligned
+      and never fail cross-check.
+    """
+    configured = float(CROSS_CHECK.get("TARGET_LR", LEGACY_CLIENT_LR))
+    if not math.isfinite(configured) or configured <= 0.0 or configured > MAX_TARGET_LR:
+        configured = LEGACY_CLIENT_LR
+    if abs(configured - LEGACY_CLIENT_LR) <= 1e-12:
+        return configured
+    clients = pool.get("clients") or []
+    if not clients:
+        return LEGACY_CLIENT_LR
+    for c in clients:
+        if not (client_hardware.get(c) or {}).get("supports_target_lr"):
+            return LEGACY_CLIENT_LR
+    return configured
 
 # ============ CLIENT IDENTITY ============
 def _peer_in_trusted(request: Request) -> bool:
@@ -2675,8 +2707,10 @@ def _activate_pool(pool: dict):
         save_dataset_state()
     pool_autocast = _pool_target_autocast(pool)
     pool_optimizer = _pool_target_optimizer(pool)
+    pool_lr = _pool_target_lr(pool)
     pool["target_autocast"] = pool_autocast
     pool["target_optimizer"] = pool_optimizer
+    pool["target_lr"] = pool_lr
     _gs = globals().get("global_step")
     if _gs is not None:
         pool["base_step"] = int(_gs)
@@ -2687,7 +2721,7 @@ def _activate_pool(pool: dict):
                 except Exception: pass
     log.info(f"⚙️ Pool {pool_id} pacing: Slowest VRAM={vram_gb:.1f}GB{step_note} → "
              f"targetLocalSteps={target_steps}; targetAutocast={pool_autocast}; "
-             f"targetOptimizer={pool_optimizer}")
+             f"targetOptimizer={pool_optimizer}; targetLr={pool_lr:g}")
     pool.update({"status": "training", "chunk_idx": chunk_idx, "task_id": task_id,
         "target_seed": target_seed, "activated_at": time.time(), "target_steps": target_steps})
     db["tasks"][task_id] = {
@@ -2698,6 +2732,7 @@ def _activate_pool(pool: dict):
         "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
         "targetAutocast": pool_autocast,
         "targetOptimizer": pool_optimizer,
+        "targetLr": pool_lr,
         **({"baseStep": int(_gs)} if _gs is not None else {}),
     }
     with shard_lock:
@@ -2706,10 +2741,10 @@ def _activate_pool(pool: dict):
             "round": round_state["current_round"], "consumed": False})
     _persist_pool_activated(pool)
     pace = {"tok_s": round(slowest_tok_s), "vram_steps": vram_steps} if slowest_tok_s else {}
-    PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx, steps=target_steps, autocast=pool_autocast, power_solo=bool(pool.get("power")), **pace)
+    PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx, steps=target_steps, autocast=pool_autocast, target_lr=pool_lr, power_solo=bool(pool.get("power")), **pace)
     log.info(f"🎯 Pool {pool_id} activated → chunk {chunk_idx}, {len(pool['clients'])} clients, "
              f"seed {target_seed}, steps={target_steps}, "
-             f"autocast={pool_autocast}, optimizer={pool_optimizer}")
+             f"autocast={pool_autocast}, optimizer={pool_optimizer}, lr={pool_lr:g}")
     return True
 
 # ============ POWER USERS ============
@@ -3155,6 +3190,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
             "targetAutocast": pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"],
             "targetOptimizer": pool.get("target_optimizer") or CROSS_CHECK["TARGET_OPTIMIZER"],
+            "targetLr": pool.get("target_lr") if pool.get("target_lr") is not None else LEGACY_CLIENT_LR,
             # The transfer cut, decided by the coordinator: every client gets the same codec
             # without a per-machine env var. The server accepts both encodings either way.
             "targetDeltaCodec": CLIENT_CODEC,
@@ -3162,7 +3198,8 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             "harmonizeMode": "strict" if CROSS_CHECK["TARGET_BATCH_SIZE"] > 0 else "per_client_bs",
             "instruction": ("Train on the assigned shard with EXACTLY: "
                 "seed=targetSeed, micro_steps=targetLocalSteps, "
-                "batch_size=min(your_max_bs, targetBatchSize), autocast=targetAutocast. "
+                "batch_size=min(your_max_bs, targetBatchSize), autocast=targetAutocast, "
+                "lr=targetLr. "
                 "Use accum_steps=targetAccumSteps; report the actual optimizerSteps and accum in "
                 "the submit body. "
                 "If targetOptimizer is set (adamw_fp32/adamw8bit), use that optimizer. "
@@ -4092,7 +4129,7 @@ def update_and_save_status(push_hf: bool = True):
         "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
-            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"]},
+            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"]},
         "matchmaking": mm_snapshot, "byzantineFlagCounts": dict(byzantine_flag_counts)}
     try:
         with open(BASE_DIR / "status.json", 'w', encoding='utf-8') as f: json.dump(status_data, f, indent=2)
@@ -5221,7 +5258,7 @@ def _log_cross_check_summary():
     log.info(f"🔍 Cross-check: ENABLED — pool={MATCHMAKING['POOL_SIZE']} (MANDATORY)")
     log.info(f"   → targetBatchSize={CROSS_CHECK['TARGET_BATCH_SIZE']} targetLocalSteps={CROSS_CHECK['TARGET_LOCAL_STEPS']}")
     log.info(f"   → accum={CROSS_CHECK['TARGET_ACCUM_STEPS']} (mainline), derived steps={_round_ref_steps(CROSS_CHECK.get('TARGET_LOCAL_STEPS')) or 'legacy'}")
-    log.info(f"   → targetOptimizer={CROSS_CHECK['TARGET_OPTIMIZER']}")
+    log.info(f"   → targetOptimizer={CROSS_CHECK['TARGET_OPTIMIZER']} targetLr={CROSS_CHECK['TARGET_LR']:g}")
     log.info(f"   → distance threshold={CROSS_CHECK['DISTANCE_THRESHOLD_RATIO']}x (2% absolute floor)")
     log.info(f"   → ban at {CROSS_CHECK['BAN_THRESHOLD']} subnet strikes")
     log.info(f"   → BACKEND exact; OPTIM normalize(adamw32→adamw_fp32, adamw8bit) + wildcard; OPTIM mix fp32/8bit allowed")
@@ -6293,6 +6330,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
                             request.headers.get("X-Client-Backend") or "")),
         "client_ip": client_ip,             # ← NEW: used by same-actor pool check
         "engram": request.headers.get("X-Client-Engram", "1") != "0",
+        "supports_target_lr": _parse_bool_header(request.headers.get("X-Client-Target-Lr")) is True,
         "last_seen": time.time(),
     }
     hw = client_hardware[client_key]
@@ -7053,7 +7091,8 @@ def chunk_state(request: Request = None, secret: str = ""):
             "chunkIdx": p["chunk_idx"], "deltas": len(p["deltas"]),
             "ageS": int(time.time() - p["created_at"]),
             "targetAutocast": p.get("target_autocast"),
-            "targetOptimizer": p.get("target_optimizer")}
+            "targetOptimizer": p.get("target_optimizer"),
+            "targetLr": p.get("target_lr")}
             for p in pools.values()]
         ready_count = len(ready_pools)
     return {"epoch": data_position["epoch"], "permutationPos": data_position["permutationPos"],
@@ -7071,7 +7110,7 @@ def chunk_state(request: Request = None, secret: str = ""):
         "is_aggregating": round_state.get("is_aggregating", False),
         "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
-            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"]},
+            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"]},
         "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
             "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
             "fp32SoloDissolveS": MATCHMAKING["FP32_SOLO_DISSOLVE_S"],
@@ -7569,7 +7608,7 @@ def get_stats(request: Request):
         "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
-            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"],
+            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
             "banThreshold": CROSS_CHECK["BAN_THRESHOLD"]},
         "matchmaking": mm, "byzantineFlagCounts": dict(byzantine_flag_counts),
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
@@ -7712,7 +7751,7 @@ def get_model_info():
         "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
-            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"]},
+            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"]},
         "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
             "formingTimeoutS": MATCHMAKING["FORMING_TIMEOUT_S"],
             "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
