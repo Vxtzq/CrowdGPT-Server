@@ -971,7 +971,8 @@ def _persist_pool_activated(pool: dict):
             pool["pool_id"], chunk_idx=pool.get("chunk_idx"), task_id=pool.get("task_id"),
             target_seed=pool.get("target_seed"), target_autocast=pool.get("target_autocast"),
             target_optimizer=pool.get("target_optimizer"), target_steps=pool.get("target_steps"),
-            target_lr=pool.get("target_lr"))
+            target_lr=pool.get("target_lr"),
+            target_warmup_steps=pool.get("target_warmup_steps"))
         if pool.get("power"): ORCH.scheduling.set_pool_status(pool["pool_id"], pool["status"], power=True)
     except Exception as e:
         log.warning(f"⚠️ pool activation persist failed: {e}")
@@ -1172,6 +1173,7 @@ def _restore_orchestrator_state() -> bool:
             pools.clear(); client_pool_map.clear(); ready_pools.clear()
             for pv in pools_view:
                 _restored_lr = pv.target_lr if pv.target_lr is not None else LEGACY_CLIENT_LR
+                _restored_warmup = int(pv.target_warmup_steps) if pv.target_warmup_steps is not None else 0
                 p = {
                     "pool_id": pv.pool_id, "clients": list(pv.clients),
                     "hardware_sig": tuple(pv.hardware_sig), "status": pv.status,
@@ -1180,6 +1182,7 @@ def _restore_orchestrator_state() -> bool:
                     "target_seed": pv.target_seed, "target_autocast": pv.target_autocast,
                     "target_optimizer": pv.target_optimizer, "target_steps": pv.target_steps,
                     "target_lr": _restored_lr,
+                    "target_warmup_steps": _restored_warmup,
                     "round": pv.round, "deltas": dict(by_pool.get(pv.pool_id, {})),
                     "power": pv.power,
                 }
@@ -1198,6 +1201,7 @@ def _restore_orchestrator_state() -> bool:
                         "targetAutocast": pv.target_autocast or CROSS_CHECK["TARGET_AUTOCAST"],
                         "targetOptimizer": pv.target_optimizer or CROSS_CHECK["TARGET_OPTIMIZER"],
                         "targetLr": _restored_lr,
+                        "targetWarmupSteps": _restored_warmup,
                     }
         with shard_lock:
             task_tickets.clear()
@@ -1227,7 +1231,6 @@ FL_CONFIG = {
     # DiLoCo's standard outer LR with true Nesterov momentum (beta=0.9) is 0.7 (arXiv 2311.08105).
     # Overridable via CROWDGPT_SERVER_LR.
     "SERVER_LR": 0.7, "WEIGHT_DECAY": 0.00,
-    "TARGET_LR":2e-4,
     "MAX_WEIGHT_NORM": 10000000000.0,
     # A3: per-delta clip is a tripwire, not a routine nonlinearity (~10x the norm a normal
     # round produces).  When it fires it is logged; tune it from the sweep's measured ‖Δ‖.
@@ -1328,6 +1331,8 @@ def _admin_secret(request: Optional[Request], secret: str = "") -> str:
 # ============ CROSS-CHECK CONFIG ============
 LEGACY_CLIENT_LR = 1e-4
 MAX_TARGET_LR = 1e-2
+DEFAULT_TARGET_WARMUP_STEPS = 10
+MAX_TARGET_WARMUP_STEPS = 500
 
 CROSS_CHECK = {
     "ENABLED": os.getenv("CROWDGPT_CROSS_CHECK_ENABLED", "1") == "1",
@@ -1339,6 +1344,7 @@ CROSS_CHECK = {
     "TARGET_AUTOCAST": os.getenv("CROWDGPT_TARGET_AUTOCAST", "any").strip().lower(),
     "TARGET_OPTIMIZER": os.getenv("CROWDGPT_TARGET_OPTIMIZER", "any").strip().lower(),
     "TARGET_LR": _env_float("CROWDGPT_TARGET_LR", LEGACY_CLIENT_LR),
+    "TARGET_WARMUP_STEPS": _env_int("CROWDGPT_TARGET_WARMUP_STEPS", DEFAULT_TARGET_WARMUP_STEPS),
     # v2.0: threshold raised to 5.0 — cross-arch tolerated, same backend/prec/optim
     "DISTANCE_THRESHOLD_RATIO": _env_float("CROWDGPT_CROSS_CHECK_THRESHOLD", 5.0),
     "BAN_THRESHOLD": _env_int("CROWDGPT_BYZANTINE_BAN_THRESHOLD", 3),
@@ -1376,6 +1382,8 @@ if (not math.isfinite(CROSS_CHECK["TARGET_LR"])
         or CROSS_CHECK["TARGET_LR"] <= 0.0
         or CROSS_CHECK["TARGET_LR"] > MAX_TARGET_LR):
     CROSS_CHECK["TARGET_LR"] = LEGACY_CLIENT_LR
+if CROSS_CHECK["TARGET_WARMUP_STEPS"] < 0 or CROSS_CHECK["TARGET_WARMUP_STEPS"] > MAX_TARGET_WARMUP_STEPS:
+    CROSS_CHECK["TARGET_WARMUP_STEPS"] = DEFAULT_TARGET_WARMUP_STEPS
 
 # ============ MATCHMAKING CONFIG ============
 # A pool whose training runs past the round boundary is force-completed by the watchdog with
@@ -1817,12 +1825,30 @@ def _pool_target_optimizer(pool: dict) -> str:
             return "adamw_fp32"
     return "adamw8bit"
 
+def _pool_target_warmup_steps(pool: dict) -> int:
+    """Pool-wide cold-start linear LR warmup (in optimizer steps), negotiated by capability.
+    - Every member advertised `X-Client-Target-Warmup: 1` → use `CROSS_CHECK["TARGET_WARMUP_STEPS"]`.
+    - Any member is an older client (<= 4.22, no warmup) → return `0` so mixed rolling-upgrade
+      cohorts stay aligned for cross-check.
+    """
+    configured = int(CROSS_CHECK.get("TARGET_WARMUP_STEPS") or 0)
+    if configured <= 0 or configured > MAX_TARGET_WARMUP_STEPS:
+        return 0
+    clients = pool.get("clients") or []
+    if not clients:
+        return 0
+    for c in clients:
+        if not (client_hardware.get(c) or {}).get("supports_target_warmup"):
+            return 0
+    return configured
+
 def _pool_target_lr(pool: dict) -> float:
     """Pool-wide inner learning rate, negotiated by client capability.
     - Every member advertised `X-Client-Target-Lr: 1` → use `CROSS_CHECK["TARGET_LR"]`.
-    - Any member is an older client that hardcodes `1e-4` → keep the whole pool at
-      `LEGACY_CLIENT_LR` (`1e-4`) so mixed cohorts during a rolling upgrade stay aligned
-      and never fail cross-check.
+    - When `TARGET_LR > 1e-4` and `TARGET_WARMUP_STEPS > 0`, also require every member to
+      advertise `X-Client-Target-Warmup: 1` so older 4.22 clients without per-pool warmup
+      cannot suffer cold-AdamW step-1 divergence during a rolling upgrade.
+    - Otherwise keep the whole pool at `LEGACY_CLIENT_LR` (`1e-4`).
     """
     configured = float(CROSS_CHECK.get("TARGET_LR", LEGACY_CLIENT_LR))
     if not math.isfinite(configured) or configured <= 0.0 or configured > MAX_TARGET_LR:
@@ -1832,8 +1858,15 @@ def _pool_target_lr(pool: dict) -> float:
     clients = pool.get("clients") or []
     if not clients:
         return LEGACY_CLIENT_LR
+    require_warmup = (
+        configured > LEGACY_CLIENT_LR
+        and int(CROSS_CHECK.get("TARGET_WARMUP_STEPS") or 0) > 0
+    )
     for c in clients:
-        if not (client_hardware.get(c) or {}).get("supports_target_lr"):
+        hw = client_hardware.get(c) or {}
+        if not hw.get("supports_target_lr"):
+            return LEGACY_CLIENT_LR
+        if require_warmup and not hw.get("supports_target_warmup"):
             return LEGACY_CLIENT_LR
     return configured
 
@@ -2709,10 +2742,12 @@ def _activate_pool(pool: dict):
         save_dataset_state()
     pool_autocast = _pool_target_autocast(pool)
     pool_optimizer = _pool_target_optimizer(pool)
+    pool_warmup = _pool_target_warmup_steps(pool)
     pool_lr = _pool_target_lr(pool)
     pool["target_autocast"] = pool_autocast
     pool["target_optimizer"] = pool_optimizer
     pool["target_lr"] = pool_lr
+    pool["target_warmup_steps"] = pool_warmup
     _gs = globals().get("global_step")
     if _gs is not None:
         pool["base_step"] = int(_gs)
@@ -2723,7 +2758,7 @@ def _activate_pool(pool: dict):
                 except Exception: pass
     log.info(f"⚙️ Pool {pool_id} pacing: Slowest VRAM={vram_gb:.1f}GB{step_note} → "
              f"targetLocalSteps={target_steps}; targetAutocast={pool_autocast}; "
-             f"targetOptimizer={pool_optimizer}; targetLr={pool_lr:g}")
+             f"targetOptimizer={pool_optimizer}; targetLr={pool_lr:g}; warmup={pool_warmup}")
     pool.update({"status": "training", "chunk_idx": chunk_idx, "task_id": task_id,
         "target_seed": target_seed, "activated_at": time.time(), "target_steps": target_steps})
     db["tasks"][task_id] = {
@@ -2735,6 +2770,7 @@ def _activate_pool(pool: dict):
         "targetAutocast": pool_autocast,
         "targetOptimizer": pool_optimizer,
         "targetLr": pool_lr,
+        "targetWarmupSteps": pool_warmup,
         **({"baseStep": int(_gs)} if _gs is not None else {}),
     }
     with shard_lock:
@@ -2743,10 +2779,10 @@ def _activate_pool(pool: dict):
             "round": round_state["current_round"], "consumed": False})
     _persist_pool_activated(pool)
     pace = {"tok_s": round(slowest_tok_s), "vram_steps": vram_steps} if slowest_tok_s else {}
-    PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx, steps=target_steps, autocast=pool_autocast, target_lr=pool_lr, power_solo=bool(pool.get("power")), **pace)
+    PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx, steps=target_steps, autocast=pool_autocast, target_lr=pool_lr, target_warmup_steps=pool_warmup, power_solo=bool(pool.get("power")), **pace)
     log.info(f"🎯 Pool {pool_id} activated → chunk {chunk_idx}, {len(pool['clients'])} clients, "
              f"seed {target_seed}, steps={target_steps}, "
-             f"autocast={pool_autocast}, optimizer={pool_optimizer}, lr={pool_lr:g}")
+             f"autocast={pool_autocast}, optimizer={pool_optimizer}, lr={pool_lr:g}, warmup={pool_warmup}")
     return True
 
 # ============ POWER USERS ============
@@ -3193,6 +3229,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             "targetAutocast": pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"],
             "targetOptimizer": pool.get("target_optimizer") or CROSS_CHECK["TARGET_OPTIMIZER"],
             "targetLr": pool.get("target_lr") if pool.get("target_lr") is not None else LEGACY_CLIENT_LR,
+            "targetWarmupSteps": int(pool.get("target_warmup_steps")) if pool.get("target_warmup_steps") is not None else 0,
             # The transfer cut, decided by the coordinator: every client gets the same codec
             # without a per-machine env var. The server accepts both encodings either way.
             "targetDeltaCodec": CLIENT_CODEC,
@@ -4142,7 +4179,8 @@ def update_and_save_status(push_hf: bool = True):
         "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
-            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"]},
+            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
+            "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
         "matchmaking": mm_snapshot, "byzantineFlagCounts": dict(byzantine_flag_counts)}
     try:
         with open(BASE_DIR / "status.json", 'w', encoding='utf-8') as f: json.dump(status_data, f, indent=2)
@@ -5271,7 +5309,7 @@ def _log_cross_check_summary():
     log.info(f"🔍 Cross-check: ENABLED — pool={MATCHMAKING['POOL_SIZE']} (MANDATORY)")
     log.info(f"   → targetBatchSize={CROSS_CHECK['TARGET_BATCH_SIZE']} targetLocalSteps={CROSS_CHECK['TARGET_LOCAL_STEPS']}")
     log.info(f"   → accum={CROSS_CHECK['TARGET_ACCUM_STEPS']} (mainline), derived steps={_round_ref_steps(CROSS_CHECK.get('TARGET_LOCAL_STEPS')) or 'legacy'}")
-    log.info(f"   → targetOptimizer={CROSS_CHECK['TARGET_OPTIMIZER']} targetLr={CROSS_CHECK['TARGET_LR']:g}")
+    log.info(f"   → targetOptimizer={CROSS_CHECK['TARGET_OPTIMIZER']} targetLr={CROSS_CHECK['TARGET_LR']:g} targetWarmupSteps={CROSS_CHECK['TARGET_WARMUP_STEPS']}")
     log.info(f"   → distance threshold={CROSS_CHECK['DISTANCE_THRESHOLD_RATIO']}x (2% absolute floor)")
     log.info(f"   → ban at {CROSS_CHECK['BAN_THRESHOLD']} subnet strikes")
     log.info(f"   → BACKEND exact; OPTIM normalize(adamw32→adamw_fp32, adamw8bit) + wildcard; OPTIM mix fp32/8bit allowed")
@@ -6346,6 +6384,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "client_ip": client_ip,             # ← NEW: used by same-actor pool check
         "engram": request.headers.get("X-Client-Engram", "1") != "0",
         "supports_target_lr": _parse_bool_header(request.headers.get("X-Client-Target-Lr")) is True,
+        "supports_target_warmup": _parse_bool_header(request.headers.get("X-Client-Target-Warmup")) is True,
         "last_seen": time.time(),
     }
     hw = client_hardware[client_key]
@@ -7107,7 +7146,8 @@ def chunk_state(request: Request = None, secret: str = ""):
             "ageS": int(time.time() - p["created_at"]),
             "targetAutocast": p.get("target_autocast"),
             "targetOptimizer": p.get("target_optimizer"),
-            "targetLr": p.get("target_lr")}
+            "targetLr": p.get("target_lr"),
+            "targetWarmupSteps": p.get("target_warmup_steps")}
             for p in pools.values()]
         ready_count = len(ready_pools)
     return {"epoch": data_position["epoch"], "permutationPos": data_position["permutationPos"],
@@ -7125,7 +7165,8 @@ def chunk_state(request: Request = None, secret: str = ""):
         "is_aggregating": round_state.get("is_aggregating", False),
         "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
-            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"]},
+            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
+            "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
         "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
             "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
             "fp32SoloDissolveS": MATCHMAKING["FP32_SOLO_DISSOLVE_S"],
@@ -7645,6 +7686,7 @@ def get_stats(request: Request):
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
             "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
+            "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"],
             "banThreshold": CROSS_CHECK["BAN_THRESHOLD"]},
         "matchmaking": mm, "byzantineFlagCounts": dict(byzantine_flag_counts),
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
@@ -7787,7 +7829,8 @@ def get_model_info():
         "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
-            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"]},
+            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
+            "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
         "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
             "formingTimeoutS": MATCHMAKING["FORMING_TIMEOUT_S"],
             "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],

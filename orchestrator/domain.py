@@ -34,6 +34,7 @@ class PoolView:
     target_optimizer: Optional[str] = None
     target_steps: Optional[int] = None
     target_lr: Optional[float] = None
+    target_warmup_steps: Optional[int] = None
     power: bool = False
     deltas: dict[str, str] = field(default_factory=dict)
 
