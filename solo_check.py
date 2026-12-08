@@ -225,7 +225,7 @@ MIN_PAIRED_WINDOWS = 4
 
 
 def gate_state(*, evaluate, base_windows=None, bf16_band: float = 0.0,
-               min_windows: int = MIN_PAIRED_WINDOWS) -> dict:
+               min_windows: int = MIN_PAIRED_WINDOWS, fallback: str = "accept") -> dict:
     """Report what the objective gate can actually prove, in one dict.
 
     A gate that accepts everything is indistinguishable from a gate that
@@ -237,11 +237,21 @@ def gate_state(*, evaluate, base_windows=None, bf16_band: float = 0.0,
     ``level`` is ``"ok"`` (paired margin on enough windows), ``"degraded"``
     (it can measure, but the margin is weak) or ``"unmeasured"`` (nothing can
     be rejected).
+
+    ``fallback`` is what happens to a pool the gate cannot measure: ``"accept"``
+    merges every delta, ``"legacy"`` sends the pool through the geometric
+    cross-check instead. It only changes the ``"unmeasured"`` warning.
     """
     windows = len(list(base_windows or ()))
+    fallback = "legacy" if fallback == "legacy" else "accept"
     state = {"measured": evaluate is not None, "paired": False, "windows": windows,
-             "bf16Band": float(bf16_band), "minWindows": int(min_windows)}
+             "bf16Band": float(bf16_band), "minWindows": int(min_windows),
+             "fallback": fallback}
     if evaluate is None:
+        if fallback == "legacy":
+            return {**state, "level": "unmeasured", "warning":
+                    "no replay evaluator registered: held-out loss is not measured, pools go "
+                    "through the geometric cross-check instead"}
         return {**state, "level": "unmeasured", "warning":
                 "no replay evaluator registered: every delta is ACCEPTED without being measured"}
     if windows == 0:
