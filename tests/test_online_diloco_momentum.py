@@ -180,6 +180,75 @@ class ServerOnlineDilocoContractTests(unittest.TestCase):
         zero = {"tokens": 0, "target_steps": 500, "target_bs": 2, "deltas": [("a", 1.0)]}
         self.assertEqual(fn(zero), 0)
 
+    def test_outer_grad_buffer_auto_zeros_on_schedule_change_and_keeps_same_schedule(self):
+        import gc
+        import json
+        import logging
+        import os
+        import tempfile
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mom_file = Path(tmp) / "outer_momentum.f32"
+            meta_file = mom_file.with_suffix(".meta.json")
+            # Pre-populate a legacy non-zero momentum buffer (no meta.json, simulating pre-PR deploy).
+            stale = np.full(16, 42.0, dtype=np.float32)
+            stale.tofile(mom_file)
+
+            ns = self._load_fn(("outer_momentum", "_outer_momentum_config_sig", "_outer_grad_buffer"), {
+                "os": os,
+                "json": json,
+                "np": np,
+                "torch": SimpleNamespace(from_numpy=lambda a: a),
+                "log": logging.getLogger("test_outer_buf"),
+                "MODEL_SIZE": 16,
+                "LEGACY_CLIENT_LR": 1e-4,
+                "ONLINE_STEP_TOKENS": 50_000_000,
+                "CROWDGPT_OUTER_MOMENTUM": 0.7,
+                "CROSS_CHECK": {"TARGET_LR": 1e-4},
+                "HARDEN": {"MIN_FREE_DISK_UPLOAD_BYTES": 0},
+                "OUTER_MOMENTUM_FILE": mom_file,
+                "_OUTER": {"grad": None},
+                "_mem_guard": lambda *_a, **_kw: True,
+                "_free_disk_bytes": lambda: 10**12,
+                "_resolve_outer_momentum": outer_step.resolve_momentum,
+            })
+
+            # 1) Missing meta.json -> stale 2e-4/beta=0.9 buffer is automatically zeroed.
+            buf = ns["_outer_grad_buffer"]()
+            self.assertIsNotNone(buf)
+            self.assertTrue(np.allclose(buf, 0.0))
+            self.assertTrue(meta_file.exists())
+            saved_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved_meta, {"momentum": 0.7, "target_lr": 1e-4, "online_step_tokens": 50_000_000})
+
+            # 2) Write velocity and simulate restart under the SAME schedule -> preserved!
+            buf[:] = 3.5
+            buf.flush()
+            ns["_OUTER"]["grad"] = None
+            del buf
+            gc.collect()
+            buf2 = ns["_outer_grad_buffer"]()
+            self.assertTrue(np.allclose(buf2, 3.5))
+
+            # 3) Change TARGET_LR and simulate restart -> auto-zeroed so stale velocity cannot overshoot!
+            ns["_OUTER"]["grad"] = None
+            del buf2
+            gc.collect()
+            ns["CROSS_CHECK"]["TARGET_LR"] = 2e-4
+            buf3 = ns["_outer_grad_buffer"]()
+            self.assertTrue(np.allclose(buf3, 0.0))
+            self.assertEqual(json.loads(meta_file.read_text(encoding="utf-8"))["target_lr"], 2e-4)
+            ns["_OUTER"]["grad"] = None
+            del buf3
+            gc.collect()
+
+    def test_reload_checkpoint_unlinks_outer_momentum_file(self):
+        fn = next(n for n in self.tree.body if isinstance(n, ast.FunctionDef) and n.name == "reload_checkpoint")
+        src = ast.unparse(fn)
+        self.assertIn("_OUTER.update(grad=None, rounds=0)", src)
+        self.assertIn("OUTER_MOMENTUM_FILE.unlink()", src)
+
 
 if __name__ == "__main__":
     unittest.main()

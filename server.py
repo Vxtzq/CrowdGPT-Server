@@ -302,7 +302,9 @@ CROWDGPT_AGG_MODE = "online"
 # With carry = -lr*beta^2, decay = beta, weight = lr*(1+beta), that matches PyTorch
 # SGD(lr, momentum=beta, nesterov=True) exactly.  Note: server.py and outer_step.py must be
 # deployed together (an outdated outer_step.py without `decay` previously raised KeyError).
-CROWDGPT_OUTER_MOMENTUM = 0.9
+# 0.7 (~2.7x steady-state Nesterov gain, ~140M-token horizon at 50M/step) avoids the valley-wall
+# oscillation and logit-std inflation observed with 0.9 (~6.7x gain, ~475M horizon) on steps 379..598.
+CROWDGPT_OUTER_MOMENTUM = 0.7
 
 # Fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online mode
 # (default 50M tokens = ~400 true DiLoCo outer steps per 20B tokens, using server-assigned
@@ -1342,7 +1344,7 @@ CROSS_CHECK = {
     "TARGET_LOCAL_STEPS": _env_int("CROWDGPT_TARGET_LOCAL_STEPS", 500),
     "TARGET_AUTOCAST": os.getenv("CROWDGPT_TARGET_AUTOCAST", "any").strip().lower(),
     "TARGET_OPTIMIZER": os.getenv("CROWDGPT_TARGET_OPTIMIZER", "any").strip().lower(),
-    "TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 2e-4),
+    "TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 1e-4),
     "TARGET_WARMUP_STEPS": _env_int("CROWDGPT_TARGET_WARMUP_STEPS", DEFAULT_TARGET_WARMUP_STEPS),
     # v2.0: threshold raised to 5.0 — cross-arch tolerated, same backend/prec/optim
     "DISTANCE_THRESHOLD_RATIO": _env_float("CROWDGPT_CROSS_CHECK_THRESHOLD", 5.0),
@@ -5411,16 +5413,24 @@ def anchor_state_now() -> dict:
 def outer_momentum() -> float:
     """Configured outer momentum for the round, re-read each time.
 
-    ``CROWDGPT_OUTER_MOMENTUM`` is the DiLoCo beta (0.9), and it is only meaningful together
-    with ``ROUND_WEIGHT_BUDGET``: the carry is applied once per aggregation call, so a round
-    whose pool weights sum to N would apply it N times and multiply the step by
-    (1+beta)/(1-beta)*N/2.  With the budget the carry is one beta over ~10 updates.
-    The buffer below is a disk memmap, so the carried gradient survives a restart.
+    ``CROWDGPT_OUTER_MOMENTUM`` is the DiLoCo beta (default 0.7, overridable via the
+    ``CROWDGPT_OUTER_MOMENTUM`` environment variable).  The buffer below is a disk memmap
+    so the carried gradient survives a restart under the same schedule, and auto-zeros
+    whenever ``momentum``, ``TARGET_LR``, or ``ONLINE_STEP_TOKENS`` changes.
     """
-    return _resolve_outer_momentum(CROWDGPT_OUTER_MOMENTUM)
+    raw = os.getenv("CROWDGPT_OUTER_MOMENTUM")
+    return _resolve_outer_momentum(raw if (raw is not None and raw != "") else CROWDGPT_OUTER_MOMENTUM)
 
 
 OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
+
+
+def _outer_momentum_config_sig() -> dict:
+    return {
+        "momentum": round(float(outer_momentum()), 6),
+        "target_lr": float(CROSS_CHECK.get("TARGET_LR", LEGACY_CLIENT_LR)),
+        "online_step_tokens": int(ONLINE_STEP_TOKENS),
+    }
 
 
 def _outer_grad_buffer():
@@ -5437,8 +5447,9 @@ def _outer_grad_buffer():
 
     Access is one sequential read and one sequential write per round, inside an
     aggregation that already streams tens of GB of deltas, so the I/O is noise.
-    Side effect: the momentum now survives a restart, which the in-memory tensor
-    did not.
+    The buffer survives restarts under an unchanged schedule, and automatically
+    re-zeros if ``momentum``, ``TARGET_LR``, or ``ONLINE_STEP_TOKENS`` changed so
+    stale velocity from an older LR/momentum regime cannot overshoot the new one.
     """
     g = _OUTER.get("grad")
     if g is not None:
@@ -5451,7 +5462,21 @@ def _outer_grad_buffer():
         log.warning(f"⚠️ Outer momentum disabled this round: {need:.2f} GB buffer "
                     f"would eat into the disk reserve")
         return None
-    if not OUTER_MOMENTUM_FILE.exists() or OUTER_MOMENTUM_FILE.stat().st_size != size_bytes:
+    meta_path = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
+    cur_sig = _outer_momentum_config_sig()
+    need_zero = (not OUTER_MOMENTUM_FILE.exists()) or (OUTER_MOMENTUM_FILE.stat().st_size != size_bytes)
+    if not need_zero:
+        prev_sig = None
+        try:
+            if meta_path.exists():
+                prev_sig = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            prev_sig = None
+        if prev_sig != cur_sig:
+            need_zero = True
+            log.info(f"🔄 Outer momentum schedule changed ({prev_sig} → {cur_sig}); "
+                     f"zeroing {OUTER_MOMENTUM_FILE.name} to drop stale velocity")
+    if need_zero:
         try:
             # truncate() leaves a sparse file: logical zeros, no 2.45 GB of writes
             with open(OUTER_MOMENTUM_FILE, "wb") as f:
@@ -5462,6 +5487,10 @@ def _outer_grad_buffer():
             return None
         log.info(f"💾 Outer momentum buffer: {OUTER_MOMENTUM_FILE.name} "
                  f"({need:.2f} GiB on disk, zeroed)")
+    try:
+        meta_path.write_text(json.dumps(cur_sig, sort_keys=True), encoding="utf-8")
+    except Exception as e:
+        log.warning(f"⚠️ Could not write {meta_path.name}: {e}")
     try:
         g = torch.from_numpy(np.memmap(OUTER_MOMENTUM_FILE, dtype=np.float32,
                                        mode="r+", shape=(MODEL_SIZE,)))
@@ -7222,6 +7251,12 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
                 if len(buf_eng) == ENG_PARAMS: global_engram_weights = torch.from_numpy(buf_eng.copy())
             global_step = step
         _OUTER.update(grad=None, rounds=0)  # momentum from the replaced weights would push the reloaded ones
+        try:
+            if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
+            _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
+            if _om_meta.exists(): _om_meta.unlink()
+        except Exception as e:
+            log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on reload: {e}")
         loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
         save_latest_checkpoint()
     sync_huggingface_state(); update_and_save_status(push_hf=True)
@@ -7324,6 +7359,8 @@ def _reset_weights_to_init():
     _OUTER["rounds"] = 0
     try:
         if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
+        _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
+        if _om_meta.exists(): _om_meta.unlink()
     except Exception as e:
         log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name}: {e}")
 
