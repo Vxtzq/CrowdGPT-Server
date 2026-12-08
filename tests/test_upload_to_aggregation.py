@@ -44,7 +44,8 @@ def client_payload(vec, *, tokens=1_000_000, opt_steps=2, accum=250, local_steps
             "actualSteps": local_steps, "actualBatchSize": 2,
             "optimizerSteps": opt_steps, "accum": accum,
             "innerOptimizer": "sgd_nesterov", "innerLr": 8e-4,
-            "lastLoss": 3.4, "lossStd": 0.1, "lossSamples": 500}
+            "lastLoss": 3.4, "lossStd": 0.1, "lossSamples": 500,
+            "deltaSchema": "embproj1"}  # 4.13+ clients; the server refuses others past the projection anchor
     if extra:
         body.update(extra)
     hdr = json.dumps(body).encode()
@@ -85,7 +86,7 @@ class UploadToAggregationTest(unittest.TestCase):
             "load_engram_weights", "round_state", "db", "pools", "task_tickets",
             "client_hardware", "ready_pools", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
             "DENSE_DELTA_POLICY", "CROWDGPT_AGG_MODE", "CROWDGPT_OUTER_MOMENTUM",
-            "_ROUND_TOKENS", "_ROUND_WEIGHT", "ROUND_WEIGHT_BUDGET",
+            "_ROUND_TOKENS", "_ROUND_WEIGHT", "ROUND_WEIGHT_BUDGET", "ONLINE_STEP_TOKENS",
             "DELTA_TEMP_DIR", "save_global_state")}
         self._cfg = dict(server.MODEL_CONFIG)
         self._cc = dict(server.CROSS_CHECK)
@@ -99,6 +100,9 @@ class UploadToAggregationTest(unittest.TestCase):
         server.DENSE_DELTA_POLICY = "deprecated"
         server.CROWDGPT_AGG_MODE = "online"
         server.CROWDGPT_OUTER_MOMENTUM = 0.0
+        # The adaptive round-EMA denominator below; the fixed 50M-token step unit is covered by
+        # test_online_diloco_momentum.
+        server.ONLINE_STEP_TOKENS = 0
         server._ROUND_TOKENS = {"est": 4_000_000.0, "seen": 0}
         server._ROUND_WEIGHT = {"applied": 0.0}
         server.ROUND_WEIGHT_BUDGET = 1.0
@@ -225,7 +229,7 @@ class UploadToAggregationTest(unittest.TestCase):
     def _submit_raw(self, header_extra, base_bytes, *, compress=True):
         body = {"taskId": "task-1", "loss": 3.5, "localSteps": 500, "tokensProcessed": 10,
                 "loraRank": 0, "isDelta": True, "weightFormat": "bf16", "hasEngram": False,
-                "engramSparseCount": 0, "crossCheckUsed": False, **header_extra}
+                "engramSparseCount": 0, "crossCheckUsed": False, "deltaSchema": "embproj1", **header_extra}
         hdr = json.dumps(body).encode()
         raw = struct.pack("<I", len(hdr)) + hdr + base_bytes
         path = os.path.join(self.tmp, "payload_raw.bin")
@@ -308,7 +312,7 @@ class UploadToAggregationTest(unittest.TestCase):
         body = {"taskId": "task-1", "loss": 3.5, "localSteps": 500, "tokensProcessed": 10,
                 "loraRank": 0, "isDelta": True, "weightFormat": "bf16", "hasEngram": True,
                 "engramSparseCount": 1, "crossCheckUsed": False, "deltaCodec": "sparse",
-                "baseCodec": "sparse", "baseBytes": len(block), "baseCount": 2}
+                "baseCodec": "sparse", "baseBytes": len(block), "baseCount": 2, "deltaSchema": "embproj1"}
         hdr = json.dumps(body).encode()
         eng = np.array([3], dtype=np.uint32)
         eng_v = torch.tensor([[0.5, -0.5]], dtype=torch.float32).to(torch.bfloat16)

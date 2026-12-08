@@ -59,6 +59,7 @@ def _load(fraction=FRACTION):
         "ROUND_END_MARGIN_S": 300,
         "HARDEN": {"MAX_TOKENS_PER_SEC": 1_000_000.0},
         "_pool_target_autocast": lambda pool: "bf16", "_pool_target_optimizer": lambda pool: "adamw_fp32",
+        "_pool_target_warmup_steps": lambda pool: 0, "_pool_target_lr": lambda pool: 3e-4,
         "db": {"tasks": {}}, "current_data_shard": {}, "_persist_pool_activated": lambda pool: None,
         "PUB": _Pub(),
     }

@@ -86,16 +86,26 @@ class ResetClearsMomentumTest(unittest.TestCase):
         buffer = Path(scratch.name) / "outer_momentum.f32"
         buffer.write_bytes(b"prior gradient")
         outer = {"grad": object(), "momentum": None, "rounds": 3}
+        round_tokens_file = Path(scratch.name) / "round_tokens.json"
+        round_tokens_file.write_text("{}")
+        round_tokens, round_weight = {"est": 1.0, "seen": 7}, {"applied": 0.6}
         ns = _load(("_reset_weights_to_init",), {
             "build_init_weights": lambda: "init",
             "torch": SimpleNamespace(manual_seed=lambda seed: None, randn=lambda n: _Scalable()),
             "ENG_PARAMS": 4, "loss_ratchet_state": {}, "_save_loss_state": lambda: None,
             "_WN_CACHE": {}, "_OUTER": outer, "OUTER_MOMENTUM_FILE": buffer,
+            "os": __import__("os"), "log": __import__("logging").getLogger(__name__),
+            "TARGET_TOKENS_PER_ROUND": 4_000_000, "_ROUND_TOKENS": round_tokens,
+            "_ROUND_WEIGHT": round_weight, "_ROUND_TOKENS_FILE": round_tokens_file,
         })
         ns["_reset_weights_to_init"]()
         self.assertIsNone(outer["grad"])
         self.assertEqual(outer["rounds"], 0)
         self.assertFalse(buffer.exists())
+        # the round's token estimate and spent weight start over with the weights
+        self.assertEqual(round_tokens, {"est": 4_000_000.0, "seen": 0})
+        self.assertEqual(round_weight["applied"], 0.0)
+        self.assertFalse(round_tokens_file.exists())
 
     def test_reload_drops_outer_momentum(self):
         source = ast.unparse(_function("reload_checkpoint"))
