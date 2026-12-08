@@ -5512,11 +5512,29 @@ _SOLO_DECL = {}
 _PARADIGM_DECL = {}
 
 
+def _cross_check_mode() -> str:
+    return (os.environ.get("CROWDGPT_CROSS_CHECK", "objective") or "objective").strip().lower()
+
+
+def _cross_check_path() -> str:
+    """The gate ``_cross_check_cohort`` runs for the next pool: "legacy" or "objective"."""
+    if _cross_check_mode() == "legacy":
+        return "legacy"
+    if _REPLAY.get("evaluate") is None and CROWDGPT_GATE_FALLBACK == "legacy":
+        return "legacy"
+    return "objective"
+
+
 def objective_gate_state() -> dict:
-    """What the objective gate can prove right now (see ``solo_check.gate_state``)."""
-    return gate_state(evaluate=_REPLAY.get("evaluate"),
-                      base_windows=_REPLAY.get("base_windows"),
-                      bf16_band=_REPLAY.get("bf16_band", 0.0))
+    """What the objective gate can prove right now (see ``solo_check.gate_state``), plus
+    ``crossCheck``: the gate the next pool actually goes through."""
+    path = _cross_check_path()
+    state = gate_state(evaluate=_REPLAY.get("evaluate"),
+                       base_windows=_REPLAY.get("base_windows"),
+                       bf16_band=_REPLAY.get("bf16_band", 0.0),
+                       fallback="legacy" if path == "legacy" else "accept")
+    state["crossCheck"] = path
+    return state
 
 
 def _announce_gate() -> dict:
@@ -5529,7 +5547,9 @@ def _announce_gate() -> dict:
     """
     state = objective_gate_state()
     level = state["level"]
-    if level == "unmeasured":
+    if level == "unmeasured" and state.get("fallback") == "legacy":
+        log.warning(f"⚠️ OBJECTIVE GATE UNMEASURED — {state['warning']}")
+    elif level == "unmeasured":
         log.error("🚨 OBJECTIVE GATE UNMEASURED — no replay evaluator is registered, so "
                   "every delta in every round is ACCEPTED without being measured. "
                   "Call set_replay_evaluator(evaluate, base_windows=[...], bf16_band=...) "
@@ -5635,11 +5655,9 @@ def _cross_check_cohort(paths: List[str], model_size: int):
     deltas without needing a model. It is a module constant, not an env var: this deployment
     has no shell, so the file is the configuration.
     """
-    mode = (os.environ.get("CROWDGPT_CROSS_CHECK", "objective") or "objective").strip().lower()
-    if mode == "legacy":
-        return _legacy_cross_check_cohort(paths, model_size)
-    if _REPLAY.get("evaluate") is None and CROWDGPT_GATE_FALLBACK == "legacy":
-        log.info("🔍 Objective gate has no evaluator → using the geometric gate for this pool")
+    if _cross_check_path() == "legacy":
+        if _cross_check_mode() != "legacy":
+            log.info("🔍 Objective gate has no evaluator → using the geometric gate for this pool")
         return _legacy_cross_check_cohort(paths, model_size)
     return _objective_cross_check_cohort(paths, model_size)
 

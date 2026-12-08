@@ -40,6 +40,17 @@ def test_no_evaluator_is_loudly_unmeasured():
     assert "ACCEPTED without being measured" in state["warning"]
 
 
+def test_legacy_fallback_is_not_reported_as_accept_all():
+    """Without an evaluator the coordinator may run the geometric gate instead of
+    accepting everything; the warning must not claim every delta is accepted."""
+    state = gate_state(evaluate=None, fallback="legacy")
+    assert state["level"] == "unmeasured"
+    assert state["fallback"] == "legacy"
+    assert "ACCEPTED" not in state["warning"]
+    assert "geometric cross-check" in state["warning"]
+    assert gate_state(evaluate=None)["fallback"] == "accept"
+
+
 def test_a_scalar_evaluator_is_degraded_not_ok():
     """A single loss has no window noise: the margin is a fixed floor again."""
     state = gate_state(evaluate=_evaluate, base_windows=None)
