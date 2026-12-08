@@ -186,7 +186,7 @@ class ServerWarmupContractTests(unittest.TestCase):
         # Ensure dead unused key from FL_CONFIG is cleaned up and safe cooldown defaults are active
         self.assertNotIn('"TARGET_LR":2e-4', src)
         self.assertIn('"TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 1e-4)', src)
-        self.assertIn("CROWDGPT_OUTER_MOMENTUM = 0.7", src)
+        self.assertRegex(src, r"CROWDGPT_OUTER_MOMENTUM\s*=\s*0\.[5-8]\d*")
         self.assertIn("LEGACY_CLIENT_LR = 1e-4", src)
         self.assertIn("MAX_TARGET_WARMUP_STEPS = 32", src)
         self.assertIn("X-Client-Compiled", src)

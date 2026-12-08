@@ -616,49 +616,170 @@ def _trim_heap() -> float:
 _RSS_MARK = 0.0
 
 
-def _active_upload_bytes() -> int:
-    """Buffered bytes of chunked uploads that have not been finalised.
+def _gc_trim() -> float:
+    """Collect Python cycles and return freed glibc arenas to the OS."""
+    gc.collect(); return _trim_heap()
 
-    A volunteer that abandons a 1.3 GB upload leaves its chunks in memory until
-    the sweeper collects them. If RSS climbs and this number climbs with it, the
-    retainer is a live object and trimming native arenas cannot help.
+
+def _drop_page_cache(path_or_fd) -> None:
+    """Advise the Linux kernel to drop clean file pages from the page cache.
+
+    In Docker/cgroup containers, clean file pages from multi-GB checkpoints,
+    bf16 snapshots, safetensors uploads, and the outer-momentum memmap count
+    toward cgroup `memory.current`. Dropping them after sequential reads/writes
+    keeps reported container RAM low and avoids reclaim stalls near a 12 GB cap.
+    """
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is None or dontneed is None:
+        return
+    try:
+        if isinstance(path_or_fd, int):
+            fadvise(path_or_fd, 0, 0, dontneed)
+            return
+        with open(path_or_fd, "rb") as _f:
+            fadvise(_f.fileno(), 0, 0, dontneed)
+    except Exception:
+        pass
+
+
+def _active_upload_bytes() -> int:
+    """Buffered/in-flight bytes of chunked uploads that have not been finalised.
+
+    Supports both legacy in-memory chunk lists (`chunks: [bytes, ...]`) and
+    disk-backed chunked upload records (`chunks: int`, `bytes_received: int`).
     """
     total = 0
     for entry in list((globals().get("_active_uploads") or {}).values()):
         try:
-            total += sum(len(b) for b in (entry.get("chunks") or []))
+            chunks = entry.get("chunks")
+            if isinstance(chunks, (list, tuple)):
+                total += sum(len(b) for b in chunks)
+            else:
+                total += int(entry.get("bytes_received", 0) or 0)
         except Exception:
             total += 0
     return total
 
 
 def _memory_report(stage: str) -> float:
-    """One line per round boundary: RSS, its delta, and the two plausible retainers.
-
-    Without this, a growing server looks identical whether the memory is free
-    arenas (malloc_trim fixes it) or a live object (it does not), and the logs
-    say nothing either way, which is exactly what was reported.
-    """
+    """One line per round boundary: RSS, its delta, container headroom, and retainers."""
     global _RSS_MARK
     rss = _rss_mb()
     delta = rss - _RSS_MARK
     _RSS_MARK = rss
     uploads = globals().get("_active_uploads") or {}
-    log.info("📈 memory %s: RSS %.0f MB (delta %+.0f MB), uploads=%d buffered=%.0f MB, pools=%d",
-             stage, rss, delta, len(uploads),
+    snaps = len(globals().get("_WEIGHT_SNAPSHOTS") or {})
+    serving = (globals().get("_SERVING") or {}).get("n", 0)
+    avail = _avail_mem_gb()
+    log.info("📈 memory %s: RSS %.0f MB (delta %+.0f MB), avail=%.1f GB, uploads=%d buffered=%.0f MB, pools=%d, snaps=%d, serving=%d",
+             stage, rss, delta, avail, len(uploads),
              _active_upload_bytes() / (1024.0 * 1024.0),
-             len(globals().get("pools") or {}))
+             len(globals().get("pools") or {}), snaps, serving)
     return rss
 
 
-def _avail_mem_gb() -> float:
-    if _HAS_PSUTIL: return psutil.virtual_memory().available / (1024 ** 3)
+def _cgroup_avail_mem_gb() -> Optional[float]:
+    """Return available RAM in GiB inside a Linux cgroup v2 or v1 container, or None."""
+    cands = []
+    # cgroup v2: walk from process cgroup path up to /sys/fs/cgroup
     try:
-        with open('/proc/meminfo') as f:
-            for line in f:
-                if line.startswith('MemAvailable:'): return int(line.split()[1]) / (1024 * 1024)
-    except Exception: pass
-    return 999.0
+        v2_dirs = []
+        if os.path.exists("/proc/self/cgroup"):
+            with open("/proc/self/cgroup", "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.strip().split(":", 2)
+                    if len(parts) == 3 and parts[0] == "0" and parts[1] == "":
+                        rel = parts[2].lstrip("/")
+                        cur = os.path.join("/sys/fs/cgroup", rel) if rel else "/sys/fs/cgroup"
+                        while True:
+                            v2_dirs.append(cur)
+                            if os.path.normpath(cur) == "/sys/fs/cgroup":
+                                break
+                            parent = os.path.dirname(cur)
+                            if parent == cur:
+                                break
+                            cur = parent
+                        break
+        if "/sys/fs/cgroup" not in v2_dirs and os.path.exists("/sys/fs/cgroup/memory.max"):
+            v2_dirs.append("/sys/fs/cgroup")
+        for d in v2_dirs:
+            max_p = os.path.join(d, "memory.max")
+            cur_p = os.path.join(d, "memory.current")
+            if not (os.path.exists(max_p) and os.path.exists(cur_p)):
+                continue
+            raw_max = open(max_p, "r", encoding="utf-8").read().strip()
+            if not raw_max or raw_max == "max":
+                continue
+            limit = int(raw_max)
+            if limit <= 0 or limit >= (1 << 60):
+                continue
+            current = int(open(cur_p, "r", encoding="utf-8").read().strip())
+            reclaimable = 0
+            stat_p = os.path.join(d, "memory.stat")
+            if os.path.exists(stat_p):
+                with open(stat_p, "r", encoding="utf-8") as sf:
+                    for sline in sf:
+                        sp = sline.split()
+                        if len(sp) == 2 and sp[0] == "inactive_file":
+                            reclaimable = int(sp[1])
+                            break
+            used = max(0, current - reclaimable)
+            cands.append(max(0.0, (limit - used) / (1024.0 ** 3)))
+    except Exception:
+        pass
+    # cgroup v1 fallback
+    try:
+        lim_p = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+        use_p = "/sys/fs/cgroup/memory/memory.usage_in_bytes"
+        if os.path.exists(lim_p) and os.path.exists(use_p):
+            limit = int(open(lim_p, "r", encoding="utf-8").read().strip())
+            if 0 < limit < (1 << 60):
+                usage = int(open(use_p, "r", encoding="utf-8").read().strip())
+                reclaimable = 0
+                stat_p = "/sys/fs/cgroup/memory/memory.stat"
+                if os.path.exists(stat_p):
+                    with open(stat_p, "r", encoding="utf-8") as sf:
+                        stats = {}
+                        for sline in sf:
+                            sp = sline.split()
+                            if len(sp) == 2:
+                                stats[sp[0]] = int(sp[1])
+                        reclaimable = stats.get("total_inactive_file", stats.get("inactive_file", 0))
+                used = max(0, usage - reclaimable)
+                cands.append(max(0.0, (limit - used) / (1024.0 ** 3)))
+    except Exception:
+        pass
+    return min(cands) if cands else None
+
+
+def _avail_mem_gb() -> float:
+    """Available RAM in GiB, respecting host, Linux cgroup v1/v2, and CROWDGPT_MEM_LIMIT_GB."""
+    cands = []
+    if _HAS_PSUTIL:
+        try:
+            cands.append(psutil.virtual_memory().available / (1024.0 ** 3))
+        except Exception:
+            pass
+    if not cands:
+        try:
+            with open('/proc/meminfo') as f:
+                for line in f:
+                    if line.startswith('MemAvailable:'):
+                        cands.append(int(line.split()[1]) / (1024.0 * 1024.0))
+                        break
+        except Exception:
+            pass
+    cg = _cgroup_avail_mem_gb()
+    if cg is not None:
+        cands.append(cg)
+    try:
+        env_lim = float(os.getenv("CROWDGPT_MEM_LIMIT_GB", "0") or 0)
+        if env_lim > 0:
+            cands.append(max(0.0, env_lim - _rss_mb() / 1024.0))
+    except Exception:
+        pass
+    return min(cands) if cands else 999.0
 
 def _mem_guard(min_gb: float, context: str) -> bool:
     avail = _avail_mem_gb()
@@ -806,6 +927,219 @@ def _write_engram_tail(out_f, engram_indices, engram_values, scale: float = 1.0)
     else:
         out_f.write(struct.pack('<I', 0))
 
+
+_ENGRAM_IO_ROWS = 4096      # 4096 * 1536 * 4 B = 25 MB fp32 working set
+_ENGRAM_BAND_BUCKETS = 8192 # 8192 * 1536 * 4 B = 50 MB fp32 band accumulator
+
+
+def _write_engram_tail_from_file(out_f, engram_indices, val_path: Optional[str], dim: int, scale: float = 1.0) -> None:
+    """Stream validated bf16 engram rows from ``val_path`` into ``out_f`` in bounded chunks."""
+    if engram_indices is None or len(engram_indices) == 0 or not val_path:
+        out_f.write(struct.pack('<I', 0))
+        return
+    n_rows = len(engram_indices)
+    out_f.write(struct.pack('<I', n_rows))
+    out_f.write(np.asarray(engram_indices, dtype=np.uint32).tobytes())
+    row_bytes = dim * 2
+    chunk_bytes = _ENGRAM_IO_ROWS * row_bytes
+    with open(val_path, 'rb') as in_f:
+        if scale == 1.0:
+            rem = n_rows * row_bytes
+            while rem > 0:
+                buf = in_f.read(min(chunk_bytes, rem))
+                if not buf:
+                    break
+                out_f.write(buf)
+                rem -= len(buf)
+        else:
+            done = 0
+            while done < n_rows:
+                take = min(_ENGRAM_IO_ROWS, n_rows - done)
+                raw = in_f.read(take * row_bytes)
+                if len(raw) < take * row_bytes:
+                    raise RuntimeError("Short read from temp engram file")
+                t = torch.frombuffer(bytearray(raw), dtype=torch.uint16).view(torch.bfloat16).reshape(take, dim).float()
+                t.mul_(scale)
+                out_f.write(t.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes())
+                del t
+                done += take
+
+
+def _read_engram_tail_header(f, tail_offset: int, dim: int, num_buckets: int):
+    """Read only the tiny uint32 index header (<= 0.9 MB) of a delta's engram tail."""
+    f.seek(tail_offset)
+    hdr = f.read(4)
+    if len(hdr) < 4:
+        return None, 0
+    eng_count = struct.unpack('<I', hdr)[0]
+    if eng_count <= 0:
+        return None, 0
+    idx_bytes = f.read(eng_count * 4)
+    if len(idx_bytes) < eng_count * 4:
+        return None, 0
+    val_off = tail_offset + 4 + eng_count * 4
+    f.seek(0, os.SEEK_END)
+    if f.tell() < val_off + eng_count * dim * 2:
+        return None, 0
+    eng_idx = np.frombuffer(idx_bytes, dtype=np.uint32).copy()
+    return eng_idx, val_off
+
+
+def _accumulate_engram_band(f, val_off: int, src_idx: np.ndarray, band: np.ndarray,
+                            dim: int, acc: torch.Tensor, w_acc: np.ndarray,
+                            eff_acc: Optional[np.ndarray], weight: float, eff: float,
+                            row_lim: Optional[float] = None) -> None:
+    """Stream matching rows from one delta file into the current sorted bucket band (<= 25 MB temp)."""
+    pos = np.searchsorted(band, src_idx)
+    in_range = pos < len(band)
+    matched = np.flatnonzero(in_range)
+    if matched.size == 0:
+        return
+    pos_m = pos[matched]
+    exact = (band[pos_m] == src_idx[matched])
+    matched = matched[exact]
+    if matched.size == 0:
+        return
+    dst_pos = pos_m[exact]
+    row_bytes = dim * 2
+    k = 0
+    m_len = int(matched.size)
+    while k < m_len:
+        r0 = int(matched[k])
+        # Coalesce disk reads within one _ENGRAM_IO_ROWS window (<= 12.6 MB bf16 raw)
+        k2 = k + 1
+        while k2 < m_len and int(matched[k2]) - r0 < _ENGRAM_IO_ROWS:
+            k2 += 1
+        r_end = int(matched[k2 - 1]) + 1
+        span = r_end - r0
+        f.seek(val_off + r0 * row_bytes)
+        raw = f.read(span * row_bytes)
+        if len(raw) < span * row_bytes:
+            break
+        block = torch.frombuffer(bytearray(raw), dtype=torch.uint16).view(torch.bfloat16).reshape(span, dim)
+        del raw
+        n_sel = k2 - k
+        if span == n_sel:
+            vals = block.float()
+        else:
+            rel = torch.from_numpy((matched[k:k2] - r0).astype(np.int64))
+            vals = block.index_select(0, rel).float()
+        del block
+        sub_dst = dst_pos[k:k2]
+        if row_lim is not None:
+            rn = vals.norm(dim=1)
+            ok = torch.isfinite(rn)
+            if not bool(ok.all()):
+                ok_np = ok.numpy()
+                vals = vals[ok]
+                rn = rn[ok]
+                sub_dst = sub_dst[ok_np]
+            if vals.numel() == 0:
+                k = k2
+                continue
+            rscale = torch.clamp(row_lim / rn.clamp_min(1e-12), max=1.0)
+            vals.mul_(rscale.unsqueeze(1))
+            del rn, rscale
+        if eff != 1.0:
+            vals.mul_(eff)
+        acc.index_add_(0, torch.from_numpy(sub_dst.astype(np.int64)), vals)
+        np.add.at(w_acc, sub_dst, weight)
+        if eff_acc is not None:
+            np.add.at(eff_acc, sub_dst, eff)
+        del vals
+        k = k2
+
+
+def _merge_engram_tails_streaming(fds, dfs, weights, dim: int, num_buckets: int, out_f) -> int:
+    """Merge sparse engram tails across a pool in bounded bucket bands (~55 MB peak RAM)."""
+    sources = []
+    idx_parts = []
+    for f, df, w in zip(fds, dfs, weights):
+        tail_off = df.base_offset + getattr(df, "base_bytes", MODEL_SIZE * 2)
+        eng_idx, val_off = _read_engram_tail_header(f, tail_off, dim, num_buckets)
+        if eng_idx is None or eng_idx.size == 0:
+            continue
+        sources.append((f, val_off, eng_idx, float(w)))
+        idx_parts.append(eng_idx)
+    if not idx_parts:
+        out_f.write(struct.pack('<I', 0))
+        return 0
+    union_idx = np.unique(np.concatenate(idx_parts))
+    del idx_parts
+    out_f.write(struct.pack('<I', len(union_idx)))
+    out_f.write(union_idx.astype(np.uint32).tobytes())
+    for b0 in range(0, len(union_idx), _ENGRAM_BAND_BUCKETS):
+        band = union_idx[b0:b0 + _ENGRAM_BAND_BUCKETS]
+        acc = torch.zeros((len(band), dim), dtype=torch.float32)
+        wsum = np.zeros(len(band), dtype=np.float64)
+        for f, val_off, eng_idx, w in sources:
+            _accumulate_engram_band(f, val_off, eng_idx, band, dim, acc, wsum, None, w, w, row_lim=None)
+        inv = np.where(wsum > 0.0, 1.0 / np.where(wsum > 0.0, wsum, 1.0), 1.0).astype(np.float32)
+        acc.mul_(torch.from_numpy(inv).unsqueeze(1))
+        out_f.write(acc.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes())
+        del acc, wsum, inv
+    return int(len(union_idx))
+
+
+def _apply_engram_tails_streaming(delta_specs, dim: int, num_buckets: int, row_lim: float,
+                                  lr: float, ftw: float, target_engram: torch.Tensor) -> int:
+    """Apply validated engram tails directly into ``target_engram`` in bounded bands (~65 MB peak)."""
+    sources = []
+    idx_parts = []
+    fds = []
+    try:
+        for path, df, weight, eff in delta_specs:
+            if weight <= 0:
+                continue
+            try:
+                f = open(path, 'rb')
+                fds.append(f)
+                tail_off = df.base_offset + getattr(df, "base_bytes", MODEL_SIZE * 2)
+                eng_idx, val_off = _read_engram_tail_header(f, tail_off, dim, num_buckets)
+                if eng_idx is None or eng_idx.size == 0:
+                    continue
+                valid_mask = eng_idx < num_buckets
+                if not bool(valid_mask.all()):
+                    eng_idx_valid = eng_idx[valid_mask]
+                else:
+                    eng_idx_valid = eng_idx
+                if eng_idx_valid.size == 0:
+                    continue
+                sources.append((f, val_off, eng_idx, float(weight), float(eff)))
+                idx_parts.append(eng_idx_valid)
+            except Exception as e:
+                log.error(f"Failed to open engram tail {path}: {e}")
+        if not idx_parts:
+            return 0
+        union_idx = np.unique(np.concatenate(idx_parts))
+        del idx_parts
+        log.info(f"🧠 Updating {len(union_idx)} engram buckets")
+        eng_2d = target_engram.view(num_buckets, dim)
+        for b0 in range(0, len(union_idx), _ENGRAM_BAND_BUCKETS):
+            band = union_idx[b0:b0 + _ENGRAM_BAND_BUCKETS]
+            vs = torch.zeros((len(band), dim), dtype=torch.float32)
+            ws = np.zeros(len(band), dtype=np.float64)
+            weff = np.zeros(len(band), dtype=np.float64)
+            for f, val_off, eng_idx, weight, eff in sources:
+                _accumulate_engram_band(f, val_off, eng_idx, band, dim, vs, ws, weff, weight, eff, row_lim=row_lim)
+            active = weff > 0.0
+            if bool(active.any()):
+                if ftw > 0:
+                    trust = np.minimum(1.0, ws / ftw)
+                else:
+                    trust = np.ones_like(ws)
+                scale = np.where(active, lr * trust, 0.0).astype(np.float32)
+                vs.mul_(torch.from_numpy(scale).unsqueeze(1))
+                eng_2d.index_add_(0, torch.from_numpy(band.astype(np.int64)), vs)
+            del vs, ws, weff
+        return int(len(union_idx))
+    finally:
+        for f in fds:
+            try:
+                f.close()
+            except Exception:
+                pass
+
 # ============ DISK-BASED DELTA STORAGE ============
 def save_delta_to_disk(client_ip, delta, engram_indices, engram_values, metadata):
     ts = int(time.time() * 1000)
@@ -896,11 +1230,11 @@ global_step = 0
 # /fl/task used to serialise 8 MB chunks of the live fp32 tensor while aggregation mutated it
 # in place with add_: a download spanning an update stitched two checkpoints into one client's
 # base, so two members of a pool trained from different mosaics and their deltas were unrelated.
-_WEIGHT_SNAPSHOT = {"model": None, "engram": None, "step": None}
+_WEIGHT_SNAPSHOT = {"model": None, "engram": None, "model_path": None, "engram_path": None, "step": None, "refs": 0, "evicted": False}
 _WEIGHT_SNAPSHOTS: Dict[int, dict] = {}
-# Default 1 preserves zero extra resident RAM (lazy snapshot dropped after each aggregation).
-# Set CROWDGPT_SNAPSHOT_RING=3 on servers with headroom to pin per-pool base snapshots across
-# overlapping online aggregations.
+SNAPSHOT_DIR = CHECKPOINT_DIR / "snapshots"
+# Default 1 preserves minimal disk footprint; disk-backed snapshots use ~0 MB anonymous RAM
+# even when many slow clients stream overlapping steps simultaneously.
 SNAPSHOT_RING_MAX = max(1, int(os.getenv("CROWDGPT_SNAPSHOT_RING", "1")))
 _LAST_SAVED_STEP: Optional[int] = None
 _STREAM_STEP: Dict[str, int] = {}
@@ -2917,7 +3251,6 @@ def _merge_pool_deltas_locked(pool_id: str, survivors: list, chunk_size: int) ->
         if wsum <= 0: wsum = 1.0
         weights = [w / wsum for w in weights]
         norm_sq = 0.0
-        engram_acc = {}
         with open(merged_path, 'wb') as out_f:
             out_f.write(struct.pack('<I', _MERGE_META_PAD))
             out_f.write(_merge_meta_bytes({"delta_norm": 0.0, **meta_common}))
@@ -2933,41 +3266,11 @@ def _merge_pool_deltas_locked(pool_id: str, survivors: list, chunk_size: int) ->
                     sum_chunk += arr * w
                 out_f.write(sum_chunk.to(torch.bfloat16).view(torch.uint16).numpy().tobytes())
                 norm_sq += float((sum_chunk * sum_chunk).sum().item())
-            for f, df, w in zip(fds, dfs, weights):
-                # Variable-length base blocks (sparse / framed codecs) declare their
-                # size; a dense delta leaves it at MODEL_SIZE * 2 and is unchanged.
-                f.seek(df.base_offset + getattr(df, "base_bytes", MODEL_SIZE * 2))
-                eng_count_bytes = f.read(4)
-                if len(eng_count_bytes) < 4: continue
-                eng_count = struct.unpack('<I', eng_count_bytes)[0]
-                if eng_count > 0:
-                    idx_bytes = f.read(eng_count * 4)
-                    val_bytes = f.read(eng_count * MODEL_CONFIG["dim"] * 2)
-                    if len(idx_bytes) < eng_count * 4 or len(val_bytes) < eng_count * MODEL_CONFIG["dim"] * 2:
-                        continue
-                    eng_idx = np.frombuffer(idx_bytes, dtype=np.uint32)
-                    eng_val = torch.frombuffer(bytearray(val_bytes), dtype=torch.uint16).view(torch.bfloat16).reshape(-1, MODEL_CONFIG["dim"]).to(torch.float32)
-                    for idx, val in zip(eng_idx.tolist(), eng_val):
-                        if idx not in engram_acc:
-                            engram_acc[idx] = [torch.zeros(MODEL_CONFIG["dim"], dtype=torch.float32), 0.0]
-                        engram_acc[idx][0] += val * w
-                        engram_acc[idx][1] += w
-            if engram_acc:
-                indices = sorted(engram_acc.keys())
-                vals = []
-                for idx in indices:
-                    sum_val, sum_w = engram_acc[idx]
-                    vals.append(sum_val / sum_w if sum_w > 0 else sum_val)
-                eng_idx_arr = np.array(indices, dtype=np.uint32)
-                eng_val_arr = torch.stack(vals).to(torch.bfloat16).view(torch.uint16).numpy()
-                out_f.write(struct.pack('<I', len(eng_idx_arr)))
-                out_f.write(eng_idx_arr.tobytes())
-                out_f.write(eng_val_arr.tobytes())
-            else:
-                out_f.write(struct.pack('<I', 0))
+            _merge_engram_tails_streaming(fds, dfs, weights, MODEL_CONFIG["dim"], ENG_NUM_BUCKETS, out_f)
             out_f.seek(0)       # real header (same fixed length) now that the norm is known
             out_f.write(struct.pack('<I', _MERGE_META_PAD))
             out_f.write(_merge_meta_bytes({"delta_norm": math.sqrt(norm_sq), **meta_common}))
+        _drop_page_cache(merged_path)
         for path, _ in survivors:
             try: os.remove(path)
             except Exception: pass
@@ -3261,89 +3564,214 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     metadata["weights"] = hf or {"source": "coordinator", "reason": "hf_unavailable_or_step_mismatch"}
     return metadata
 
+def _snapshot_unlink(snap: Optional[dict]) -> None:
+    """Mark a disk-backed snapshot evicted and unlink its files once no streams hold it."""
+    if not snap:
+        return
+    snap["evicted"] = True
+    if int(snap.get("refs", 0) or 0) > 0:
+        return
+    for key in ("model_path", "engram_path"):
+        p = snap.get(key)
+        if p:
+            try:
+                os.unlink(p)
+            except FileNotFoundError:
+                pass
+            except Exception:
+                pass
+            snap[key] = None
+
+
+def _snapshot_acquire(snap: Optional[dict]) -> bool:
+    """Pin a disk-backed snapshot for the duration of a streaming response."""
+    if not snap or not snap.get("model_path"):
+        return False
+    with shard_lock:
+        if snap.get("evicted") or not snap.get("model_path"):
+            return False
+        snap["refs"] = int(snap.get("refs", 0) or 0) + 1
+        return True
+
+
+def _snapshot_release(snap: Optional[dict]) -> None:
+    if not snap:
+        return
+    with shard_lock:
+        snap["refs"] = max(0, int(snap.get("refs", 0) or 0) - 1)
+        if snap["refs"] == 0 and snap.get("evicted"):
+            _snapshot_unlink(snap)
+
+
+def _write_bf16_tensor_to_file(path: Path, tensor: torch.Tensor, chunk_elems: int = 4_000_000) -> None:
+    tmp = Path(str(path) + ".tmp")
+    flat = tensor.detach().reshape(-1)
+    n = int(flat.numel())
+    try:
+        with open(tmp, "wb") as f:
+            for i in range(0, n, chunk_elems):
+                c = flat[i:i + chunk_elems].to(dtype=torch.bfloat16).contiguous()
+                f.write(c.view(torch.uint16).numpy().tobytes())
+                del c
+            f.flush()
+            _drop_page_cache(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+def _write_disk_snapshot(step: int, model_t: torch.Tensor, engram_t: Optional[torch.Tensor]) -> Optional[dict]:
+    """Stream immutable bf16 weights to disk (~24 MB transient RAM, 0 GB pinned RAM per stream)."""
+    need_bytes = int(model_t.numel()) * 2 + (int(engram_t.numel()) * 2 if engram_t is not None else 0)
+    min_free = max(need_bytes * 2, 4 * 1024**3)
+    if _free_disk_bytes() < min_free:
+        log.warning(f"⚠️ Low disk for bf16 weight snapshot ({_free_disk_bytes() / 1024**3:.1f} GB free)")
+        return None
+    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    nonce = secrets.token_hex(6)
+    mp = SNAPSHOT_DIR / f"snap_s{step}_{nonce}_model.bf16"
+    ep = (SNAPSHOT_DIR / f"snap_s{step}_{nonce}_engram.bf16") if engram_t is not None else None
+    try:
+        _write_bf16_tensor_to_file(mp, model_t)
+        if ep is not None:
+            _write_bf16_tensor_to_file(ep, engram_t)
+    except Exception as e:
+        for p in (mp, ep):
+            if p is not None:
+                try: p.unlink(missing_ok=True)
+                except Exception: pass
+        log.warning(f"⚠️ Disk bf16 weight snapshot failed: {e}")
+        return None
+    return {"model": None, "engram": None, "model_path": str(mp),
+            "engram_path": str(ep) if ep is not None else None,
+            "step": step, "refs": 0, "evicted": False}
+
+
+def _restore_tensor_from_bf16_file(path: str, target: torch.Tensor, chunk_elems: int = 4_000_000) -> bool:
+    """Restore a resident fp32 weight tensor from a disk bf16 snapshot in bounded 16 MB chunks."""
+    flat = target.view(-1)
+    n = int(flat.numel())
+    with open(path, "rb") as f:
+        off = 0
+        while off < n:
+            take = min(chunk_elems, n - off)
+            raw = f.read(take * 2)
+            if len(raw) < take * 2:
+                return False
+            c = torch.frombuffer(bytearray(raw), dtype=torch.uint16).view(torch.bfloat16).to(dtype=flat.dtype)
+            flat[off:off + take].copy_(c)
+            del c, raw
+            off += take
+        _drop_page_cache(f.fileno())
+    return True
+
+
 def _publish_weight_snapshot() -> bool:
-    """Freeze the live weights into an immutable bf16 snapshot and retain a small ring buffer
-    keyed by global_step so members of a pool activated just before an online aggregation still
-    download identical base weights."""
+    """Freeze the live weights into an immutable bf16 snapshot (disk-backed in production so
+    in-flight /fl/task downloads never pin 2.0 GB tensors in RAM across online aggregations)."""
     global _WEIGHT_SNAPSHOT
     if global_weights is None: return False
     step = int(global_step)
+    _unlink_fn = globals().get("_snapshot_unlink")
+    _disk_fn = globals().get("_write_disk_snapshot")
+    use_disk = callable(_disk_fn) and hasattr(global_weights, "numel")
     # On reset/rollback, discard snapshots from invalidated future or same steps.
     for old_step in [s for s in list(_WEIGHT_SNAPSHOTS.keys()) if s >= step]:
-        _WEIGHT_SNAPSHOTS.pop(old_step, None)
-    need = 1.9 if global_engram_weights is not None else 1.3
-    # Release the previous pair FIRST when not retaining a multi-step ring buffer: building
-    # the new snapshot while the old one is still referenced peaks at 2 x 1.7 GB on top of
-    # the fp32 model and engram.
-    if SNAPSHOT_RING_MAX <= 1 and (_WEIGHT_SNAPSHOT["model"] is not None or _WEIGHT_SNAPSHOT["engram"] is not None or _WEIGHT_SNAPSHOTS):
-        _WEIGHT_SNAPSHOT = {"model": None, "engram": None, "step": None}
+        old = _WEIGHT_SNAPSHOTS.pop(old_step, None)
+        if callable(_unlink_fn): _unlink_fn(old)
+    if SNAPSHOT_RING_MAX <= 1 and (_WEIGHT_SNAPSHOT.get("model") is not None or _WEIGHT_SNAPSHOT.get("engram") is not None
+                                   or _WEIGHT_SNAPSHOT.get("model_path") is not None or _WEIGHT_SNAPSHOTS):
+        prev = _WEIGHT_SNAPSHOT
+        _WEIGHT_SNAPSHOT = {"model": None, "engram": None, "model_path": None, "engram_path": None, "step": None, "refs": 0, "evicted": False}
+        if callable(_unlink_fn):
+            _unlink_fn(prev)
+            for old in list(_WEIGHT_SNAPSHOTS.values()):
+                _unlink_fn(old)
         _WEIGHT_SNAPSHOTS.clear()
         gc.collect()
-        _th = globals().get("_trim_heap")
-        if callable(_th): _th()
-    try:
-        # Evict oldest buffered snapshots if RAM is tight before allocating a new one.
-        while _WEIGHT_SNAPSHOTS and _avail_mem_gb() < need + 0.4:
-            oldest = min(_WEIGHT_SNAPSHOTS.keys())
-            _WEIGHT_SNAPSHOTS.pop(oldest, None)
-            gc.collect()
-        if _avail_mem_gb() < need + 0.4:
-            log.warning(f"⚠️ Not enough RAM for a bf16 weight snapshot ({_avail_mem_gb():.1f} GB free)")
+        if callable(globals().get("_trim_heap")): _trim_heap()
+    if use_disk:
+        snap = _disk_fn(step, global_weights, global_engram_weights)
+        if snap is None:
             return False
-        model = global_weights.to(dtype=torch.bfloat16)
-        engram = global_engram_weights.to(dtype=torch.bfloat16) if global_engram_weights is not None else None
-    except Exception as e:
-        log.warning(f"⚠️ bf16 weight snapshot failed: {e}")
-        return False
-    snap = {"model": model, "engram": engram, "step": step}
+    else:
+        need = 1.9 if global_engram_weights is not None else 1.3
+        try:
+            # Evict oldest buffered snapshots if RAM is tight before allocating a new one.
+            while _WEIGHT_SNAPSHOTS and _avail_mem_gb() < need + 0.4:
+                oldest = min(_WEIGHT_SNAPSHOTS.keys())
+                old = _WEIGHT_SNAPSHOTS.pop(oldest, None)
+                if callable(_unlink_fn): _unlink_fn(old)
+                gc.collect()
+                if callable(globals().get("_trim_heap")): _trim_heap()
+            if _avail_mem_gb() < need + 0.4:
+                log.warning(f"⚠️ Not enough RAM for a bf16 weight snapshot ({_avail_mem_gb():.1f} GB free)")
+                return False
+            model = global_weights.to(dtype=torch.bfloat16)
+            engram = global_engram_weights.to(dtype=torch.bfloat16) if global_engram_weights is not None else None
+        except Exception as e:
+            log.warning(f"⚠️ bf16 weight snapshot failed: {e}")
+            return False
+        snap = {"model": model, "engram": engram, "model_path": None, "engram_path": None, "step": step, "refs": 0, "evicted": False}
     _WEIGHT_SNAPSHOT = snap
     _WEIGHT_SNAPSHOTS[step] = snap
     while len(_WEIGHT_SNAPSHOTS) > SNAPSHOT_RING_MAX:
         oldest = min(_WEIGHT_SNAPSHOTS.keys())
         if oldest == step:
             break
-        _WEIGHT_SNAPSHOTS.pop(oldest, None)
+        old = _WEIGHT_SNAPSHOTS.pop(oldest, None)
+        if callable(_unlink_fn): _unlink_fn(old)
     return True
 
 def _release_weight_snapshot() -> None:
-    """Drop the resident bf16 pair (1.7 GB) once it is stale.
-
-    With SNAPSHOT_RING_MAX == 1 (default), both the active snapshot and the ring dict are
-    cleared so 0 extra RAM stays resident after an aggregation; with SNAPSHOT_RING_MAX > 1,
-    up to SNAPSHOT_RING_MAX recent snapshots remain available for pinned pools.
-    """
+    """Drop stale snapshots (and unlink disk snapshot files once active downloads finish)."""
     global _WEIGHT_SNAPSHOT
-    had_any = (_WEIGHT_SNAPSHOT["model"] is not None or _WEIGHT_SNAPSHOT["engram"] is not None
+    had_any = (_WEIGHT_SNAPSHOT.get("model") is not None or _WEIGHT_SNAPSHOT.get("engram") is not None
+               or _WEIGHT_SNAPSHOT.get("model_path") is not None
                or (SNAPSHOT_RING_MAX <= 1 and bool(_WEIGHT_SNAPSHOTS)))
     if not had_any: return
-    _WEIGHT_SNAPSHOT = {"model": None, "engram": None, "step": None}
+    prev = _WEIGHT_SNAPSHOT
+    _WEIGHT_SNAPSHOT = {"model": None, "engram": None, "model_path": None, "engram_path": None, "step": None, "refs": 0, "evicted": False}
+    _unlink_fn = globals().get("_snapshot_unlink")
     if SNAPSHOT_RING_MAX <= 1:
+        if callable(_unlink_fn):
+            _unlink_fn(prev)
+            for old in list(_WEIGHT_SNAPSHOTS.values()):
+                _unlink_fn(old)
         _WEIGHT_SNAPSHOTS.clear()
     gc.collect()
-    _th = globals().get("_trim_heap")
-    if callable(_th): _th()
+    if callable(globals().get("_trim_heap")): _trim_heap()
 
 def _weight_snapshot_for(fmt: str, target_step: Optional[int] = None):
     """Return a checkpoint that cannot change under the reader, or None to use the live path.
     When `target_step` is given (e.g. pool['base_step']), prefer that pinned snapshot from the
     ring buffer so all members of a duo train from the exact same base weights."""
     if fmt != "bf16": return None
+    def _ready(s):
+        return s is not None and (s.get("model") is not None or s.get("model_path") is not None)
     with shard_lock:
         if target_step is not None:
             pinned = _WEIGHT_SNAPSHOTS.get(int(target_step))
-            if pinned is not None and pinned.get("model") is not None:
+            if _ready(pinned):
                 return pinned
-        if _WEIGHT_SNAPSHOT["model"] is None or _WEIGHT_SNAPSHOT["step"] != global_step:
+        if not _ready(_WEIGHT_SNAPSHOT) or _WEIGHT_SNAPSHOT.get("step") != global_step:
             if not _publish_weight_snapshot(): return None
         if target_step is not None:
             pinned = _WEIGHT_SNAPSHOTS.get(int(target_step))
-            if pinned is not None and pinned.get("model") is not None:
+            if _ready(pinned):
                 return pinned
         return _WEIGHT_SNAPSHOT
 
 def _snapshot_bytes(src, start: int, count: int) -> bytes:
     # No lock: the snapshot is never mutated, only replaced by a new tensor.
     return src[start:start + count].view(torch.uint16).numpy().tobytes()
+
+def _read_snapshot_file_chunk(f, nbytes: int) -> bytes:
+    return f.read(nbytes)
 
 def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional[str] = None,
                          target_step: Optional[int] = None):
@@ -3372,10 +3800,28 @@ def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional
         so 24 concurrent downloads starve every heartbeat.  Yielding through the bulk lane
         releases the thread between chunks instead."""
         _SERVING["n"] += 1
+        pinned_disk = False
         try:
             yield metadata_length + metadata_json
             cs = 4_000_000        # 8 MB of bf16: the per-stream buffer 100 peers hold at once
-            if snapshot is not None:
+            if snapshot is not None and snapshot.get("model_path"):
+                if _snapshot_acquire(snapshot):
+                    pinned_disk = True
+                    paths = [snapshot.get("model_path")]
+                    if snapshot.get("engram_path"):
+                        paths.append(snapshot.get("engram_path"))
+                    chunk_bytes = cs * 2
+                    for p in paths:
+                        if not p: continue
+                        with open(p, "rb") as sf:
+                            while True:
+                                buf = await _run_bulk(_read_snapshot_file_chunk, sf, chunk_bytes)
+                                if not buf:
+                                    break
+                                yield buf
+                            _drop_page_cache(sf.fileno())
+                    return
+            if snapshot is not None and snapshot.get("model") is not None:
                 for src, n in ((snapshot["model"], MODEL_SIZE), (snapshot["engram"], ENG_PARAMS)):
                     if src is None: continue
                     for i in range(0, n, cs):
@@ -3386,6 +3832,8 @@ def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional
                 for i in range(0, n, cs):
                     yield await _run_bulk(_encode_chunk, src, i, min(cs, n - i), fmt)
         finally:
+            if pinned_disk:
+                _snapshot_release(snapshot)
             _SERVING["n"] -= 1
     return gen()
 
@@ -3914,9 +4362,22 @@ def load_model_weights() -> bool:
     if not LATEST_CHECKPOINT_FILE.exists():
         log.warning("⚠️ model_latest.bin not found. Weights will be random."); return False
     try:
+        file_bytes = LATEST_CHECKPOINT_FILE.stat().st_size
+        if file_bytes != MODEL_SIZE * 4:
+            log.error(f"❌ model_latest.bin corrupted: expected {MODEL_SIZE}, got {file_bytes // 4}")
+            return False
+        if global_weights is not None:
+            global_weights = None
+            _gt = globals().get("_gc_trim")
+            if callable(_gt): _gt()
+        # np.fromfile already returns a fresh owned writable ndarray — no .copy() (saves 2.63 GB peak!)
         buf = np.fromfile(LATEST_CHECKPOINT_FILE, dtype=np.float32)
         if len(buf) == MODEL_SIZE:
-            global_weights = torch.from_numpy(buf.copy()); log.info("✅ Loaded base model weights"); return True
+            global_weights = torch.from_numpy(buf)
+            del buf
+            _dpc = globals().get("_drop_page_cache")
+            if callable(_dpc): _dpc(LATEST_CHECKPOINT_FILE)
+            log.info("✅ Loaded base model weights"); return True
         log.error(f"❌ model_latest.bin corrupted: expected {MODEL_SIZE}, got {len(buf)}")
     except Exception as e: log.error(f"❌ Failed to load base model weights: {e}")
     return False
@@ -3926,9 +4387,21 @@ def load_engram_weights() -> bool:
     if not ENGRAM_CHECKPOINT_FILE.exists():
         log.warning("⚠️ engram_latest.bin not found. Engram will be random."); return False
     try:
+        file_bytes = ENGRAM_CHECKPOINT_FILE.stat().st_size
+        if file_bytes != ENG_PARAMS * 4:
+            log.error(f"❌ engram_latest.bin corrupted: expected {ENG_PARAMS}, got {file_bytes // 4}")
+            return False
+        if global_engram_weights is not None:
+            global_engram_weights = None
+            _gt = globals().get("_gc_trim")
+            if callable(_gt): _gt()
         buf = np.fromfile(ENGRAM_CHECKPOINT_FILE, dtype=np.float32)
         if len(buf) == ENG_PARAMS:
-            global_engram_weights = torch.from_numpy(buf.copy()); log.info("✅ Loaded engram weights"); return True
+            global_engram_weights = torch.from_numpy(buf)
+            del buf
+            _dpc = globals().get("_drop_page_cache")
+            if callable(_dpc): _dpc(ENGRAM_CHECKPOINT_FILE)
+            log.info("✅ Loaded engram weights"); return True
         log.error(f"❌ engram_latest.bin corrupted: expected {ENG_PARAMS}, got {len(buf)}")
     except Exception as e: log.error(f"❌ Failed to load engram weights: {e}")
     return False
@@ -3939,6 +4412,9 @@ def save_model_weights():
         with open(temp_file, 'wb') as f:
             for i in range(0, MODEL_SIZE, 10_000_000):
                 global_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
+            f.flush()
+            _dpc = globals().get("_drop_page_cache")
+            if callable(_dpc): _dpc(f.fileno())
         gc.collect(); _trim_heap(); os.replace(temp_file, LATEST_CHECKPOINT_FILE)
     except Exception as e: log.error(f"❌ Failed to save base model weights: {e}")
 
@@ -3948,6 +4424,9 @@ def save_engram_weights():
         with open(temp_file, 'wb') as f:
             for i in range(0, ENG_PARAMS, 10_000_000):
                 global_engram_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
+            f.flush()
+            _dpc = globals().get("_drop_page_cache")
+            if callable(_dpc): _dpc(f.fileno())
         gc.collect(); _trim_heap(); os.replace(temp_file, ENGRAM_CHECKPOINT_FILE)
     except Exception as e: log.error(f"❌ Failed to save engram weights: {e}")
 
@@ -4094,7 +4573,7 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                 log.info(f"🤗 Uploading to HF (attempt {attempt}/{retries})")
                 api = HfApi(token=HF_TOKEN)
                 temp_dir = Path(tempfile.mkdtemp(prefix="hf_upload_", dir=str(CHECKPOINT_DIR)))
-                _save_fp32 = _avail_mem_gb() > 8.0 and _free_disk_bytes() > 25 * 1024**3
+                _save_fp32 = _avail_mem_gb() > 4.5 and _free_disk_bytes() > 25 * 1024**3
                 formats = [("model_bf16.safetensors", torch.bfloat16), ("engram_bf16.safetensors", torch.bfloat16)]
                 if _save_fp32: formats.extend([("model_fp32.safetensors", torch.float32), ("engram_fp32.safetensors", torch.float32)])
                 else: log.info("⚠️ Skipping FP32 HF uploads to preserve RAM")
@@ -4107,6 +4586,7 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                         src = global_weights if fn.startswith("model_") else global_engram_weights
                         # Streamed: no full-size bf16 copy and no full-size bytes() copy.
                         _save_flat_safetensors_torch(temp_dir / fn, src.cpu(), dtype)
+                        _drop_page_cache(temp_dir / fn)
                         gc.collect(); _trim_heap()
                 config_data = {"architecture": MODEL_CONFIG["architecture"], "vocabSize": MODEL_CONFIG["vocabSize"],
                     "dim": MODEL_CONFIG["dim"], "nLayers": MODEL_CONFIG["nLayers"],
@@ -4310,11 +4790,16 @@ def handle_checkpoints():
         with open(fp.with_suffix('.bin.tmp'), 'wb') as f:
             for i in range(0, MODEL_SIZE, 10_000_000):
                 global_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
+            f.flush()
+            _dpc = globals().get("_drop_page_cache")
+            if callable(_dpc): _dpc(f.fileno())
         os.replace(fp.with_suffix('.bin.tmp'), fp)
         fp_eng = CHECKPOINT_DIR / f"engram_step_{global_step}.bin"
         with open(fp_eng.with_suffix('.bin.tmp'), 'wb') as f:
             for i in range(0, ENG_PARAMS, 10_000_000):
                 global_engram_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
+            f.flush()
+            if callable(_dpc): _dpc(f.fileno())
         os.replace(fp_eng.with_suffix('.bin.tmp'), fp_eng)
         gc.collect(); _trim_heap()
         if not (_link_latest(fp, LATEST_CHECKPOINT_FILE) and _link_latest(fp_eng, ENGRAM_CHECKPOINT_FILE)):
@@ -4519,6 +5004,23 @@ def _sweep_orphans():
                 pass
     except Exception:
         pass
+    try:
+        _snap_dir = globals().get("SNAPSHOT_DIR")
+        if _snap_dir is not None and _snap_dir.exists():
+            live_snaps = set()
+            with shard_lock:
+                for _s in [_WEIGHT_SNAPSHOT] + list(_WEIGHT_SNAPSHOTS.values()):
+                    if not _s: continue
+                    for _k in ("model_path", "engram_path"):
+                        if _s.get(_k): live_snaps.add(str(_s[_k]))
+            for f in _snap_dir.iterdir():
+                try:
+                    if f.is_file() and str(f) not in live_snaps and now - f.stat().st_mtime > 1800:
+                        f.unlink(); n += 1
+                except Exception:
+                    pass
+    except Exception:
+        pass
     if n:
         log.info(f"🧹 swept {n} orphaned temp/merge file(s)")
     if _free_disk_bytes() < 1.5 * HARDEN["MIN_FREE_DISK_TASK_BYTES"] and now - _last_disk_warn["t"] > 600:
@@ -4561,7 +5063,30 @@ def _cleanup_tick():
         if ban.get("until") and ban["until"] < now: banned_users.pop(k, None)
     task_timeout_ms = 72 * 60 * 60 * 1000
     expired_tasks = [tid for tid, meta in list(db["tasks"].items()) if now_ms - meta.get("createdAt", now_ms) > task_timeout_ms]
-    for tid in expired_tasks: db["tasks"].pop(tid, None)
+    _tbt = globals().get("tickets_by_task")
+    for tid in expired_tasks:
+        db["tasks"].pop(tid, None)
+        if isinstance(_tbt, dict): _tbt.pop(tid, None)
+    _tt = globals().get("task_tickets")
+    if isinstance(_tt, dict):
+        for k in list(_tt.keys()):
+            if now - (_tt[k].get("createdAt", now) if isinstance(_tt[k], dict) else now) > 72 * 3600:
+                _tt.pop(k, None)
+    _ss = globals().get("_STREAM_STEP")
+    if isinstance(_ss, dict):
+        for k in list(_ss.keys()):
+            if k not in active_clients: _ss.pop(k, None)
+    _dl = globals().get("_DENSE_LIARS")
+    if isinstance(_dl, dict):
+        for k in list(_dl.keys()):
+            if now - _dl[k] > 24 * 3600: _dl.pop(k, None)
+    _cur_round = (globals().get("round_state") or {}).get("current_round")
+    if isinstance(_cur_round, int):
+        for _sc in (globals().get("submit_counts_client"), globals().get("submit_counts_subnet")):
+            if isinstance(_sc, dict):
+                for k in list(_sc.keys()):
+                    if isinstance(k, tuple) and len(k) >= 2 and isinstance(k[1], int) and k[1] < _cur_round - 2:
+                        _sc.pop(k, None)
     stale_shards = [sid for sid, meta in list(db["shardMeta"].items()) if now_ms - meta.get("createdAt", 0) > FL_CONFIG["SHARD_TIMEOUT_S"] * 1000]
     for sid in stale_shards:
         db["shardMeta"].pop(sid, None); db["pendingSubmissions"].pop(sid, None)
@@ -4592,7 +5117,7 @@ def _cleanup_tick():
     gc.collect(); _trim_heap()
 
 def _bg_hf_upload_and_status():
-    if not _mem_guard(8.0, "HF weights upload"):
+    if not _mem_guard(2.0, "HF weights upload"):
         log.warning("⚠️ Skipping HF weights upload — memory pressure.")
         return
     try:
@@ -4755,7 +5280,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
     if _receipt_reason:
         log.warning(f"🚫 {client_key}: receipt rejected ({_receipt_reason})")
         raise HTTPException(status_code=403, detail={"reason": _receipt_reason})
-    temp_delta_path = None; final_delta_path = None
+    temp_delta_path = None; temp_engram_path = None; final_delta_path = None
     try:
         with open(dec_path, 'rb') as dec_f:
             payload_len_bytes = dec_f.read(4)
@@ -4893,32 +5418,54 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             engram_indices = None; engram_values = None
             if has_engram and engram_sparse_count > 0:
                 idx_bytes_len = engram_sparse_count * 4
-                val_bytes_len = engram_sparse_count * MODEL_CONFIG["dim"] * bpp
                 idx_bytes = read_exact(dec_f, idx_bytes_len)
-                val_bytes = read_exact(dec_f, val_bytes_len)
-                if len(idx_bytes) < idx_bytes_len or len(val_bytes) < val_bytes_len:
+                if len(idx_bytes) < idx_bytes_len:
                     raise HTTPException(status_code=400, detail="Incomplete engram payload")
                 engram_indices = np.frombuffer(bytearray(idx_bytes), dtype=np.uint32)
+                del idx_bytes
                 if np.any(engram_indices >= ENG_NUM_BUCKETS):
                     raise HTTPException(status_code=400, detail="Invalid engram index")
-                val_buf = bytearray(val_bytes)
-                if fmt == "fp16": engram_values = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.float16).to(torch.bfloat16)
-                elif fmt == "fp32": engram_values = torch.frombuffer(val_buf, dtype=torch.float32).to(torch.bfloat16)
-                elif fmt == "fp8": engram_values = torch.frombuffer(val_buf, dtype=torch.uint8).view(torch.float8_e4m3fn).to(torch.bfloat16)
-                else: engram_values = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.bfloat16)
-                engram_values = engram_values.reshape(-1, MODEL_CONFIG["dim"]).contiguous()
-                del val_buf
                 if len(np.unique(engram_indices)) != len(engram_indices):
                     raise HTTPException(status_code=400, detail="Duplicate engram indices")
-                _ev32 = engram_values.float()
-                if not bool(torch.isfinite(_ev32).all()):
-                    ban_subnet(client_ip, "NaN/Inf engram delta")
-                    raise HTTPException(status_code=400, detail="Invalid engram delta (NaN/Inf)")
-                _rn = _ev32.norm(dim=1); _lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
-                if bool((_rn > _lim).any()):
-                    log.warning(f"⚠️ {client_key}: clipping {int((_rn > _lim).sum())} engram rows")
-                    engram_values = (_ev32 * torch.clamp(_lim / _rn.clamp_min(1e-12), max=1.0).unsqueeze(1)).to(torch.bfloat16).contiguous()
-                del _ev32, _rn
+                # Stream & validate/clip engram rows to a temp file in bounded chunks (~25 MB fp32)
+                # instead of holding raw bytes + bytearray + bf16 + fp32 (~2.8 GB per upload!).
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".engram", dir=str(WORK_TMP)) as tef:
+                    temp_engram_path = tef.name
+                dim = MODEL_CONFIG["dim"]
+                _lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
+                clipped_rows = 0
+                done_rows = 0
+                with open(temp_engram_path, "wb") as eng_out:
+                    while done_rows < engram_sparse_count:
+                        take = min(_ENGRAM_IO_ROWS, engram_sparse_count - done_rows)
+                        chunk_len = take * dim * bpp
+                        val_bytes = read_exact(dec_f, chunk_len)
+                        if len(val_bytes) < chunk_len:
+                            raise HTTPException(status_code=400, detail="Incomplete engram payload")
+                        val_buf = bytearray(val_bytes)
+                        del val_bytes
+                        if fmt == "fp16":
+                            ev32 = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.float16).reshape(take, dim).float()
+                        elif fmt == "fp32":
+                            ev32 = torch.frombuffer(val_buf, dtype=torch.float32).reshape(take, dim).clone()
+                        elif fmt == "fp8":
+                            ev32 = torch.frombuffer(val_buf, dtype=torch.uint8).view(torch.float8_e4m3fn).reshape(take, dim).float()
+                        else:
+                            ev32 = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.bfloat16).reshape(take, dim).float()
+                        del val_buf
+                        if not bool(torch.isfinite(ev32).all()):
+                            ban_subnet(client_ip, "NaN/Inf engram delta")
+                            raise HTTPException(status_code=400, detail="Invalid engram delta (NaN/Inf)")
+                        rn = ev32.norm(dim=1)
+                        over = rn > _lim
+                        if bool(over.any()):
+                            clipped_rows += int(over.sum().item())
+                            ev32.mul_(torch.clamp(_lim / rn.clamp_min(1e-12), max=1.0).unsqueeze(1))
+                        eng_out.write(ev32.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes())
+                        del ev32, rn, over
+                        done_rows += take
+                if clipped_rows > 0:
+                    log.warning(f"⚠️ {client_key}: clipping {clipped_rows} engram rows")
             task_id = body.get("taskId")
             task_meta = db["tasks"].get(task_id)
             if task_meta is None: raise HTTPException(status_code=404, detail="Task expired")
@@ -5087,7 +5634,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                     mb = json.dumps(delta_metadata).encode('utf-8')
                     out_f.write(struct.pack('<I', len(mb))); out_f.write(mb)
                     out_f.write(sparse_block)
-                    _write_engram_tail(out_f, engram_indices, engram_values, _scale)
+                    _write_engram_tail_from_file(out_f, engram_indices, temp_engram_path, MODEL_CONFIG["dim"], _scale)
                 del sparse_block, sparse_idx, sparse_vals
             elif delta_norm > max_allowed:
                 scale_factor = max_allowed / delta_norm
@@ -5104,7 +5651,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                         if not cb or len(cb) < rp * bpp: raise HTTPException(status_code=400, detail="Incomplete delta during normalization")
                         ct = _decode_delta_chunk(bytearray(cb), fmt); ct.mul_(scale_factor)
                         out_f.write(_encode_float32_to_bf16_bytes(ct)); offset += rp; del ct
-                    _write_engram_tail(out_f, engram_indices, engram_values, scale_factor)
+                    _write_engram_tail_from_file(out_f, engram_indices, temp_engram_path, MODEL_CONFIG["dim"], scale_factor)
             else:
                 with open(temp_delta_path, 'rb') as in_f, open(final_delta_path, 'wb') as out_f:
                     mb = json.dumps(delta_metadata).encode('utf-8')
@@ -5119,7 +5666,11 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                             ct = _decode_delta_chunk(bytearray(cb), fmt)
                             out_f.write(_encode_float32_to_bf16_bytes(ct)); del ct
                         offset += rp
-                    _write_engram_tail(out_f, engram_indices, engram_values)
+                    _write_engram_tail_from_file(out_f, engram_indices, temp_engram_path, MODEL_CONFIG["dim"])
+            if temp_engram_path and os.path.exists(temp_engram_path):
+                try: os.unlink(temp_engram_path)
+                except Exception: pass
+            temp_engram_path = None
             if temp_delta_path and os.path.exists(temp_delta_path): os.unlink(temp_delta_path)
             temp_delta_path = None
             submitted_path = None
@@ -5199,7 +5750,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             return {"status": "success", "globalStep": global_step, "normalized": delta_metadata["normalized"],
                 "round": round_state["current_round"], "loss": loss_float, "savedPath": submitted_path}
     finally:
-        for p in (temp_delta_path, final_delta_path):
+        for p in (temp_delta_path, temp_engram_path, final_delta_path):
             if p and os.path.exists(p):
                 try: os.unlink(p)
                 except Exception: pass
@@ -5920,7 +6471,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     grad_buf = _outer_grad_buffer() if mom > 0 else None
     if mom > 0 and grad_buf is None:
         mom = 0.0
-    engram_accumulator = {}
+    engram_specs = []
     row_lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
     total_applied = 0; total_tokens = 0; clipped_count = 0; rejected_count = 0
     step_scaled = 0; legacy_steps = 0; step_scales = []; pool_n_refs = []
@@ -6024,110 +6575,103 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 grad_buf.zero_()
         if wd > 0.0:
             global_weights.mul_(1.0 - lr * wd * applied_pw)
-    for pool_id, path, weight, df, eff, _pw in validated:
-        try:
-            if weight > 0:
-                with shard_lock:
-                    if grad_buf is None:
-                        stream_add_base_delta(global_weights, df, lr * eff)
-                    else:
-                        stream_add_base_delta_pair(global_weights,
-                                                   oscale["weight"] * eff,
-                                                   grad_buf, oscale["buffer"] * eff, df)
-                eng_idx, eng_val = read_engram_tail(df, MODEL_CONFIG["dim"])
-                if eng_idx is not None and len(eng_idx) > 0:
-                    evf = eng_val.float()
-                    rn = evf.norm(dim=1)
-                    ok = torch.isfinite(rn)
-                    rscale = torch.where(ok, torch.clamp(row_lim / rn.clamp_min(1e-12), max=1.0), torch.zeros_like(rn))
-                    evf = (torch.where(ok.unsqueeze(1), evf, torch.zeros_like(evf)) * rscale.unsqueeze(1))
-                    for idx, val, okk in zip(eng_idx.tolist(), evf, ok.tolist()):
-                        if not okk or not (0 <= idx < ENG_NUM_BUCKETS): continue
-                        if idx not in engram_accumulator:
-                            # [eff-weighted sum, raw weight (trust ramp), eff weight sum]
-                            engram_accumulator[idx] = [torch.zeros(MODEL_CONFIG["dim"], dtype=torch.float32), 0.0, 0.0]
-                        acc = engram_accumulator[idx]
-                        acc[0] += val * eff
-                        acc[1] += weight
-                        acc[2] += eff
-            total_applied += 1
-            total_tokens += df.tokens
-        except Exception as e:
-            log.error(f"Failed to apply {path} (pool {pool_id}): {e}")
-            import traceback; traceback.print_exc()
-        finally:
+    try:
+        for pool_id, path, weight, df, eff, _pw in validated:
+            try:
+                if weight > 0:
+                    with shard_lock:
+                        if grad_buf is None:
+                            stream_add_base_delta(global_weights, df, lr * eff)
+                        else:
+                            stream_add_base_delta_pair(global_weights,
+                                                       oscale["weight"] * eff,
+                                                       grad_buf, oscale["buffer"] * eff, df)
+                    engram_specs.append((path, df, weight, eff))
+                total_applied += 1
+                total_tokens += df.tokens
+            except Exception as e:
+                log.error(f"Failed to apply {path} (pool {pool_id}): {e}")
+                import traceback; traceback.print_exc()
+            finally:
+                gc.collect(); _trim_heap()
+        with shard_lock:
+            norm_sq = 0.0; cs = 10_000_000
+            for i in range(0, MODEL_SIZE, cs):
+                chunk = global_weights[i:i + cs].float()
+                norm_sq += torch.sum(chunk * chunk).item()
+                del chunk
+            norm = math.sqrt(norm_sq)
+            if pre_norm > 0 and norm > 0:
+                ratio = norm / pre_norm
+                if ratio < 0.70 or ratio > 1.50:
+                    PUB.event("aggregation_reverted", step=step_before, norm_before=pre_norm, norm_after=norm, ratio=ratio)
+                    log.error(f"🚨🚨 AGGREGATION SANITY FAIL: norm {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f}). Reverting, NOT advancing step.")
+                    reverted_step = step_before
+                    _pre_snap = _WEIGHT_SNAPSHOTS.get(int(step_before))
+                    _restored_snap = False
+                    if CROWDGPT_AGG_MODE == "online" and _LAST_SAVED_STEP != step_before and _pre_snap is not None:
+                        if _pre_snap.get("model_path") and os.path.exists(_pre_snap["model_path"]):
+                            if _restore_tensor_from_bf16_file(_pre_snap["model_path"], global_weights):
+                                if global_engram_weights is not None and _pre_snap.get("engram_path") and os.path.exists(_pre_snap["engram_path"]):
+                                    _restore_tensor_from_bf16_file(_pre_snap["engram_path"], global_engram_weights)
+                                _restored_snap = True
+                                log.warning(f"↩️ Restored exact pre-step weights from disk snapshot (step {step_before})")
+                        elif _pre_snap.get("model") is not None:
+                            global_weights.copy_(_pre_snap["model"].to(dtype=global_weights.dtype))
+                            if global_engram_weights is not None and _pre_snap.get("engram") is not None:
+                                global_engram_weights.copy_(_pre_snap["engram"].to(dtype=global_engram_weights.dtype))
+                            _restored_snap = True
+                            log.warning(f"↩️ Restored exact pre-step weights from in-memory snapshot (step {step_before})")
+                    if not _restored_snap:
+                        if load_model_weights() and load_engram_weights():
+                            if _LAST_SAVED_STEP is not None and _LAST_SAVED_STEP < step_before:
+                                reverted_step = int(_LAST_SAVED_STEP)
+                                log.warning(f"↩️ Disk checkpoint is from step {reverted_step}; syncing global_step {step_before} → {reverted_step}")
+                        else:
+                            log.error("🚨 Revert reload FAILED; in-memory weights still contain the discarded round")
+                    if grad_buf is not None:
+                        # The round was discarded, so its velocity is invalid: reset to zero.
+                        grad_buf.zero_()
+                        log.warning("Outer momentum buffer reset after revert")
+                    with stats_lock: global_step = reverted_step
+                    return
+                else:
+                    log.info(f"✅ Norm sanity: {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f})")
+            if norm > mxn:
+                global_weights.mul_(mxn / norm)
+                log.warning(f"⚠️ Weight norm {norm:.2f} clipped to {mxn}")
+            if engram_specs and global_engram_weights is not None:
+                _apply_engram_tails_streaming(
+                    engram_specs, MODEL_CONFIG["dim"], ENG_NUM_BUCKETS,
+                    row_lim, lr, HARDEN["ENGRAM_FULL_TRUST_WEIGHT"], global_engram_weights,
+                )
+                gc.collect(); _trim_heap()
+            every = anchor_every()
+            if _ANCHOR["step"] is not None and _should_anchor(global_step + 1, every):
+                # Measured at 65 M: this is the only change that closes MOSAIC's gap
+                # to backprop (5.5854 vs 5.8121-5.8516 without, both at 488 rounds).
+                try:
+                    _ANCHOR["lastLoss"] = float(_ANCHOR["step"]())
+                    _ANCHOR["rounds"] += 1
+                    anchored = True
+                except Exception as exc:                      # a broken deployment hook
+                    log.error("❌ Anchor step failed at round %d: %s", global_step + 1, exc)
+                    anchored = False
+            else:
+                anchored = False
+            with stats_lock: global_step += 1
+            if CROWDGPT_AGG_MODE == "online":
+                # Credit round weight only once validation and the norm guard both pass.
+                _ROUND_WEIGHT["applied"] += applied_pw
+            save_global_state()
+            _release_weight_snapshot()      # stale by construction; rebuilt on demand
+    finally:
+        for _pid, path, _w, _df, _eff, _pw in validated:
             try: os.remove(path)
             except Exception: pass
-            gc.collect(); _trim_heap()
-    with shard_lock:
-        norm_sq = 0.0; cs = 10_000_000
-        for i in range(0, MODEL_SIZE, cs):
-            chunk = global_weights[i:i + cs].float()
-            norm_sq += torch.sum(chunk * chunk).item()
-            del chunk
-        norm = math.sqrt(norm_sq)
-        if pre_norm > 0 and norm > 0:
-            ratio = norm / pre_norm
-            if ratio < 0.70 or ratio > 1.50:
-                PUB.event("aggregation_reverted", step=step_before, norm_before=pre_norm, norm_after=norm, ratio=ratio)
-                log.error(f"🚨🚨 AGGREGATION SANITY FAIL: norm {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f}). Reverting, NOT advancing step.")
-                reverted_step = step_before
-                _pre_snap = _WEIGHT_SNAPSHOTS.get(int(step_before))
-                if (CROWDGPT_AGG_MODE == "online" and _LAST_SAVED_STEP != step_before
-                        and _pre_snap is not None and _pre_snap.get("model") is not None):
-                    global_weights.copy_(_pre_snap["model"].to(dtype=global_weights.dtype))
-                    if global_engram_weights is not None and _pre_snap.get("engram") is not None:
-                        global_engram_weights.copy_(_pre_snap["engram"].to(dtype=global_engram_weights.dtype))
-                    log.warning(f"↩️ Restored exact pre-step weights from in-memory snapshot (step {step_before})")
-                elif load_model_weights() and load_engram_weights():
-                    if _LAST_SAVED_STEP is not None and _LAST_SAVED_STEP < step_before:
-                        reverted_step = int(_LAST_SAVED_STEP)
-                        log.warning(f"↩️ Disk checkpoint is from step {reverted_step}; syncing global_step {step_before} → {reverted_step}")
-                else:
-                    log.error("🚨 Revert reload FAILED; in-memory weights still contain the discarded round")
-                if grad_buf is not None:
-                    # The round was discarded, so its velocity is invalid: reset to zero.
-                    grad_buf.zero_()
-                    log.warning("Outer momentum buffer reset after revert")
-                with stats_lock: global_step = reverted_step
-                return
-            else:
-                log.info(f"✅ Norm sanity: {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f})")
-        if norm > mxn:
-            global_weights.mul_(mxn / norm)
-            log.warning(f"⚠️ Weight norm {norm:.2f} clipped to {mxn}")
-        if engram_accumulator:
-            log.info(f"🧠 Updating {len(engram_accumulator)} engram buckets")
-            ftw = HARDEN["ENGRAM_FULL_TRUST_WEIGHT"]
-            for idx, (vs, ws, weff) in engram_accumulator.items():
-                if weff > 0:
-                    trust = min(1.0, ws / ftw) if ftw > 0 else 1.0
-                    sp = idx * MODEL_CONFIG["dim"]; ep = sp + MODEL_CONFIG["dim"]
-                    # `vs` already carries `pw * weight * step_scale * scale`, matching
-                    # `stream_add_base_delta` so clipping, step scaling, and sparse-bucket
-                    # pool weighting are preserved instead of divided out.
-                    global_engram_weights[sp:ep] += vs * (lr * trust)
-            del engram_accumulator
-            gc.collect(); _trim_heap()
-        every = anchor_every()
-        if _ANCHOR["step"] is not None and _should_anchor(global_step + 1, every):
-            # Measured at 65 M: this is the only change that closes MOSAIC's gap
-            # to backprop (5.5854 vs 5.8121-5.8516 without, both at 488 rounds).
-            try:
-                _ANCHOR["lastLoss"] = float(_ANCHOR["step"]())
-                _ANCHOR["rounds"] += 1
-                anchored = True
-            except Exception as exc:                      # a broken deployment hook
-                log.error("❌ Anchor step failed at round %d: %s", global_step + 1, exc)
-                anchored = False
-        else:
-            anchored = False
-        with stats_lock: global_step += 1
-        if CROWDGPT_AGG_MODE == "online":
-            # Credit round weight only once validation and the norm guard both pass.
-            _ROUND_WEIGHT["applied"] += applied_pw
-        save_global_state()
-        _release_weight_snapshot()      # stale by construction; rebuilt on demand
+        if grad_buf is not None:
+            _drop_page_cache(OUTER_MOMENTUM_FILE)
+        gc.collect(); _trim_heap()
     if anchored:
         PUB.event("anchor_step", step=global_step, loss=_ANCHOR["lastLoss"],
                   every=every, rounds=_ANCHOR["rounds"])
@@ -7260,21 +7804,33 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
         else:
             cp_file = CHECKPOINT_DIR / f"model_step_{step}.bin"
             if not cp_file.exists(): raise HTTPException(404, "Not found")
+            if cp_file.stat().st_size != MODEL_SIZE * 4: raise HTTPException(400, "Size mismatch")
+            globals()["global_weights"] = None
+            _gt = globals().get("_gc_trim")
+            if callable(_gt): _gt()
             buf = np.fromfile(cp_file, dtype=np.float32)
             if len(buf) != MODEL_SIZE: raise HTTPException(400, "Size mismatch")
-            global_weights = torch.from_numpy(buf.copy())
+            global_weights = torch.from_numpy(buf); del buf
+            _dpc = globals().get("_drop_page_cache")
+            if callable(_dpc): _dpc(cp_file)
             cp_eng_file = CHECKPOINT_DIR / f"engram_step_{step}.bin"
-            if cp_eng_file.exists():
+            if cp_eng_file.exists() and cp_eng_file.stat().st_size == ENG_PARAMS * 4:
+                globals()["global_engram_weights"] = None
+                if callable(_gt): _gt()
                 buf_eng = np.fromfile(cp_eng_file, dtype=np.float32)
-                if len(buf_eng) == ENG_PARAMS: global_engram_weights = torch.from_numpy(buf_eng.copy())
+                if len(buf_eng) == ENG_PARAMS:
+                    global_engram_weights = torch.from_numpy(buf_eng)
+                    if callable(_dpc): _dpc(cp_eng_file)
+                del buf_eng
             global_step = step
         _OUTER.update(grad=None, rounds=0)  # momentum from the replaced weights would push the reloaded ones
-        try:
-            if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
-            _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
-            if _om_meta.exists(): _om_meta.unlink()
-        except Exception as e:
-            log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on reload: {e}")
+        if "OUTER_MOMENTUM_FILE" in globals():
+            try:
+                if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
+                _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
+                if _om_meta.exists(): _om_meta.unlink()
+            except Exception as e:
+                log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on reload: {e}")
         loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
         save_latest_checkpoint()
     sync_huggingface_state(); update_and_save_status(push_hf=True)
@@ -8033,6 +8589,12 @@ async def startup():
         for f in WORK_TMP.iterdir():
             if f.is_file(): f.unlink(missing_ok=True)
         log.info("🧹 Cleared old work_tmp files")
+    except Exception: pass
+    try:
+        if SNAPSHOT_DIR.exists():
+            for f in SNAPSHOT_DIR.iterdir():
+                if f.is_file(): f.unlink(missing_ok=True)
+            log.info("🧹 Cleared old bf16 snapshot files")
     except Exception: pass
     sync_huggingface_state(); update_and_save_status(push_hf=True)
     log.info("=" * 60)
