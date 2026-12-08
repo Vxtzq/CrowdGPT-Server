@@ -275,7 +275,7 @@ print(f"🌐 Container local IP: {local_ip}")
 print(f"🌐 Listening on: 0.0.0.0:{PORT}")
 print("=" * 60)
 
-HF_TOKEN = "
+HF_TOKEN = ""
 HF_REPO_ID = "Vxtzq/Crowd-v1.6"
 DATASET_REPO_ID = "Vxtzq/CrowdGPT"
 HF_UPLOAD_INTERVAL_HOURS = 2
