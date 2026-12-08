@@ -275,7 +275,7 @@ print(f"🌐 Container local IP: {local_ip}")
 print(f"🌐 Listening on: 0.0.0.0:{PORT}")
 print("=" * 60)
 
-HF_TOKEN = ""
+HF_TOKEN = "
 HF_REPO_ID = "Vxtzq/Crowd-v1.6"
 DATASET_REPO_ID = "Vxtzq/CrowdGPT"
 HF_UPLOAD_INTERVAL_HOURS = 2
@@ -304,7 +304,7 @@ CROWDGPT_AGG_MODE = "online"
 # deployed together (an outdated outer_step.py without `decay` previously raised KeyError).
 # 0.7 (~2.7x steady-state Nesterov gain, ~140M-token horizon at 50M/step) avoids the valley-wall
 # oscillation and logit-std inflation observed with 0.9 (~6.7x gain, ~475M horizon) on steps 379..598.
-CROWDGPT_OUTER_MOMENTUM = 0.7
+CROWDGPT_OUTER_MOMENTUM = 0.85
 
 # Fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online mode
 # (default 50M tokens = ~400 true DiLoCo outer steps per 20B tokens, using server-assigned
