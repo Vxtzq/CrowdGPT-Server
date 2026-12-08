@@ -251,22 +251,97 @@ def streaming_pairwise_sq_l2(dfs, max_ram_bytes=None):
     dist = torch.zeros((n, n), dtype=torch.float64)
     sq = torch.zeros(n, dtype=torch.float64)
     bad = [False] * n
-    vecs = []
-    for i, df in enumerate(dfs):
-        try:
-            v = _read_base(df)
-            if not bool(torch.isfinite(v).all()):
+    if n == 0:
+        return dist, bad, sq
+    model_size = int(dfs[0].model_size)
+    # Stream dense/mixed comparisons in 4M-param chunks (~16 MB fp32 per peer) instead
+    # of materialising all n full 2.63 GB float32 vectors in RAM simultaneously.
+    chunk_params = 4_000_000
+    fds = [None] * n
+    sparse_vecs = [None] * n
+    try:
+        for i, df in enumerate(dfs):
+            try:
+                if getattr(df, "base_codec", "dense") == "sparse":
+                    idx, vals = load_sparse_vec(df)
+                    if not bool(torch.isfinite(vals).all()):
+                        bad[i] = True
+                    else:
+                        sparse_vecs[i] = (idx, vals)
+                else:
+                    f = open(df.path, "rb")
+                    f.seek(df.base_offset)
+                    fds[i] = f
+            except Exception:
                 bad[i] = True
-                v = torch.zeros(df.model_size, dtype=torch.float32)
-            vecs.append(v)
-            sq[i] = torch.sum(v * v).item()
-        except Exception:
-            bad[i] = True
-            vecs.append(torch.zeros(df.model_size, dtype=torch.float32))
+        for off in range(0, model_size, chunk_params):
+            cnt = min(chunk_params, model_size - off)
+            end = off + cnt
+            nbytes = cnt * 2
+            chunks = [None] * n
+            for i in range(n):
+                if bad[i]:
+                    continue
+                if sparse_vecs[i] is not None:
+                    idx, vals = sparse_vecs[i]
+                    c = torch.zeros(cnt, dtype=torch.float32)
+                    lo = int(torch.searchsorted(idx, off, right=False).item())
+                    hi = int(torch.searchsorted(idx, end, right=False).item())
+                    if hi > lo:
+                        c.index_add_(0, idx[lo:hi] - off, vals[lo:hi])
+                    chunks[i] = c
+                    sq[i] += float(torch.sum(c.double() ** 2).item())
+                    continue
+                f = fds[i]
+                if f is None:
+                    continue
+                try:
+                    raw = f.read(nbytes)
+                    if len(raw) < nbytes:
+                        bad[i] = True
+                        continue
+                    c = torch.frombuffer(bytearray(raw), dtype=torch.uint16).view(torch.bfloat16).to(torch.float32)
+                    if not bool(torch.isfinite(c).all()):
+                        bad[i] = True
+                        continue
+                    chunks[i] = c
+                    sq[i] += float(torch.sum(c.double() ** 2).item())
+                except Exception:
+                    bad[i] = True
+            for i in range(n):
+                ci = chunks[i]
+                if ci is None:
+                    continue
+                for j in range(i + 1, n):
+                    cj = chunks[j]
+                    if cj is None:
+                        continue
+                    diff = (ci - cj).double()
+                    d = float(torch.sum(diff * diff).item())
+                    dist[i, j] += d
+                    dist[j, i] += d
+            del chunks
+    finally:
+        sparse_vecs.clear()
+        for f in fds:
+            if f is not None:
+                try:
+                    f.close()
+                except Exception:
+                    pass
+    # Match legacy semantics: any bad/corrupt peer is treated as a zero vector
+    # (sq[i] == 0 and dist[i, j] == sq[j] for every healthy peer j).
     for i in range(n):
-        for j in range(i + 1, n):
-            d = torch.sum((vecs[i] - vecs[j]) ** 2).item()
-            dist[i, j] = dist[j, i] = d
+        if bad[i]:
+            sq[i] = 0.0
+    for i in range(n):
+        if bad[i]:
+            for j in range(n):
+                if i == j:
+                    dist[i, j] = 0.0
+                else:
+                    val = 0.0 if bad[j] else float(sq[j].item())
+                    dist[i, j] = dist[j, i] = val
     return dist, bad, sq
 
 def stream_add_base_delta(weights, df, scale):
