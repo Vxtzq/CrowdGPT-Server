@@ -385,7 +385,11 @@ CROWDGPT_GATE_FALLBACK = "legacy"
 # A client whose own env sets CROWDGPT_DELTA_CODEC keeps its value; "off" makes the fleet ship
 # dense again.
 CLIENT_CODEC = "sparse"
-CLIENT_SPARSE_FRAC = 0.03125
+try:
+    _sf_env = float(os.getenv("CROWDGPT_SPARSE_FRAC", "0.03125"))
+    CLIENT_SPARSE_FRAC = _sf_env if (math.isfinite(_sf_env) and 0.0 < _sf_env <= 1.0) else 0.03125
+except Exception:
+    CLIENT_SPARSE_FRAC = 0.03125
 
 # What the coordinator does with a delta that arrives DENSE while it is asking for sparse.
 #
@@ -397,8 +401,21 @@ CLIENT_SPARSE_FRAC = 0.03125
 #   "deprecated" accept it, aggregate it exactly like any other delta, and mark it deprecated:
 #                recorded in the delta metadata, counted, published, logged. The peer's work
 #                counts and the upgrade stays a nudge instead of a veto.
-DENSE_DELTA_POLICY = "deprecated"
+DENSE_DELTA_POLICY = (os.getenv("CROWDGPT_DENSE_DELTA_POLICY", "deprecated") or "deprecated").strip().lower()
 if DENSE_DELTA_POLICY not in ("reject", "deprecated"): DENSE_DELTA_POLICY = "deprecated"
+
+# Engram delta tail wire codec:
+#   "q4"    4-bit per-128-block symmetric [-7, +7] with fp16 block scales (~792 B/row at d=1536,
+#           3.88x smaller raw / ~2.2-3.8x smaller gzipped than bf16, cos ~0.994).
+#   "bf16"  raw bfloat16 rows (3072 B/row, legacy format).
+# Announced in `/fl/task` as `crossCheck.targetEngramCodec`. Clients <= 4.23 ignore it and keep
+# sending bf16. With ENGRAM_CODEC_POLICY="prefer" (default) both q4 and bf16 are accepted so
+# rolling upgrades never break; switch CROWDGPT_ENGRAM_CODEC_POLICY=reject once the fleet updates
+# to refuse legacy bf16 engram senders with HTTP 426 (which triggers client auto-update).
+CLIENT_ENGRAM_CODEC = (os.getenv("CROWDGPT_ENGRAM_CODEC", "q4") or "q4").strip().lower()
+if CLIENT_ENGRAM_CODEC not in ("q4", "bf16"): CLIENT_ENGRAM_CODEC = "q4"
+ENGRAM_CODEC_POLICY = (os.getenv("CROWDGPT_ENGRAM_CODEC_POLICY", "prefer") or "prefer").strip().lower()
+if ENGRAM_CODEC_POLICY not in ("prefer", "reject"): ENGRAM_CODEC_POLICY = "prefer"
 
 # ============ MODEL ============
 MODEL_CONFIG = {
@@ -930,6 +947,99 @@ def _write_engram_tail(out_f, engram_indices, engram_values, scale: float = 1.0)
 
 _ENGRAM_IO_ROWS = 4096      # 4096 * 1536 * 4 B = 25 MB fp32 working set
 _ENGRAM_BAND_BUCKETS = 8192 # 8192 * 1536 * 4 B = 50 MB fp32 band accumulator
+ENGRAM_Q4_BLOCK = 128       # per-block symmetric 4-bit quantization group size
+ENGRAM_Q4_LEVELS = 7        # signed levels in [-7, +7], stored as nibble (q + 8) in [1, 15]
+
+
+def _engram_q4_row_bytes(dim: int) -> int:
+    """Wire size in bytes of one row-major q4 engram row of width ``dim``."""
+    if dim <= 0:
+        raise ValueError(f"Invalid engram dim: {dim}")
+    n_blocks = (dim + ENGRAM_Q4_BLOCK - 1) // ENGRAM_Q4_BLOCK
+    packed_bytes = (dim + 1) // 2
+    return n_blocks * 2 + packed_bytes
+
+
+def _encode_engram_q4_rows(rows_f32: torch.Tensor) -> bytes:
+    """Encode ``(n_rows, dim)`` float32 engram deltas into row-major q4 bytes.
+
+    Each row is ``n_blocks`` little-endian float16 scales followed by ``(dim + 1) // 2``
+    packed uint8 nibble bytes (low nibble = even column, high nibble = odd column,
+    ``nibble = q + 8`` for ``q in [-7, +7]``). Row-major layout lets the coordinator
+    stream-decode bounded ``_ENGRAM_IO_ROWS`` chunks directly to disk.
+    """
+    t = rows_f32 if isinstance(rows_f32, torch.Tensor) else torch.as_tensor(rows_f32)
+    if t.ndim != 2:
+        raise ValueError(f"Expected 2D tensor, got shape {tuple(t.shape)}")
+    n_rows, dim = int(t.shape[0]), int(t.shape[1])
+    row_bytes = _engram_q4_row_bytes(dim)
+    if n_rows == 0:
+        return b""
+    n_blocks = (dim + ENGRAM_Q4_BLOCK - 1) // ENGRAM_Q4_BLOCK
+    pad_dim = n_blocks * ENGRAM_Q4_BLOCK
+    out = np.empty((n_rows, row_bytes), dtype=np.uint8)
+    for start in range(0, n_rows, _ENGRAM_IO_ROWS):
+        end = min(n_rows, start + _ENGRAM_IO_ROWS)
+        blk = t[start:end].detach().to(device="cpu", dtype=torch.float32)
+        m = end - start
+        if pad_dim > dim:
+            padded = torch.zeros((m, pad_dim), dtype=torch.float32)
+            padded[:, :dim] = blk
+        else:
+            padded = blk
+        grouped = padded.view(m, n_blocks, ENGRAM_Q4_BLOCK)
+        max_abs = grouped.abs().amax(dim=2)
+        scales_f16 = (max_abs / float(ENGRAM_Q4_LEVELS)).clamp(max=65504.0).to(torch.float16)
+        scales_eff = scales_f16.float()
+        inv = torch.where(scales_eff > 0.0, 1.0 / scales_eff.clamp_min(1e-30), torch.zeros_like(scales_eff))
+        if dim == pad_dim:
+            q = torch.round(grouped * inv.unsqueeze(2)).clamp(-ENGRAM_Q4_LEVELS, ENGRAM_Q4_LEVELS).view(m, dim)
+        else:
+            inv_col = inv.repeat_interleave(ENGRAM_Q4_BLOCK, dim=1)[:, :dim]
+            q = torch.round(blk * inv_col).clamp(-ENGRAM_Q4_LEVELS, ENGRAM_Q4_LEVELS)
+        u = (q.to(torch.int16) + 8).to(torch.uint8)
+        if dim % 2 == 1:
+            u_pad = torch.full((m, dim + 1), 8, dtype=torch.uint8)
+            u_pad[:, :dim] = u
+            u = u_pad
+        packed = (u[:, 0::2] | (u[:, 1::2] << 4)).numpy()
+        scale_bytes = scales_f16.numpy().astype("<f2", copy=False).view(np.uint8).reshape(m, n_blocks * 2)
+        out[start:end, :n_blocks * 2] = scale_bytes
+        out[start:end, n_blocks * 2:] = packed
+    return out.tobytes()
+
+
+def _decode_engram_q4_rows(raw_bytes, n_rows: int, dim: int) -> torch.Tensor:
+    """Decode ``n_rows`` row-major q4 engram rows of width ``dim`` into float32."""
+    if n_rows < 0:
+        raise ValueError(f"Invalid n_rows: {n_rows}")
+    row_bytes = _engram_q4_row_bytes(dim)
+    if n_rows == 0:
+        if len(raw_bytes) != 0:
+            raise ValueError(f"Expected 0 bytes for 0 rows, got {len(raw_bytes)}")
+        return torch.empty((0, dim), dtype=torch.float32)
+    expected = n_rows * row_bytes
+    if len(raw_bytes) != expected:
+        raise ValueError(f"Expected {expected} q4 bytes for {n_rows}x{dim}, got {len(raw_bytes)}")
+    n_blocks = (dim + ENGRAM_Q4_BLOCK - 1) // ENGRAM_Q4_BLOCK
+    packed_bytes = (dim + 1) // 2
+    scale_len = n_blocks * 2
+    mat = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(n_rows, row_bytes)
+    scales_np = np.ascontiguousarray(mat[:, :scale_len]).view("<f2").astype(np.float32)
+    if bool((scales_np < 0.0).any()):
+        raise ValueError("Negative q4 engram block scale")
+    packed = torch.from_numpy(np.array(mat[:, scale_len:], dtype=np.uint8, copy=True))
+    low = (packed & 0x0F).to(torch.int16) - 8
+    high = ((packed >> 4) & 0x0F).to(torch.int16) - 8
+    q = torch.stack((low, high), dim=2).reshape(n_rows, packed_bytes * 2)[:, :dim].clamp_(
+        -ENGRAM_Q4_LEVELS, ENGRAM_Q4_LEVELS
+    ).float()
+    scales_t = torch.from_numpy(scales_np)
+    if dim % ENGRAM_Q4_BLOCK == 0:
+        q.view(n_rows, n_blocks, ENGRAM_Q4_BLOCK).mul_(scales_t.unsqueeze(2))
+    else:
+        q.mul_(scales_t.repeat_interleave(ENGRAM_Q4_BLOCK, dim=1)[:, :dim])
+    return q
 
 
 def _write_engram_tail_from_file(out_f, engram_indices, val_path: Optional[str], dim: int, scale: float = 1.0) -> None:
@@ -2484,8 +2594,18 @@ def _vtuple(v) -> tuple:
     try: return tuple(int(x) for x in str(v).strip().split("-")[0].split(".")[:4])
     except Exception: return ()
 def _load_min_client_version() -> str:
-    try: return str(json.loads(MIN_CLIENT_VERSION_FILE.read_text()).get("min", "")) if MIN_CLIENT_VERSION_FILE.exists() else ""
-    except Exception: return ""
+    file_v = ""
+    try:
+        if MIN_CLIENT_VERSION_FILE.exists():
+            file_v = str(json.loads(MIN_CLIENT_VERSION_FILE.read_text()).get("min", "")).strip()
+    except Exception:
+        file_v = ""
+    env_v = str(os.getenv("CROWDGPT_MIN_CLIENT_VERSION", "") or "").strip()
+    fv = _vtuple(file_v) if file_v else ()
+    ev = _vtuple(env_v) if env_v else ()
+    if ev and (not fv or ev >= fv):
+        return env_v
+    return file_v if fv else ""
 def _set_min_client_version(v: str) -> None:
     global _min_client_version
     _min_client_version = v
@@ -2588,6 +2708,70 @@ def _delta_codec_gate(request: Request):
         "requires": {"deltaCodec": "sparse", "sparseFrac": CLIENT_SPARSE_FRAC}}).encode(),
         status_code=426, media_type="application/json",
         headers={"X-Status": "update", "X-Required-Codec": "sparse"})
+
+# ============ ENGRAM CODEC GATE ============
+_ENGRAM_LIARS: Dict[str, float] = {}
+_ENGRAM_LIAR_TTL_S = 6 * 3600
+_ENGRAM_LIARS_LOCK = threading.Lock()
+
+
+def _mark_engram_liar(client_key: str) -> bool:
+    """Record a peer that advertised q4 engram support but uploaded bf16."""
+    now = time.time()
+    with _ENGRAM_LIARS_LOCK:
+        if len(_ENGRAM_LIARS) > 512:
+            for k in [k for k, t in _ENGRAM_LIARS.items() if now - t >= _ENGRAM_LIAR_TTL_S]:
+                _ENGRAM_LIARS.pop(k, None)
+        new = client_key not in _ENGRAM_LIARS
+        _ENGRAM_LIARS[client_key] = now
+    return new
+
+
+def _engram_liar_age(client_key: str) -> Optional[float]:
+    with _ENGRAM_LIARS_LOCK:
+        t = _ENGRAM_LIARS.get(client_key)
+    return None if t is None else time.time() - t
+
+
+def _engram_codec_gate(request: Request):
+    """Refuse engram-active clients that cannot ship q4 when ENGRAM_CODEC_POLICY == 'reject'.
+
+    Under the default 'prefer' policy nothing is refused here so rolling upgrades stay seamless:
+    updated clients (4.24+) see targetEngramCodec='q4' and ship q4, while older clients keep
+    shipping bf16 until the operator flips CROWDGPT_ENGRAM_CODEC_POLICY=reject (or bumps
+    min_client_version).
+    """
+    if CLIENT_ENGRAM_CODEC != "q4" or ENGRAM_CODEC_POLICY != "reject":
+        return None
+    if str(request.headers.get("X-Client-Engram", "1")).strip() == "0":
+        return None
+    try: client_key = get_client_key(request)
+    except Exception: client_key = ""
+    lied_at = _engram_liar_age(client_key) if client_key else None
+    if lied_at is not None and lied_at < _ENGRAM_LIAR_TTL_S:
+        log.info(f"🚫 refusing {client_key}: advertises q4 engram codec but uploaded bf16 "
+                 f"{int(lied_at / 60)} min ago")
+        return Response(content=json.dumps({
+            "status": "update_required",
+            "reason": "engram_codec_header_lies",
+            "detail": ("Your client advertises X-Client-Engram-Codec: q4 but uploaded a bf16 "
+                       "engram delta. Reinstall client.py from the latest release."),
+            "requires": {"engramCodec": "q4"}}).encode(),
+            status_code=426, media_type="application/json",
+            headers={"X-Status": "update", "X-Required-Engram-Codec": "q4"})
+    got = str(request.headers.get("X-Client-Engram-Codec") or "").strip().lower()
+    if got == "q4":
+        return None
+    log.info(f"🚫 refusing {client_key or 'a client'} without q4 engram support "
+             f"(X-Client-Engram-Codec={got or 'absent'})")
+    return Response(content=json.dumps({
+        "status": "update_required",
+        "reason": "engram_q4_required",
+        "detail": ("This deployment requires 4-bit quantized engram deltas (q4): update client.py, "
+                   "which then sends X-Client-Engram-Codec: q4."),
+        "requires": {"engramCodec": "q4"}}).encode(),
+        status_code=426, media_type="application/json",
+        headers={"X-Status": "update", "X-Required-Engram-Codec": "q4"})
 
 # ============ SUBNET HELPERS ============
 def get_subnet(ip: str) -> str:
@@ -3546,6 +3730,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             # without a per-machine env var. The server accepts both encodings either way.
             "targetDeltaCodec": CLIENT_CODEC,
             "targetSparseFrac": CLIENT_SPARSE_FRAC,
+            "targetEngramCodec": CLIENT_ENGRAM_CODEC,
             "harmonizeMode": "strict" if CROSS_CHECK["TARGET_BATCH_SIZE"] > 0 else "per_client_bs",
             "instruction": ("Train on the assigned shard with EXACTLY: "
                 "seed=targetSeed, micro_steps=targetLocalSteps, "
@@ -5293,6 +5478,11 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 for k in ("taskId", "weightFormat", "hasEngram", "engramSparseCount"):
                     if k in init_meta and body.get(k) != init_meta.get(k):
                         raise HTTPException(status_code=400, detail=f"Init mismatch: {k}")
+                if "engramCodec" in init_meta:
+                    _init_ec = str(init_meta.get("engramCodec") or "bf16").strip().lower()
+                    _body_ec = str(body.get("engramCodec") or "bf16").strip().lower()
+                    if _body_ec != _init_ec:
+                        raise HTTPException(status_code=400, detail="Init mismatch: engramCodec")
             _q = _check_submission_quota(client_key, client_ip)
             if _q:
                 log.warning(f"🚫 {client_key} over quota ({_q}); delta discarded")
@@ -5305,6 +5495,21 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             except Exception: engram_sparse_count = 0
             if engram_sparse_count < 0 or engram_sparse_count > ENG_NUM_BUCKETS:
                 raise HTTPException(status_code=400, detail="Invalid engramSparseCount")
+            engram_codec = str(body.get("engramCodec") or "bf16").strip().lower()
+            if engram_codec not in ("bf16", "q4"):
+                raise HTTPException(status_code=400, detail=f"Unsupported engram codec: {engram_codec}")
+            if (has_engram and engram_sparse_count > 0
+                    and CLIENT_ENGRAM_CODEC == "q4" and engram_codec != "q4"
+                    and ENGRAM_CODEC_POLICY == "reject"):
+                log.warning(f"🚫 {client_key}: bf16 engram delta refused (this deployment requires q4)")
+                if _mark_engram_liar(client_key):
+                    PUB.event("engram_bf16_refused", user=PUB.who(client_key),
+                              note="uploaded bf16 engram under ENGRAM_CODEC_POLICY=reject")
+                raise HTTPException(status_code=426, detail={
+                    "status": "update_required",
+                    "reason": "engram_q4_required",
+                    "detail": "bf16 engram deltas are refused: update client.py (engramCodec=q4)",
+                    "requires": {"engramCodec": "q4"}})
             bpp = _bytes_per_param(fmt)
             delta_codec = str(body.get("deltaCodec") or "off")
             base_codec = str(body.get("baseCodec") or "dense")
@@ -5436,23 +5641,35 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 clipped_rows = 0
                 done_rows = 0
                 with open(temp_engram_path, "wb") as eng_out:
+                    q4_row_bytes = _engram_q4_row_bytes(dim) if engram_codec == "q4" else 0
                     while done_rows < engram_sparse_count:
                         take = min(_ENGRAM_IO_ROWS, engram_sparse_count - done_rows)
-                        chunk_len = take * dim * bpp
-                        val_bytes = read_exact(dec_f, chunk_len)
-                        if len(val_bytes) < chunk_len:
-                            raise HTTPException(status_code=400, detail="Incomplete engram payload")
-                        val_buf = bytearray(val_bytes)
-                        del val_bytes
-                        if fmt == "fp16":
-                            ev32 = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.float16).reshape(take, dim).float()
-                        elif fmt == "fp32":
-                            ev32 = torch.frombuffer(val_buf, dtype=torch.float32).reshape(take, dim).clone()
-                        elif fmt == "fp8":
-                            ev32 = torch.frombuffer(val_buf, dtype=torch.uint8).view(torch.float8_e4m3fn).reshape(take, dim).float()
+                        if engram_codec == "q4":
+                            chunk_len = take * q4_row_bytes
+                            val_bytes = read_exact(dec_f, chunk_len)
+                            if len(val_bytes) < chunk_len:
+                                raise HTTPException(status_code=400, detail="Incomplete engram payload")
+                            try:
+                                ev32 = _decode_engram_q4_rows(val_bytes, take, dim)
+                            except ValueError as e:
+                                raise HTTPException(status_code=400, detail=f"Invalid engram q4 payload: {e}")
+                            del val_bytes
                         else:
-                            ev32 = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.bfloat16).reshape(take, dim).float()
-                        del val_buf
+                            chunk_len = take * dim * bpp
+                            val_bytes = read_exact(dec_f, chunk_len)
+                            if len(val_bytes) < chunk_len:
+                                raise HTTPException(status_code=400, detail="Incomplete engram payload")
+                            val_buf = bytearray(val_bytes)
+                            del val_bytes
+                            if fmt == "fp16":
+                                ev32 = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.float16).reshape(take, dim).float()
+                            elif fmt == "fp32":
+                                ev32 = torch.frombuffer(val_buf, dtype=torch.float32).reshape(take, dim).clone()
+                            elif fmt == "fp8":
+                                ev32 = torch.frombuffer(val_buf, dtype=torch.uint8).view(torch.float8_e4m3fn).reshape(take, dim).float()
+                            else:
+                                ev32 = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.bfloat16).reshape(take, dim).float()
+                            del val_buf
                         if not bool(torch.isfinite(ev32).all()):
                             ban_subnet(client_ip, "NaN/Inf engram delta")
                             raise HTTPException(status_code=400, detail="Invalid engram delta (NaN/Inf)")
@@ -5614,6 +5831,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 # `baseCodec` is set below by the sparse writer when the strip succeeded.
                 **({"deprecated": "dense", "submittedNorm": round(submitted_norm, 4)}
                    if dense_deprecated else {}),
+                **({"engramCodec": engram_codec} if (has_engram and engram_sparse_count > 0) else {}),
             }
             if sparse_block is not None:
                 # The header is fully known at this point (norm, tokens, steps), so a sparse
@@ -6938,6 +7156,8 @@ def get_round_status(request: Request):
         "force_end_at": round_state.get("force_end_at"),
         "hfDirectDownloads": bool(_build_hf_weights_metadata("bf16")),
         "requiredDeltaCodec": CLIENT_CODEC, "sparseFrac": CLIENT_SPARSE_FRAC,
+        "engramCodec": CLIENT_ENGRAM_CODEC, "engramCodecPolicy": ENGRAM_CODEC_POLICY,
+        "minClientVersion": _min_client_version or None,
         "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
         "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
@@ -6954,6 +7174,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     if _gate is not None: return _gate
     _codec_gate = _delta_codec_gate(request)
     if _codec_gate is not None: return _codec_gate
+    _engram_gate = _engram_codec_gate(request)
+    if _engram_gate is not None: return _engram_gate
     client_ip = get_client_ip(request)
     client_key = get_client_key(request)
     _capture_client_key(client_key, request)
@@ -6981,6 +7203,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
                             request.headers.get("X-Client-Backend") or "")),
         "client_ip": client_ip,             # ← NEW: used by same-actor pool check
         "engram": request.headers.get("X-Client-Engram", "1") != "0",
+        "engram_codec": (request.headers.get("X-Client-Engram-Codec") or "bf16").strip().lower(),
         "compiled": _parse_bool_header(request.headers.get("X-Client-Compiled")),
         "supports_target_lr": _parse_bool_header(request.headers.get("X-Client-Target-Lr")) is True,
         "supports_target_warmup": _parse_bool_header(request.headers.get("X-Client-Target-Warmup")) is True,
@@ -7178,6 +7401,17 @@ def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
     if fmt not in ("bf16", "fp16", "fp8", "fp32"): raise HTTPException(400, f"Unsupported format: {fmt}")
     has_engram = bool(data.get("hasEngram", False))
     if engram_sparse_count < 0 or engram_sparse_count > ENG_NUM_BUCKETS: raise HTTPException(400, "Invalid engramSparseCount")
+    engram_codec = str(data.get("engramCodec") or "bf16").strip().lower()
+    if engram_codec not in ("bf16", "q4"):
+        raise HTTPException(400, f"Unsupported engram codec: {engram_codec}")
+    if (has_engram and engram_sparse_count > 0
+            and CLIENT_ENGRAM_CODEC == "q4" and engram_codec != "q4"
+            and ENGRAM_CODEC_POLICY == "reject"):
+        raise HTTPException(status_code=426, detail={
+            "status": "update_required",
+            "reason": "engram_q4_required",
+            "detail": "bf16 engram deltas are refused: update client.py (engramCodec=q4)",
+            "requires": {"engramCodec": "q4"}})
     _check_upload_admission(total_bytes)
     auth_user = get_current_user(request)
     upload_id = uuid.uuid4().hex
@@ -7185,7 +7419,7 @@ def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
     up_dir.mkdir(parents=True, exist_ok=True)
     meta = {"taskId": task_id, "totalBytes": total_bytes, "chunkSize": chunk_size, "chunks": chunks,
         "checksum": checksum, "weightFormat": fmt, "hasEngram": has_engram,
-        "engramSparseCount": engram_sparse_count, "loss": data.get("loss"),
+        "engramSparseCount": engram_sparse_count, "engramCodec": engram_codec, "loss": data.get("loss"),
         "localSteps": data.get("localSteps"), "tokensProcessed": data.get("tokensProcessed"),
         "optimizerSteps": data.get("optimizerSteps"), "accum": data.get("accum"),
         "loraRank": data.get("loraRank"), "isDelta": data.get("isDelta", True),
@@ -8604,7 +8838,8 @@ async def startup():
              f"pos={data_position['permutationPos']}/{len(data_position['permutation'])}")
     log.info(f"📦 Dataset: {dataset_info['totalChunks']} chunks")
     log.info(f"🎚️ Delta codec: ask={CLIENT_CODEC} frac={CLIENT_SPARSE_FRAC}, "
-             f"dense={DENSE_DELTA_POLICY}")
+             f"dense={DENSE_DELTA_POLICY}, engram={CLIENT_ENGRAM_CODEC} ({ENGRAM_CODEC_POLICY}), "
+             f"min_client={_min_client_version or 'none'}")
     if CLIENT_CODEC == "sparse" and DENSE_DELTA_POLICY == "deprecated":
         log.warning(f"⚠️ Dense deltas are ACCEPTED (deprecated): one costs "
                     f"{MODEL_SIZE * 2 / 2**30:.2f} GB on disk, twice transiently. A peer's "
