@@ -1875,6 +1875,15 @@ MATCHMAKING = {
     # and mixed-hardware fleets don't deadlock for 30 min. Same-actor guard and mandatory
     # cross-check remain strictly enforced. 0 disables fallback.
     "FALLBACK_WAIT_S": _env_int("CROWDGPT_MATCH_FALLBACK_S", 90),
+    # When a duo is left with one useful member (the other went silent, handed its task back,
+    # or is too slow for POOL_COMPLETE_S), the empty seat is offered with the SAME task to
+    # another client instead of discarding the delta already delivered.  Unlike the old
+    # overflow seat this never grows the pool's target: it still closes at POOL_SIZE deltas.
+    "RESCUE_ENABLED":     os.getenv("CROWDGPT_POOL_RESCUE", "1") != "0",
+    # Round time a rescue seat needs to be worth opening, after ROUND_END_MARGIN_S.
+    "RESCUE_MIN_LEFT_S":  _env_int("CROWDGPT_RESCUE_MIN_LEFT_S", 15 * 60),
+    # Added to a candidate's projected training time for the weight download.
+    "RESCUE_DL_MARGIN_S": _env_int("CROWDGPT_RESCUE_DL_MARGIN_S", 300),
 }
 if MATCHMAKING["FALLBACK_WAIT_S"] < 0: MATCHMAKING["FALLBACK_WAIT_S"] = 0
 if MATCHMAKING["POOL_SIZE"] < 2: MATCHMAKING["POOL_SIZE"] = 2
@@ -3548,6 +3557,13 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                     # Unexpected status; treat as stale
                     client_pool_map.pop(client_key, None)
 
+        # A half-done pool's empty seat first: its partner's work is already paid for.
+        _rescue = globals().get("_take_rescue_seat")
+        if callable(_rescue) and not power:
+            rescued = _rescue(client_key, hw_sig, existing_solo)
+            if rescued is not None:
+                return rescued
+
         # Scan candidates, EXCLUDING our own solo pool
         candidates = []
         now_mm = time.time()
@@ -3726,6 +3742,10 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             "targetOptimizer": pool.get("target_optimizer") or CROSS_CHECK["TARGET_OPTIMIZER"],
             "targetLr": pool.get("target_lr") if pool.get("target_lr") is not None else LEGACY_CLIENT_LR,
             "targetWarmupSteps": int(pool.get("target_warmup_steps")) if pool.get("target_warmup_steps") is not None else 0,
+            # Seconds left until the coordinator stops waiting for this pool (relative, so the
+            # client's clock does not matter).  A client that can't make it can hand the task
+            # back with POST /fl/task/release.
+            "deadlineInS": int(max(0.0, _pool_deadline(pool, time.time()) - time.time())),
             # The transfer cut, decided by the coordinator: every client gets the same codec
             # without a per-machine env var. The server accepts both encodings either way.
             "targetDeltaCodec": CLIENT_CODEC,
@@ -4025,6 +4045,13 @@ def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional
 def _maybe_complete_pool(pool: dict) -> bool:
     if pool["status"] != "training": return False
     n = len(pool["deltas"])
+    rescue = pool.get("rescue")
+    if rescue:
+        # The member list no longer says how many deltas to wait for: it can be one short
+        # (seat still open) or one long (the slow member races the rescuer).
+        if n >= MATCHMAKING["POOL_SIZE"] or (n >= 1 and time.time() > rescue["deadline"]):
+            pool["status"] = "completing"; return True
+        return False
     age = time.time() - pool.get("activated_at", time.time())
     timed_out = age > MATCHMAKING["POOL_COMPLETE_S"]
     if n >= len(pool["clients"]):
@@ -4032,6 +4059,135 @@ def _maybe_complete_pool(pool: dict) -> bool:
     if timed_out and n >= 1:
         pool["status"] = "completing"; return True
     return False
+
+def _rescue_deadline(pool: dict, now: float) -> Optional[float]:
+    """When a rescue seat opened now would have to be done, or None if this pool can't have one."""
+    if not MATCHMAKING.get("RESCUE_ENABLED", False): return None
+    if pool.get("power") or "rescue" in pool: return None
+    # Pools reloaded after a restart have no base_step (only _activate_pool sets it): they keep
+    # the old rule, so a pool that already had its rescue can't get a second one.
+    base = pool.get("base_step")
+    if base is None or global_step - int(base) > CROWDGPT_MAX_STALE_STEPS // 2: return None
+    left = _round_time_left_s() - ROUND_END_MARGIN_S
+    if left < MATCHMAKING.get("RESCUE_MIN_LEFT_S", 15 * 60): return None
+    return min(now + MATCHMAKING["POOL_COMPLETE_S"], now + left)
+
+def _open_rescue_seat(pool: dict, reason: str, now: float) -> bool:
+    """Offer the pool's empty seat, with the same task, to another client (once per pool)."""
+    deadline = _rescue_deadline(pool, now)
+    if deadline is None: return False
+    pool["rescue"] = {"reason": reason, "opened_at": now, "deadline": deadline,
+                      "open": True, "by": None, "taken_at": None}
+    PUB.event("pool_rescue", pool=pool["pool_id"], state="opened", reason=reason)
+    log.info(f"🛟 Pool {pool['pool_id']}: rescue seat open ({reason}), "
+             f"{(deadline - now) / 60:.0f} min to deliver, {len(pool['deltas'])} delta(s) in")
+    return True
+
+def _after_member_left(pool: dict, reason: str, now: float) -> bool:
+    """A training pool just lost members (they are already out of pool["clients"]).
+    Opens the rescue seat when it can; True when the pool should be completed right away."""
+    if (pool["clients"] and len(pool["clients"]) < MATCHMAKING["POOL_SIZE"]
+            and _open_rescue_seat(pool, reason, now)):
+        return False
+    if (pool.get("rescue") or {}).get("open"):
+        return False   # a taker can still come before the rescue deadline
+    n = len(pool["deltas"])
+    if n >= 1 and n >= len(pool["clients"]):
+        pool["status"] = "completing"; return True
+    return False
+
+def _pool_deadline(pool: dict, now: float) -> float:
+    """When the coordinator stops waiting for this pool's deltas (epoch seconds)."""
+    rescue = pool.get("rescue")
+    if rescue: return float(rescue["deadline"])
+    return min(float(pool.get("activated_at", now)) + MATCHMAKING["POOL_COMPLETE_S"],
+               now + _round_time_left_s())
+
+def _release_task(task_id: str, client_key: str, now: float) -> Tuple[str, Optional[dict]]:
+    """A member gives its task back.  Returns ("released" | "not_member" | "already_submitted",
+    the pool to complete now or None)."""
+    meta = db["tasks"].get(task_id)
+    if not meta or meta.get("round") != round_state["current_round"]: return "not_member", None
+    with pool_lock:
+        pool = pools.get(meta.get("poolId"))
+        if not pool or pool["status"] != "training" or client_key not in pool["clients"]:
+            return "not_member", None
+        if client_key in pool["deltas"]: return "already_submitted", None
+        pid = pool["pool_id"]
+        pool["clients"].remove(client_key)
+        pool.setdefault("left", []).append(client_key)
+        if client_pool_map.get(client_key) == pid: client_pool_map.pop(client_key, None)
+        if ORCH is not None:
+            try: ORCH.scheduling.leave_pool(pid, client_key)
+            except Exception as e: log.warning(f"⚠️ pool leave persist failed: {e}")
+        log.info(f"↩️ {client_key}: handed task {task_id} back, leaving pool {pid} "
+                 f"({len(pool['deltas'])} delta(s) in, {len(pool['clients'])} member(s) left)")
+        if not pool["clients"] and not pool["deltas"]:
+            pools.pop(pid, None)
+            _persist_pool_removed(pid)
+            return "released", None
+        return "released", (pool if _after_member_left(pool, "released", now) else None)
+
+def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) -> bool:
+    """True if client_key can take this pool's open rescue seat and still deliver in time."""
+    rescue = pool.get("rescue") or {}
+    if pool.get("status") != "training" or not rescue.get("open"): return False
+    if pool.get("round") != round_state["current_round"]: return False
+    if not pool["clients"]: return False
+    if client_key in pool.get("left", ()) or client_key in pool["clients"]: return False
+    if now >= rescue["deadline"]: return False
+    # The base can move on while the seat waits; the joiner trains from the current snapshot.
+    base = pool.get("base_step")
+    if base is None or global_step - int(base) > CROWDGPT_MAX_STALE_STEPS // 2: return False
+    # The task is already fixed: the joiner has to train it exactly as the members did.  An
+    # fp32 pool accepts any precision, and the optimizer is checked against the target below.
+    if not _pools_compatible(hw_sig, pool["hardware_sig"],
+                             allow_fallback=(pool.get("target_autocast") == "fp32")):
+        return False
+    can_fp32, can_8bit = _client_opt_caps(client_key)
+    target_opt = _norm_opt(pool.get("target_optimizer"))
+    if (target_opt == "adamw8bit" and not can_8bit) or (target_opt == "adamw_fp32" and not can_fp32):
+        return False
+    if _pool_contains_same_actor(pool, client_key): return False
+    hw = client_hardware.get(client_key) or {}
+    # The pool's LR schedule was negotiated with its members (_pool_target_lr/_warmup_steps): an
+    # older client that can't follow it would train a different schedule than its partner.
+    if int(pool.get("target_warmup_steps") or 0) > 0 and not hw.get("supports_target_warmup"):
+        return False
+    _lr = pool.get("target_lr")
+    if _lr is not None and abs(float(_lr) - LEGACY_CLIENT_LR) > 1e-12 and not hw.get("supports_target_lr"):
+        return False
+    tok_s = hw.get("tok_s")
+    if not tok_s: return False   # unmeasured: no way to tell whether it makes the deadline
+    bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
+    need_s = (int(pool.get("target_steps") or 0) * bs * MODEL_CONFIG["maxSeqLen"] / tok_s
+              + MATCHMAKING.get("RESCUE_DL_MARGIN_S", 300))
+    return need_s <= rescue["deadline"] - now
+
+def _take_rescue_seat(client_key: str, hw_sig: tuple, existing_solo: Optional[dict]) -> Optional[dict]:
+    """Give client_key the oldest open rescue seat it fits, or None.  Caller holds pool_lock."""
+    now = time.time()
+    seats = sorted((p for p in pools.values() if (p.get("rescue") or {}).get("open")),
+                   key=lambda p: p["rescue"]["opened_at"])
+    pool = next((p for p in seats if _rescue_seat_fits(p, client_key, hw_sig, now)), None)
+    if pool is None: return None
+    if existing_solo is not None and existing_solo is not pool:
+        try: existing_solo["clients"].remove(client_key)
+        except ValueError: pass
+        if not existing_solo["clients"]:
+            pools.pop(existing_solo["pool_id"], None)
+            _persist_pool_removed(existing_solo["pool_id"])
+    pool["clients"].append(client_key)
+    pool["last_activity"] = now
+    client_pool_map[client_key] = pool["pool_id"]
+    pool["rescue"].update(open=False, by=client_key, taken_at=now)
+    _persist_pool_join(pool, client_key)
+    _clear_waiting(client_key)
+    PUB.event("pool_rescue", pool=pool["pool_id"], state="taken", reason=pool["rescue"]["reason"])
+    log.info(f"🛟 {client_key}: takes the rescue seat in pool {pool['pool_id']} "
+             f"({(pool['rescue']['deadline'] - now) / 60:.0f} min left, "
+             f"{len(pool['deltas'])} delta(s) in)")
+    return pool
 
 def _run_pool_cross_check(pool: dict) -> Optional[list]:
     """MANDATORY cross-check. Pools that can't be verified are DISCARDED."""
@@ -4155,7 +4311,8 @@ def _pub_pool_result(pool: dict, survivors) -> None:
         _persist_pool_verdicts(pool, survivors)
         pid = pool["pool_id"]; n_cl = len(pool["clients"]); n_sub = len(pool.get("deltas", {}))
         if not survivors:
-            PUB.event("pool_discarded", pool=pid, clients=n_cl, submitted=n_sub, power_solo=bool(pool.get("power")))
+            PUB.event("pool_discarded", pool=pid, clients=n_cl, submitted=n_sub, power_solo=bool(pool.get("power")),
+                      rescued=bool(pool.get("rescue")))
             return
         samples = []
         for item in survivors:
@@ -4163,7 +4320,7 @@ def _pub_pool_result(pool: dict, survivors) -> None:
             samples.append((md.get("loss"), md.get("tokensProcessed") or md.get("tokens") or 1))
         PUB.note_pool_losses(round_state["current_round"], pid, samples, global_step)
         PUB.event("pool_passed", pool=pid, clients=n_cl, submitted=n_sub, survivors=len(survivors),
-                  power_solo=bool(pool.get("power")))
+                  power_solo=bool(pool.get("power")), rescued=bool(pool.get("rescue")))
     except Exception: pass
 
 def _model_digest() -> str:
@@ -4478,13 +4635,36 @@ def _pool_cleanup_tick():
                     log.info(f"👻 Pool {pid}: evicting {len(silent)} member(s) that stopped "
                              f"polling: {[c[:32] for c in silent]}")
                     pool["clients"] = [c for c in pool["clients"] if c not in silent]
+                    pool.setdefault("left", []).extend(silent)
                     for c in silent:
                         if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
-                    n_deltas = len(pool["deltas"])
-                    if n_deltas >= 1 and n_deltas >= len(pool["clients"]):
-                        pool["status"] = "completing"; to_spawn.append(pool); continue
+                    if "rescue" in pool and not pool["clients"] and not pool["deltas"]:
+                        log.info(f"🧹 Pool {pid}: every member gone and no delta — dropping it and its rescue seat")
+                        pools.pop(pid, None)
+                        _persist_pool_removed(pid)
+                        continue
+                    if _after_member_left(pool, "silent", now):
+                        to_spawn.append(pool); continue
                 age = now - pool.get("activated_at", now)
                 n_deltas = len(pool["deltas"])
+                rescue = pool.get("rescue")
+                if (rescue is None and age > MATCHMAKING["POOL_COMPLETE_S"] and n_deltas == 1
+                        and _open_rescue_seat(pool, "deadline", now)):
+                    continue   # the slow member keeps going: whoever delivers second first wins
+                if rescue is not None:
+                    if now > rescue["deadline"]:
+                        if n_deltas < MATCHMAKING["POOL_SIZE"] and not rescue.get("expired"):
+                            rescue["expired"] = True
+                            PUB.event("pool_rescue", pool=pid, state="expired", reason=rescue["reason"])
+                        if _maybe_complete_pool(pool): to_spawn.append(pool)
+                        else:
+                            log.warning(f"🧹 Rescue of pool {pid} expired with no delta — "
+                                        f"releasing {len(pool['clients'])} client(s)")
+                            for c in pool["clients"]:
+                                if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
+                            pools.pop(pid, None)
+                            _persist_pool_removed(pid)
+                    continue
                 if age > MATCHMAKING["POOL_COMPLETE_S"]:
                     if n_deltas >= 1 and _maybe_complete_pool(pool): to_spawn.append(pool)
                     else:
@@ -7116,6 +7296,21 @@ def heartbeat(request: Request, taskId: Optional[str] = None):
         return Response(content='{"status":"ok"}', media_type="application/json")
     task = "active" if _task_alive_for(taskId, client_key) else "gone"
     return Response(content=json.dumps({"status": "ok", "task": task}), media_type="application/json")
+
+@app.post("/fl/task/release")
+def release_task(request: Request, taskId: str):
+    """The client gives its pool task back because it can't finish it in time.  The member
+    leaves the pool at once, so its seat can be offered while there is still time to use it,
+    instead of the pool waiting POOL_COMPLETE_S for a delta that won't come."""
+    if _banned_reason(request):
+        return Response(content='{"status":"blocked"}', media_type="application/json")
+    client_key = get_client_key(request)
+    active_clients[client_key] = time.time()
+    status, to_complete = _release_task(taskId, client_key, time.time())
+    if to_complete is not None: _spawn_pool_completion(to_complete)
+    if status == "already_submitted":
+        raise HTTPException(status_code=409, detail="already_submitted")
+    return {"status": "ok", "released": status == "released"}
 
 @app.get("/fl/round_status")
 def get_round_status(request: Request):
