@@ -355,17 +355,19 @@ class DecoupledWteMomentumTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")
 class DiskBackedWeightEmaTests(unittest.TestCase):
-    def _make_ema_ns(self, tmpdir: Path, model_size=24, eng_size=12, decay=0.95):
+    def _make_ema_ns(self, tmpdir: Path, model_size=24, eng_size=12, decay=0.95, min_dt=0.5, agg_mode="online"):
         log = logging.getLogger("test_weight_ema")
         log.addHandler(logging.NullHandler())
         ns = {
             "os": os, "json": json, "math": math, "struct": struct, "np": np, "torch": torch,
             "Path": Path, "Optional": Optional, "log": log,
             "MODEL_SIZE": model_size,
+            "CROWDGPT_AGG_MODE": agg_mode,
             "CROWDGPT_WEIGHT_EMA_DECAY": decay,
+            "CROWDGPT_WEIGHT_EMA_MIN_DT": min_dt,
             "EMA_WEIGHTS_FILE": tmpdir / "ema_weights.f32",
             "EMA_ENGRAM_FILE": tmpdir / "ema_engram.f32",
-            "_EMA": {"ready": False, "has_engram": False, "updates": 0, "step": 0},
+            "_EMA": {"ready": False, "has_engram": False, "updates": 0, "step": 0, "pending_dt": 0.0},
             "_ST_DTYPES": {"bf16": ("BF16", 2), "fp32": ("F32", 4), "fp16": ("F16", 2)},
             "global_step": 100,
             "global_weights": torch.full((model_size,), 2.0, dtype=torch.float32),
@@ -376,7 +378,7 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
             "_drop_page_cache": lambda *_a, **_kw: None,
         }
         return _load_server_funcs(
-            ("weight_ema_decay", "_reset_weight_ema", "_seed_f32_file_from_tensor",
+            ("weight_ema_decay", "weight_ema_min_dt", "_reset_weight_ema", "_seed_f32_file_from_tensor",
              "_stream_ema_file_update", "_ensure_weight_ema_files", "_update_weight_ema",
              "_write_flat_safetensors", "_save_flat_safetensors_from_f32_file"),
             ns,
@@ -388,9 +390,10 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
     def test_ema_streams_without_memmap_compounds_fractionally_persists_exports_and_resets(self):
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
-            ns = self._make_ema_ns(tpath, model_size=24, eng_size=12, decay=0.8)
+            ns = self._make_ema_ns(tpath, model_size=24, eng_size=12, decay=0.8, min_dt=0.0)
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("CROWDGPT_WEIGHT_EMA_DECAY", None)
+                os.environ.pop("CROWDGPT_WEIGHT_EMA_MIN_DT", None)
                 # First call seeds from initial weights (2.0 / 5.0) via pure chunked file I/O (no mmap!)
                 self.assertTrue(ns["_ensure_weight_ema_files"]())
                 self.assertNotIn("model", ns["_EMA"])
@@ -471,6 +474,60 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
         self.assertEqual(calls[-1], ("drop", str(Path("/tmp/outer_momentum.f32")), True))
         self.assertIn('elif not _OUTER.get("wte_zeroed"):', SOURCE)
         self.assertIn('_evict_memmap(grad_buf, OUTER_MOMENTUM_FILE)', SOURCE)
+
+    def test_ema_cadence_batches_small_online_steps_and_aggregation_does_not_hold_shard_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            ns = self._make_ema_ns(tpath, model_size=24, eng_size=12, decay=0.8, min_dt=0.5)
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("CROWDGPT_WEIGHT_EMA_DECAY", None)
+                os.environ.pop("CROWDGPT_WEIGHT_EMA_MIN_DT", None)
+                self.assertTrue(ns["_ensure_weight_ema_files"]())
+                disk_calls = []
+                real_stream = ns["_stream_ema_file_update"]
+                def _counting_stream(*args, **kwargs):
+                    disk_calls.append(args[0].name)
+                    return real_stream(*args, **kwargs)
+                ns["_stream_ema_file_update"] = _counting_stream
+
+                ns["global_weights"].fill_(4.0)
+                ns["global_engram_weights"].fill_(9.0)
+                # 9 small online pools of dt=0.05 (total 0.45 < 0.5): ZERO disk passes!
+                for s in range(1, 10):
+                    self.assertIsNone(ns["_update_weight_ema"](0.05, 100 + s))
+                self.assertEqual(disk_calls, [])
+                self.assertAlmostEqual(ns["_EMA"]["pending_dt"], 0.45, places=6)
+
+                # 10th pool crosses min_dt=0.5 -> exactly ONE disk pass with decay**0.5
+                d_eff = ns["_update_weight_ema"](0.05, 110)
+                self.assertAlmostEqual(d_eff, 0.8 ** 0.5, places=6)
+                self.assertEqual(disk_calls, ["ema_weights.f32", "ema_engram.f32"])
+                self.assertEqual(ns["_EMA"]["updates"], 1)
+                self.assertAlmostEqual(ns["_EMA"]["pending_dt"], 0.0, places=6)
+
+        # Contract: apply_round_aggregation must NEVER hold shard_lock during weight math,
+        # engram updates, save_global_state, or _update_weight_ema; and _update_weight_ema
+        # must run outside BOTH shard_lock and weights_lock.
+        agg_fn = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "apply_round_aggregation")
+        for node in ast.walk(agg_fn):
+            if isinstance(node, ast.With):
+                lock_names = [
+                    item.context_expr.id
+                    for item in node.items
+                    if isinstance(item.context_expr, ast.Name)
+                ]
+                body_src = ast.unparse(node)
+                if "shard_lock" in lock_names:
+                    for forbidden in (
+                        "_update_weight_ema", "save_global_state", "stream_add_base_delta",
+                        "_scatter_base_delta_decoupled", "_apply_engram_tails_streaming",
+                        "grad_buf",
+                    ):
+                        self.assertNotIn(forbidden, body_src)
+                if "weights_lock" in lock_names:
+                    self.assertNotIn("_update_weight_ema", body_src)
+                    self.assertNotIn("shard_lock", body_src)
+        self.assertIn('1536 * 1024 * 1024', SOURCE)
 
 
 class HfOutboundRingBufferTests(unittest.TestCase):
