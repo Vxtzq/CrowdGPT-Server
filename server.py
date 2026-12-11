@@ -652,26 +652,66 @@ def _gc_trim() -> float:
     gc.collect(); return _trim_heap()
 
 
-def _drop_page_cache(path_or_fd) -> None:
-    """Advise the Linux kernel to drop clean file pages from the page cache.
+def _drop_page_cache(path_or_fd, sync: bool = False) -> None:
+    """Advise the Linux kernel to drop file pages from the page cache.
 
-    In Docker/cgroup containers, clean file pages from multi-GB checkpoints,
-    bf16 snapshots, safetensors uploads, and the outer-momentum memmap count
-    toward cgroup `memory.current`. Dropping them after sequential reads/writes
-    keeps reported container RAM low and avoids reclaim stalls near a 12 GB cap.
+    In Docker/cgroup containers, file pages from multi-GB checkpoints, bf16
+    snapshots, safetensors uploads, EMA files, and the outer-momentum memmap
+    count toward cgroup `memory.current`. On Linux, `POSIX_FADV_DONTNEED`
+    silently ignores dirty pages, so write paths pass ``sync=True`` to
+    `fdatasync` before advising eviction.
     """
     fadvise = getattr(os, "posix_fadvise", None)
     dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
     if fadvise is None or dontneed is None:
         return
     try:
         if isinstance(path_or_fd, int):
+            if sync and fdatasync is not None:
+                fdatasync(path_or_fd)
             fadvise(path_or_fd, 0, 0, dontneed)
             return
-        with open(path_or_fd, "rb") as _f:
-            fadvise(_f.fileno(), 0, 0, dontneed)
+        mode = "r+b" if sync else "rb"
+        try:
+            _f = open(path_or_fd, mode)
+        except OSError:
+            _f = open(path_or_fd, "rb")
+        with _f:
+            fd = _f.fileno()
+            if sync and fdatasync is not None:
+                fdatasync(fd)
+            fadvise(fd, 0, 0, dontneed)
     except Exception:
         pass
+
+
+def _evict_memmap(mm_obj, path) -> None:
+    """Flush a MAP_SHARED numpy memmap to disk, unmap its PTEs, and evict its page cache.
+
+    Calling `posix_fadvise(DONTNEED)` alone does NOT release dirty or actively
+    mapped `np.memmap` pages from Linux cgroup `memory.current` / VmRSS.
+    Flushing (`msync`), then advising `MADV_DONTNEED` on the underlying
+    `MAP_SHARED` mapping, then `fdatasync` + `POSIX_FADV_DONTNEED` returns the
+    multi-GB backing pages to the OS while keeping the tensor handle valid.
+    """
+    mm_target = getattr(mm_obj, "_outer_mm", mm_obj) if mm_obj is not None else None
+    if mm_target is not None:
+        if hasattr(mm_target, "flush"):
+            try:
+                mm_target.flush()
+            except Exception:
+                pass
+        try:
+            import mmap as _mmap
+            madv_dontneed = getattr(_mmap, "MADV_DONTNEED", None)
+            backing = getattr(mm_target, "_mmap", None)
+            if madv_dontneed is not None and backing is not None and hasattr(backing, "madvise"):
+                backing.madvise(madv_dontneed)
+        except Exception:
+            pass
+    if path is not None:
+        _drop_page_cache(path, sync=True)
 
 
 def _active_upload_bytes() -> int:
@@ -3830,14 +3870,33 @@ def _write_bf16_tensor_to_file(path: Path, tensor: torch.Tensor, chunk_elems: in
     tmp = Path(str(path) + ".tmp")
     flat = tensor.detach().reshape(-1)
     n = int(flat.numel())
+    fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    dirty = 0
     try:
         with open(tmp, "wb") as f:
+            fd = f.fileno()
             for i in range(0, n, chunk_elems):
                 c = flat[i:i + chunk_elems].to(dtype=torch.bfloat16).contiguous()
-                f.write(c.view(torch.uint16).numpy().tobytes())
-                del c
+                raw = c.view(torch.uint16).numpy().tobytes()
+                f.write(raw)
+                dirty += len(raw)
+                del c, raw
+                if dirty >= 128 * 1024 * 1024:
+                    f.flush()
+                    if fdatasync is not None:
+                        try: fdatasync(fd)
+                        except Exception: pass
+                    if fadvise is not None and dontneed is not None:
+                        try: fadvise(fd, 0, f.tell(), dontneed)
+                        except Exception: pass
+                    dirty = 0
             f.flush()
-            _drop_page_cache(f.fileno())
+            if fdatasync is not None:
+                try: fdatasync(fd)
+                except Exception: pass
+            _drop_page_cache(fd)
         os.replace(tmp, path)
     except Exception:
         try:
@@ -4638,24 +4697,54 @@ def load_engram_weights() -> bool:
 def save_model_weights():
     try:
         temp_file = LATEST_CHECKPOINT_FILE.with_suffix('.tmp')
+        fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
+        fadvise = getattr(os, "posix_fadvise", None)
+        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
         with open(temp_file, 'wb') as f:
-            for i in range(0, MODEL_SIZE, 10_000_000):
+            fd = f.fileno()
+            for idx, i in enumerate(range(0, MODEL_SIZE, 10_000_000), 1):
                 global_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
+                if idx % 3 == 0:
+                    f.flush()
+                    if fdatasync is not None:
+                        try: fdatasync(fd)
+                        except Exception: pass
+                    if fadvise is not None and dontneed is not None:
+                        try: fadvise(fd, 0, f.tell(), dontneed)
+                        except Exception: pass
             f.flush()
+            if fdatasync is not None:
+                try: fdatasync(fd)
+                except Exception: pass
             _dpc = globals().get("_drop_page_cache")
-            if callable(_dpc): _dpc(f.fileno())
+            if callable(_dpc): _dpc(fd)
         gc.collect(); _trim_heap(); os.replace(temp_file, LATEST_CHECKPOINT_FILE)
     except Exception as e: log.error(f"❌ Failed to save base model weights: {e}")
 
 def save_engram_weights():
     try:
         temp_file = ENGRAM_CHECKPOINT_FILE.with_suffix('.tmp')
+        fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
+        fadvise = getattr(os, "posix_fadvise", None)
+        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
         with open(temp_file, 'wb') as f:
-            for i in range(0, ENG_PARAMS, 10_000_000):
+            fd = f.fileno()
+            for idx, i in enumerate(range(0, ENG_PARAMS, 10_000_000), 1):
                 global_engram_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
+                if idx % 3 == 0:
+                    f.flush()
+                    if fdatasync is not None:
+                        try: fdatasync(fd)
+                        except Exception: pass
+                    if fadvise is not None and dontneed is not None:
+                        try: fadvise(fd, 0, f.tell(), dontneed)
+                        except Exception: pass
             f.flush()
+            if fdatasync is not None:
+                try: fdatasync(fd)
+                except Exception: pass
             _dpc = globals().get("_drop_page_cache")
-            if callable(_dpc): _dpc(f.fileno())
+            if callable(_dpc): _dpc(fd)
         gc.collect(); _trim_heap(); os.replace(temp_file, ENGRAM_CHECKPOINT_FILE)
     except Exception as e: log.error(f"❌ Failed to save engram weights: {e}")
 
@@ -4820,11 +4909,32 @@ def _write_flat_safetensors(path, n, st_dtype, chunk_bytes, piece=8_000_000, key
                         separators=(",", ":")).encode("utf-8")
     header += b" " * ((8 - len(header) % 8) % 8)
     written = 0
+    dirty = 0
+    fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
     with open(path, "wb") as f:
+        fd = f.fileno()
         f.write(struct.pack("<Q", len(header))); f.write(header)
         for i in range(0, int(n), piece):
             b = chunk_bytes(i, min(piece, int(n) - i))
-            f.write(b); written += len(b)
+            f.write(b); written += len(b); dirty += len(b)
+            if dirty >= 128 * 1024 * 1024:
+                f.flush()
+                if fdatasync is not None:
+                    try: fdatasync(fd)
+                    except Exception: pass
+                if fadvise is not None and dontneed is not None:
+                    try: fadvise(fd, 0, f.tell(), dontneed)
+                    except Exception: pass
+                dirty = 0
+        f.flush()
+        if fdatasync is not None:
+            try: fdatasync(fd)
+            except Exception: pass
+        if fadvise is not None and dontneed is not None:
+            try: fadvise(fd, 0, 0, dontneed)
+            except Exception: pass
     if written != nbytes or os.path.getsize(path) != 8 + len(header) + nbytes:
         raise RuntimeError(f"streamed safetensors size mismatch for {path}: wrote {written} of {nbytes} bytes")
     return os.path.getsize(path)
@@ -4839,6 +4949,35 @@ def _save_flat_safetensors_torch(path, src, dtype):
     else:
         raise ValueError(f"unsupported dtype {dtype}")
     return _write_flat_safetensors(path, flat.numel(), name, lambda i, k: conv(flat[i:i + k]))
+
+
+def _save_flat_safetensors_from_f32_file(out_path, f32_path, n, dtype, piece=4_000_000):
+    """Stream a flat little-endian float32 disk file directly into safetensors (~16 MB peak RAM)."""
+    if dtype == torch.bfloat16:
+        name = "bf16"
+    elif dtype == torch.float32:
+        name = "fp32"
+    else:
+        raise ValueError(f"unsupported dtype {dtype}")
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    with open(f32_path, "rb") as src_f:
+        src_fd = src_f.fileno()
+        def _read_chunk(i, k):
+            src_f.seek(i * 4)
+            raw = src_f.read(k * 4)
+            if len(raw) < k * 4:
+                raise RuntimeError(f"short read from {f32_path}: got {len(raw)} of {k * 4} bytes")
+            if fadvise is not None and dontneed is not None:
+                try: fadvise(src_fd, i * 4, k * 4, dontneed)
+                except Exception: pass
+            if dtype == torch.float32:
+                return raw
+            t = torch.from_numpy(np.frombuffer(raw, dtype="<f4").copy())
+            return t.to(torch.bfloat16).contiguous().view(torch.int16).numpy().tobytes()
+        sz = _write_flat_safetensors(out_path, int(n), name, _read_chunk, piece=piece)
+    _drop_page_cache(f32_path)
+    return sz
 
 def upload_to_huggingface(retries: int = 3) -> bool:
     global last_hf_upload_time
@@ -4860,7 +4999,7 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                 _want_ema = (
                     weight_ema_decay() > 0.0
                     and _EMA.get("updates", 0) > 0
-                    and _EMA.get("model") is not None
+                    and EMA_WEIGHTS_FILE.exists()
                     and WEIGHT_EMA_UPLOAD_HOURS >= 0.0
                     and (
                         WEIGHT_EMA_UPLOAD_HOURS == 0.0
@@ -4878,7 +5017,7 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                     log.info("⚠️ Skipping FP32 HF uploads to preserve RAM/disk")
                 if _want_ema:
                     formats.append(("model_ema_bf16.safetensors", torch.bfloat16, "ema_model"))
-                    if _EMA.get("engram") is not None:
+                    if EMA_ENGRAM_FILE.exists() and global_engram_weights is not None:
                         formats.append(("engram_ema_bf16.safetensors", torch.bfloat16, "ema_engram"))
                 # Snapshot under _apply_lock so online updates cannot tear the checkpoint
                 # mid-serialization or desync model_bf16, engram_bf16, and globalStep.
@@ -4887,22 +5026,16 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                     round_snap = int(round_state["current_round"])
                     for fn, dtype, kind in formats:
                         if kind == "model":
-                            src = global_weights
+                            _save_flat_safetensors_torch(temp_dir / fn, global_weights.cpu(), dtype)
                         elif kind == "engram":
-                            src = global_engram_weights
+                            if global_engram_weights is None: continue
+                            _save_flat_safetensors_torch(temp_dir / fn, global_engram_weights.cpu(), dtype)
                         elif kind == "ema_model":
-                            src = _EMA["model"]
+                            _save_flat_safetensors_from_f32_file(temp_dir / fn, EMA_WEIGHTS_FILE, MODEL_SIZE, dtype)
                         else:
-                            src = _EMA["engram"]
-                        if src is None:
-                            continue
-                        # Streamed: no full-size bf16 copy and no full-size bytes() copy.
-                        _save_flat_safetensors_torch(temp_dir / fn, src.cpu() if hasattr(src, "cpu") else src, dtype)
-                        _drop_page_cache(temp_dir / fn)
-                        if kind == "ema_model":
-                            _drop_page_cache(EMA_WEIGHTS_FILE)
-                        elif kind == "ema_engram":
-                            _drop_page_cache(EMA_ENGRAM_FILE)
+                            if global_engram_weights is None: continue
+                            _save_flat_safetensors_from_f32_file(temp_dir / fn, EMA_ENGRAM_FILE, int(global_engram_weights.numel()), dtype)
+                        _drop_page_cache(temp_dir / fn, sync=True)
                         gc.collect(); _trim_heap()
                 config_data = {"architecture": MODEL_CONFIG["architecture"], "vocabSize": MODEL_CONFIG["vocabSize"],
                     "dim": MODEL_CONFIG["dim"], "nLayers": MODEL_CONFIG["nLayers"],
@@ -5106,19 +5239,46 @@ def handle_checkpoints():
         # Step files may be hard links of *_latest.bin; writing them in place would truncate the
         # only good checkpoint, so write a new file and rename it over the old name.
         fp = CHECKPOINT_DIR / f"model_step_{global_step}.bin"
+        fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
+        fadvise = getattr(os, "posix_fadvise", None)
+        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        _dpc = globals().get("_drop_page_cache")
         with open(fp.with_suffix('.bin.tmp'), 'wb') as f:
-            for i in range(0, MODEL_SIZE, 10_000_000):
+            fd = f.fileno()
+            for idx, i in enumerate(range(0, MODEL_SIZE, 10_000_000), 1):
                 global_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
+                if idx % 3 == 0:
+                    f.flush()
+                    if fdatasync is not None:
+                        try: fdatasync(fd)
+                        except Exception: pass
+                    if fadvise is not None and dontneed is not None:
+                        try: fadvise(fd, 0, f.tell(), dontneed)
+                        except Exception: pass
             f.flush()
-            _dpc = globals().get("_drop_page_cache")
-            if callable(_dpc): _dpc(f.fileno())
+            if fdatasync is not None:
+                try: fdatasync(fd)
+                except Exception: pass
+            if callable(_dpc): _dpc(fd)
         os.replace(fp.with_suffix('.bin.tmp'), fp)
         fp_eng = CHECKPOINT_DIR / f"engram_step_{global_step}.bin"
         with open(fp_eng.with_suffix('.bin.tmp'), 'wb') as f:
-            for i in range(0, ENG_PARAMS, 10_000_000):
+            fd = f.fileno()
+            for idx, i in enumerate(range(0, ENG_PARAMS, 10_000_000), 1):
                 global_engram_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
+                if idx % 3 == 0:
+                    f.flush()
+                    if fdatasync is not None:
+                        try: fdatasync(fd)
+                        except Exception: pass
+                    if fadvise is not None and dontneed is not None:
+                        try: fadvise(fd, 0, f.tell(), dontneed)
+                        except Exception: pass
             f.flush()
-            if callable(_dpc): _dpc(f.fileno())
+            if fdatasync is not None:
+                try: fdatasync(fd)
+                except Exception: pass
+            if callable(_dpc): _dpc(fd)
         os.replace(fp_eng.with_suffix('.bin.tmp'), fp_eng)
         gc.collect(); _trim_heap()
         if not (_link_latest(fp, LATEST_CHECKPOINT_FILE) and _link_latest(fp_eng, ENGRAM_CHECKPOINT_FILE)):
@@ -6426,7 +6586,7 @@ def _scatter_base_delta_decoupled(weights: torch.Tensor, grad_buf: torch.Tensor,
 OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
 EMA_WEIGHTS_FILE = CHECKPOINT_DIR / "ema_weights.f32"
 EMA_ENGRAM_FILE = CHECKPOINT_DIR / "ema_engram.f32"
-_EMA = {"model": None, "engram": None, "updates": 0, "step": 0}
+_EMA = {"ready": False, "has_engram": False, "updates": 0, "step": 0}
 
 
 def weight_ema_decay() -> float:
@@ -6443,12 +6603,11 @@ def weight_ema_decay() -> float:
 
 
 def _reset_weight_ema() -> None:
-    """Drop in-memory EMA memmap handles and unlink disk files (used on checkpoint reload/reset)."""
-    _EMA["model"] = None
-    _EMA["engram"] = None
+    """Reset EMA metadata and unlink disk files (used on checkpoint reload/reset)."""
+    _EMA["ready"] = False
+    _EMA["has_engram"] = False
     _EMA["updates"] = 0
     _EMA["step"] = 0
-    gc.collect(); _trim_heap()
     for p in (EMA_WEIGHTS_FILE, EMA_ENGRAM_FILE, EMA_WEIGHTS_FILE.with_suffix(".meta.json")):
         try:
             if p.exists():
@@ -6457,90 +6616,128 @@ def _reset_weight_ema() -> None:
             log.warning(f"could not remove {p.name}: {e}")
 
 
-def _seed_memmap_from_tensor(path: Path, src: torch.Tensor, chunk: int = 8_000_000) -> torch.Tensor:
-    """Create a file-backed fp32 memmap initialized chunk-by-chunk from ``src`` (~32 MB peak RAM)."""
+def _seed_f32_file_from_tensor(path: Path, src: torch.Tensor, chunk: int = 4_000_000) -> None:
+    """Write ``src`` as flat little-endian fp32 to ``path`` via chunked I/O (no mmap, ~16 MB peak RAM)."""
     n = int(src.numel())
-    with open(path, "wb") as f:
-        f.truncate(n * 4)
-    mm = np.memmap(path, dtype=np.float32, mode="r+", shape=(n,))
     flat = src.detach().reshape(-1)
-    for i in range(0, n, chunk):
-        j = min(n, i + chunk)
-        mm[i:j] = flat[i:j].to(device="cpu", dtype=torch.float32).numpy()
-    mm.flush()
-    _drop_page_cache(path)
-    return torch.from_numpy(mm)
+    tmp = path.with_suffix(".f32.tmp")
+    fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    dirty = 0
+    with open(tmp, "wb") as f:
+        fd = f.fileno()
+        for i in range(0, n, chunk):
+            j = min(n, i + chunk)
+            raw = flat[i:j].to(device="cpu", dtype=torch.float32).numpy().astype("<f4", copy=False).tobytes()
+            f.write(raw)
+            dirty += len(raw)
+            if dirty >= 128 * 1024 * 1024:
+                f.flush()
+                if fdatasync is not None:
+                    try: fdatasync(fd)
+                    except Exception: pass
+                if fadvise is not None and dontneed is not None:
+                    try: fadvise(fd, 0, j * 4, dontneed)
+                    except Exception: pass
+                dirty = 0
+        f.flush()
+        _drop_page_cache(fd, sync=True)
+    os.replace(tmp, path)
 
 
-def _ensure_weight_ema_buffers() -> bool:
-    """Lazy-open disk-backed EMA memmaps, seeding from current weights on first creation."""
-    if _EMA["model"] is not None:
-        return True
+def _stream_ema_file_update(path: Path, src: torch.Tensor, d_eff: float, alpha: float, chunk: int = 4_000_000) -> None:
+    """In-place chunked sequential EMA update on a disk fp32 file (zero mmap, <=128 MB page cache)."""
+    flat = src.detach().reshape(-1)
+    n = int(flat.numel())
+    fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    dirty = 0
+    with open(path, "r+b") as f:
+        fd = f.fileno()
+        for i in range(0, n, chunk):
+            j = min(n, i + chunk)
+            nbytes = (j - i) * 4
+            off = i * 4
+            f.seek(off)
+            raw = f.read(nbytes)
+            if len(raw) < nbytes:
+                raise RuntimeError(f"short read on {path.name} at {off}: got {len(raw)} of {nbytes}")
+            ema_c = torch.from_numpy(np.frombuffer(raw, dtype="<f4").copy())
+            ema_c.mul_(d_eff).add_(flat[i:j].to(device="cpu", dtype=torch.float32), alpha=alpha)
+            f.seek(off)
+            f.write(ema_c.numpy().astype("<f4", copy=False).tobytes())
+            del ema_c, raw
+            dirty += nbytes
+            if dirty >= 128 * 1024 * 1024:
+                f.flush()
+                if fdatasync is not None:
+                    try: fdatasync(fd)
+                    except Exception: pass
+                if fadvise is not None and dontneed is not None:
+                    try: fadvise(fd, 0, off + nbytes, dontneed)
+                    except Exception: pass
+                dirty = 0
+        f.flush()
+        _drop_page_cache(fd, sync=True)
+
+
+def _ensure_weight_ema_files() -> bool:
+    """Lazy-init disk EMA files (pure chunked file I/O, zero permanent mmap / 0 GB resident RAM)."""
     eng_n = int(global_engram_weights.numel()) if global_engram_weights is not None else 0
+    need_create_m = (not EMA_WEIGHTS_FILE.exists()) or (EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4)
+    need_create_e = (eng_n > 0) and ((not EMA_ENGRAM_FILE.exists()) or (EMA_ENGRAM_FILE.stat().st_size != eng_n * 4))
+    if _EMA["ready"] and not need_create_m and not need_create_e:
+        return True
     need_bytes = (MODEL_SIZE + eng_n) * 4
     if not _mem_guard(0.3, "weight EMA buffer (disk-backed)"):
         return False
-    need_create_m = (not EMA_WEIGHTS_FILE.exists()) or (EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4)
-    need_create_e = (eng_n > 0) and ((not EMA_ENGRAM_FILE.exists()) or (EMA_ENGRAM_FILE.stat().st_size != eng_n * 4))
     if (need_create_m or need_create_e) and _free_disk_bytes() < need_bytes + HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]:
         log.warning(f"⚠️ Weight EMA disabled: {need_bytes / 2**30:.2f} GB disk buffer would eat into reserve")
         return False
     meta_path = EMA_WEIGHTS_FILE.with_suffix(".meta.json")
     try:
         if need_create_m:
-            _EMA["model"] = _seed_memmap_from_tensor(EMA_WEIGHTS_FILE, global_weights)
+            _seed_f32_file_from_tensor(EMA_WEIGHTS_FILE, global_weights)
             _EMA["updates"] = 0
-            log.info(f"💾 Weight EMA seeded from step {global_step}: {EMA_WEIGHTS_FILE.name} ({MODEL_SIZE * 4 / 2**30:.2f} GiB on disk)")
-        else:
-            _EMA["model"] = torch.from_numpy(np.memmap(EMA_WEIGHTS_FILE, dtype=np.float32, mode="r+", shape=(MODEL_SIZE,)))
-            if meta_path.exists():
-                try:
-                    m = json.loads(meta_path.read_text(encoding="utf-8"))
-                    _EMA["updates"] = int(m.get("updates") or 0)
-                    _EMA["step"] = int(m.get("step") or 0)
-                except Exception:
-                    pass
+            log.info(f"💾 Weight EMA seeded from step {global_step}: {EMA_WEIGHTS_FILE.name} ({MODEL_SIZE * 4 / 2**30:.2f} GiB on disk, streamed I/O)")
+        elif not _EMA["ready"] and meta_path.exists():
+            try:
+                m = json.loads(meta_path.read_text(encoding="utf-8"))
+                _EMA["updates"] = int(m.get("updates") or 0)
+                _EMA["step"] = int(m.get("step") or 0)
+            except Exception:
+                pass
         if eng_n > 0:
             if need_create_e:
-                _EMA["engram"] = _seed_memmap_from_tensor(EMA_ENGRAM_FILE, global_engram_weights)
-            else:
-                _EMA["engram"] = torch.from_numpy(np.memmap(EMA_ENGRAM_FILE, dtype=np.float32, mode="r+", shape=(eng_n,)))
+                _seed_f32_file_from_tensor(EMA_ENGRAM_FILE, global_engram_weights)
+            _EMA["has_engram"] = True
         else:
-            _EMA["engram"] = None
+            _EMA["has_engram"] = False
+        _EMA["ready"] = True
         return True
     except Exception as e:
         log.warning(f"⚠️ Weight EMA unavailable: {e}")
-        _EMA["model"] = None
-        _EMA["engram"] = None
+        _EMA["ready"] = False
+        _EMA["has_engram"] = False
         return False
 
 
-def _update_weight_ema(step_fraction: float, step_now: int, chunk: int = 8_000_000) -> Optional[float]:
-    """Stream-update disk-backed EMA weights in bounded chunks (~32 MB working set)."""
+def _update_weight_ema(step_fraction: float, step_now: int, chunk: int = 4_000_000) -> Optional[float]:
+    """Stream-update disk EMA weights in bounded chunks (~16 MB working set, zero mmap RSS)."""
     decay = weight_ema_decay()
     if decay <= 0.0:
         return None
-    if not _ensure_weight_ema_buffers():
+    if not _ensure_weight_ema_files():
         return None
     dt = max(1e-6, min(1.0, float(step_fraction)))
     d_eff = float(decay) ** dt
     alpha = 1.0 - d_eff
     try:
-        em = _EMA["model"]
-        wm = global_weights.detach().reshape(-1)
-        n = int(wm.numel())
-        for i in range(0, n, chunk):
-            j = min(n, i + chunk)
-            em[i:j].mul_(d_eff).add_(wm[i:j].float(), alpha=alpha)
-        _drop_page_cache(EMA_WEIGHTS_FILE)
-        ee = _EMA.get("engram")
-        if ee is not None and global_engram_weights is not None:
-            we = global_engram_weights.detach().reshape(-1)
-            ne = int(we.numel())
-            for i in range(0, ne, chunk):
-                j = min(ne, i + chunk)
-                ee[i:j].mul_(d_eff).add_(we[i:j].float(), alpha=alpha)
-            _drop_page_cache(EMA_ENGRAM_FILE)
+        _stream_ema_file_update(EMA_WEIGHTS_FILE, global_weights, d_eff, alpha, chunk=chunk)
+        if _EMA.get("has_engram") and global_engram_weights is not None:
+            _stream_ema_file_update(EMA_ENGRAM_FILE, global_engram_weights, d_eff, alpha, chunk=chunk)
         _EMA["updates"] = int(_EMA.get("updates", 0)) + 1
         _EMA["step"] = int(step_now)
         try:
@@ -6631,12 +6828,16 @@ def _outer_grad_buffer():
     except Exception as e:
         log.warning(f"⚠️ Could not write {meta_path.name}: {e}")
     try:
-        g = torch.from_numpy(np.memmap(OUTER_MOMENTUM_FILE, dtype=np.float32,
-                                       mode="r+", shape=(MODEL_SIZE,)))
+        mm = np.memmap(OUTER_MOMENTUM_FILE, dtype=np.float32, mode="r+", shape=(MODEL_SIZE,))
+        g = torch.from_numpy(mm)
+        if g is not mm:
+            try: g._outer_mm = mm
+            except Exception: pass
     except Exception as e:
         log.warning(f"⚠️ Outer momentum disabled this round: mmap failed: {e}")
         return None
     _OUTER["grad"] = g
+    _OUTER["wte_zeroed"] = bool(need_zero)
     return g
 _LAST_OBJECTIVE_CHECK = {}
 # SOLO module declarations per client, so a round can be checked as a whole
@@ -7188,8 +7389,11 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                         grad_buf[:wte_end].mul_(wte_oscale["decay"])
                     else:
                         grad_buf[:wte_end].zero_()
-                else:
+                    _OUTER["wte_zeroed"] = False
+                elif not _OUTER.get("wte_zeroed"):
+                    # Zero stale wte velocity once; avoid dirtying 889 MiB of sparse zero pages every step.
                     grad_buf[:wte_end].zero_()
+                    _OUTER["wte_zeroed"] = True
         if wd > 0.0:
             global_weights.mul_(1.0 - lr * wd * applied_pw)
     try:
@@ -7291,7 +7495,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             try: os.remove(path)
             except Exception: pass
         if grad_buf is not None:
-            _drop_page_cache(OUTER_MOMENTUM_FILE)
+            _evict_memmap(grad_buf, OUTER_MOMENTUM_FILE)
         gc.collect(); _trim_heap()
     if anchored:
         PUB.event("anchor_step", step=global_step, loss=_ANCHOR["lastLoss"],
@@ -8481,6 +8685,7 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
                 del buf_eng
             global_step = step
         _OUTER.update(grad=None, rounds=0)  # momentum from the replaced weights would push the reloaded ones
+        _OUTER["wte_zeroed"] = False
         if "OUTER_MOMENTUM_FILE" in globals():
             try:
                 if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
@@ -8589,6 +8794,7 @@ def _reset_weights_to_init():
     # A reset must not resurrect the momentum from before the reset: the carried gradient
     # belongs to a weight trajectory that no longer exists.
     _OUTER["grad"] = None
+    _OUTER["wte_zeroed"] = False
     _OUTER["rounds"] = 0
     try:
         if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
@@ -8596,7 +8802,8 @@ def _reset_weights_to_init():
         if _om_meta.exists(): _om_meta.unlink()
     except Exception as e:
         log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name}: {e}")
-    _reset_weight_ema()
+    if "_reset_weight_ema" in globals():
+        _reset_weight_ema()
 
 @app.post("/api/admin/reset")
 def admin_reset(request: Request = None, secret: str = "", push: int = 1):
