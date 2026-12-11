@@ -13,3 +13,4 @@ slowapi
 psutil
 huggingface_hub
 safetensors
+anthropic  # research coordinator (optional; /api/research/coordinate)

@@ -259,6 +259,19 @@ def _open_orchestrator():
         return None
 _open_orchestrator()
 
+# Crowd research: signed, declarative experiment units (orchestrator/research.py).
+# Off unless CROWDGPT_RESEARCH=1; no code is ever sent to clients.
+RESEARCH = None
+if ORCH is not None:
+    try:
+        from orchestrator.research import open_from_env as _open_research
+        RESEARCH = _open_research(ORCH.store, BASE_DIR, os.environ)
+        if RESEARCH is not None:
+            log.info(f"🔬 Research units on (signing key {RESEARCH.public_key_hex[:16]}…)")
+    except Exception as e:
+        log.error(f"❌ Research disabled: {e}")
+        RESEARCH = None
+
 MAX_CHUNK_BYTES = 80 * 1024 * 1024
 MAX_DIRECT_BODY_BYTES = 90 * 1024 * 1024
 MAX_TOTAL_UPLOAD_BYTES = 3 * 1024 * 1024 * 1024
@@ -9284,6 +9297,91 @@ def vote_proposal(proposal_id: str, request: Request):
         raise HTTPException(404, {"reason": "proposal_not_found"})
     except PermissionError as exc:
         raise HTTPException(403, {"reason": str(exc)})
+
+# ============ CROWD RESEARCH ============
+# Units are JSON over a fixed allowlist, signed with a dedicated key; the client
+# validates them again and maps every enum to code from its own signed release.
+
+def _research():
+    if RESEARCH is None: raise HTTPException(404, "Research disabled")
+    return RESEARCH
+
+def _research_node(request: Request) -> str:
+    user = get_current_user(request)
+    if not user: raise HTTPException(401, "Login required for research units")
+    return str(user["uuid"])
+
+def _research_admin(request: Request, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+
+@app.get("/research/pubkey")
+def research_pubkey():
+    return {"publicKey": _research().public_key_hex}
+
+@app.get("/research/unit")
+def research_unit(request: Request):
+    svc, node = _research(), _research_node(request)
+    unit = svc.next_unit(node)
+    if unit is None: return Response(status_code=204)
+    return unit
+
+@app.post("/research/result/{unit_id}")
+async def research_result(unit_id: str, request: Request):
+    svc, node = _research(), _research_node(request)
+    raw = await request.body()
+    if len(raw) > 64 * 1024: raise HTTPException(413, "Result too large")
+    try:
+        from orchestrator.research import strict_loads
+        return svc.submit(unit_id, node, strict_loads(raw))
+    except KeyError: raise HTTPException(404, {"reason": "unknown_unit"})
+    except PermissionError as exc: raise HTTPException(403, {"reason": str(exc)})
+    except ValueError as exc: raise HTTPException(400, {"reason": str(exc)})
+
+@app.get("/research/data/{sha}")
+def research_data(sha: str):
+    svc = _research()
+    if sha != svc.data_sha256: raise HTTPException(404, "Unknown shard")
+    return FileResponse(str(svc.data_path()), media_type="application/octet-stream")
+
+@app.get("/api/research/experiments")
+def research_list(request: Request, status: str = "", secret: str = ""):
+    _research_admin(request, secret)
+    svc = _research()
+    return {"experiments": [svc.summary(e["experimentId"]) for e in svc.list(status or None)]}
+
+@app.post("/api/research/experiments")
+async def research_propose(request: Request, secret: str = ""):
+    _research_admin(request, secret)
+    body = await request.json()
+    try:
+        return _research().propose(body.get("baseline"), body.get("candidate"), source="admin",
+                                   rationale=str(body.get("rationale", "")))
+    except ValueError as exc: raise HTTPException(400, {"reason": str(exc)})
+
+@app.post("/api/research/experiments/{experiment_id}/{decision}")
+def research_decide(experiment_id: str, decision: str, request: Request, secret: str = ""):
+    _research_admin(request, secret)
+    svc = _research()
+    if decision not in ("approve", "reject"): raise HTTPException(404, "Unknown decision")
+    try:
+        return (svc.approve if decision == "approve" else svc.reject)(experiment_id, admin="admin")
+    except KeyError: raise HTTPException(404, {"reason": "not_proposed"})
+
+@app.post("/api/research/promote")
+def research_promote(request: Request, rung: int = 0, eta: int = 3, min_gain: float = 0.01, secret: str = ""):
+    _research_admin(request, secret)
+    return _research().promote(rung, eta, min_gain)
+
+@app.post("/api/research/coordinate")
+async def research_coordinate(request: Request, secret: str = ""):
+    """Ask Claude for new proposals. They land as `proposed` and still need approval."""
+    _research_admin(request, secret)
+    svc = _research()
+    try:
+        import anthropic
+    except ImportError: raise HTTPException(501, "anthropic package not installed")
+    from orchestrator.research_coordinator import ResearchCoordinator
+    return await run_in_threadpool(ResearchCoordinator(svc, anthropic.Anthropic()).run)
 
 @app.get("/api/leaderboard/verified")
 def get_verified_leaderboard(limit: int = 100):
