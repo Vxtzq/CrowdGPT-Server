@@ -380,6 +380,72 @@ _load_round_tokens()
 # fleet gets 403 "base_weights_changed".
 CROWDGPT_MAX_STALE_STEPS = 64
 
+# Pool lag: how many updates the model has taken since a pool's members downloaded their base
+# weights (pool["base_step"]), counted when that pool's delta is applied.  The delta is applied
+# as computed, with no staleness correction, and asynchronous Local-SGD is sensitive to exactly
+# that (arXiv:2401.09135; research/V2_STALENESS_CORRECTIONS.md in the client repo), so this
+# measures it.  "outer" is the same lag in DiLoCo outer steps: the sum of the dt of the updates
+# in between.  Memory only, so a restart starts the window over.
+POOL_LAG_WINDOW = 200
+_POOL_LAG = {"recent": [], "dt": {}}
+
+
+def _record_update_dt(step, dt):
+    """Remember the outer-step fraction applied by the update that started at `step`."""
+    hist = _POOL_LAG["dt"]
+    step = int(step)
+    # >= step: a reverted update re-uses its step number.
+    for s in [s for s in hist if s >= step or s < step - 4 * CROWDGPT_MAX_STALE_STEPS]:
+        del hist[s]
+    hist[step] = float(dt)
+
+
+def _pool_lag(base_step, step_before):
+    """(updates, outer steps) between a pool's base weights and the update that applies it.
+    Outer steps is None when the dt history does not reach back to base_step (after a restart)."""
+    try:
+        base, now = int(base_step), int(step_before)
+    except (TypeError, ValueError):
+        return None, None
+    if base > now:
+        return None, None
+    hist = _POOL_LAG["dt"]
+    steps = range(base, now)
+    outer = sum(hist[s] for s in steps) if all(s in hist for s in steps) else None
+    return now - base, outer
+
+
+def _note_pool_lags(ready_pool_list, applied_ids, step_before, step_fraction, now=None):
+    """Record the lag of each pool the update starting at `step_before` applied, then that
+    update's dt.  Returns [(updates, outer), ...] for the log and the public event."""
+    now = time.time() if now is None else now
+    out = []
+    for pr in ready_pool_list:
+        if pr.get("pool_id") not in applied_ids: continue
+        lag, outer = _pool_lag(pr.get("base_step"), step_before)
+        if lag is None: continue
+        act = pr.get("activated_at")
+        _POOL_LAG["recent"].append({"updates": lag, "outer": outer,
+                                    "ageS": (now - float(act)) if act is not None else None})
+        out.append((lag, outer))
+    del _POOL_LAG["recent"][:-POOL_LAG_WINDOW]
+    _record_update_dt(step_before, step_fraction)
+    return out
+
+
+def _pool_lag_summary():
+    """p50/p90/max of the last POOL_LAG_WINDOW pool lags, for /api/stats."""
+    recent = list(_POOL_LAG["recent"])
+    def dist(vals, nd):
+        vals = sorted(v for v in vals if v is not None)
+        if not vals: return None
+        pick = lambda q: vals[min(len(vals) - 1, int(q * len(vals)))]
+        return {"p50": round(pick(0.5), nd), "p90": round(pick(0.9), nd), "max": round(vals[-1], nd)}
+    return {"pools": len(recent), "maxAllowed": CROWDGPT_MAX_STALE_STEPS,
+            "updates": dist([r["updates"] for r in recent], 0),
+            "outerSteps": dist([r["outer"] for r in recent], 3),
+            "ageMinutes": dist([r["ageS"] / 60.0 for r in recent if r["ageS"] is not None], 1)}
+
 # In online mode handle_checkpoints() would otherwise write 4 GB per update.
 AGG_CHECKPOINT_EVERY = 10
 
@@ -4492,6 +4558,9 @@ def _complete_pool_sync(pool: dict):
             pools.pop(pool_id, None)
             _persist_pool_removed(pool_id)
         if out_entry is not None:
+            # For the pool lag apply_round_aggregation records.
+            out_entry["base_step"] = pool.get("base_step")
+            out_entry["activated_at"] = pool.get("activated_at")
             if online:
                 # One update for this pool, now, instead of waiting for the round to end.
                 # _apply_lock serialises the whole call: the norm sanity check reads pre and post
@@ -7306,7 +7375,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     engram_specs = []
     row_lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
     total_applied = 0; total_tokens = 0; clipped_count = 0; rejected_count = 0
-    step_scaled = 0; legacy_steps = 0; step_scales = []; pool_n_refs = []
+    step_scaled = 0; legacy_steps = 0; step_scales = []; pool_n_refs = []; lags = []
     # Validate deltas before mutating global_weights or outer momentum so an all-rejected
     # batch never shifts weights, decays velocity, or advances global_step.
     validated = []
@@ -7525,6 +7594,11 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             else:
                 anchored = False
             with stats_lock: global_step += 1
+            try:
+                lags = _note_pool_lags(ready_pool_list, {v[0] for v in validated},
+                                       step_before, step_fraction)
+            except Exception as e:
+                log.warning(f"⚠️ pool lag not recorded: {e}")
             if CROWDGPT_AGG_MODE == "online":
                 # Credit round weight only once validation and the norm guard both pass.
                 _ROUND_WEIGHT["applied"] += applied_pw
@@ -7552,7 +7626,9 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
               poolNRefs=pool_n_refs,
               stepScaled=step_scaled, legacySteps=legacy_steps, maxDeltaApplyNorm=cap,
               outerMomentum=mom, wteOuterMomentum=wte_mom, stepFraction=round(step_fraction, 4),
-              outerDecay=round(oscale.get("decay", 0.0), 5) if oscale else 0.0)
+              outerDecay=round(oscale.get("decay", 0.0), 5) if oscale else 0.0,
+              poolLag=[l for l, _o in lags],
+              poolLagOuter=[round(o, 3) if o is not None else None for _l, o in lags])
     # The single number that decides whether learning is fast or slow: how much of ||W|| the
     # update actually moved. 0.3%/round over 3h is what v1.5 was doing; the LR is the knob.
     drel = ((norm - pre_norm) / pre_norm) if pre_norm > 0 else 0.0
@@ -7561,6 +7637,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
              f"tokens={total_tokens:,}, norm={norm:.2f}, moved={drel * 100:+.4f}% of ||W||, "
              f"lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
              f"step_scaled={step_scaled}, legacy_steps={legacy_steps}"
+             + (f", pool_lag={[l for l, _o in lags]}" if lags else "")
              + (f", outer_momentum={mom} (wte={wte_mom}, dt={step_fraction:.4f}, decay={oscale.get('decay', 0.0):.5f}, x{oscale.get('factor', 1.0):.3f} update)" if ((mom > 0 or decoupled_wte) and oscale) else ""))
     if HARDEN["LOSS_CHECK_MODE"] == "off":
         # A checkpoint is 2.6 GB of model + 1.4 GB of engram.  Writing it per update would be
@@ -9236,6 +9313,7 @@ def get_stats(request: Request):
             "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"],
             "banThreshold": CROSS_CHECK["BAN_THRESHOLD"]},
         "matchmaking": mm, "byzantineFlagCounts": dict(byzantine_flag_counts),
+        "poolLag": _pool_lag_summary(),
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
             "uploadIntervalHours": HF_UPLOAD_INTERVAL_HOURS,
             "revision": current_hf_revision, "revisionStep": hf_revision_global_step,
