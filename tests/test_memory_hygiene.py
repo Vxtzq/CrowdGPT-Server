@@ -43,13 +43,14 @@ class EveryCollectionTrimsTest(unittest.TestCase):
         import inspect
         src = inspect.getsource(server)
         self.assertIn("_trim_heap()", src)
-        # each gc.collect() should be followed by a trim on the same or next line
+        # each gc.collect() should be followed by a trim on the same or next line. Functions that
+        # tests also run outside the module look it up first: globals().get("_trim_heap").
         lines = src.splitlines()
         missing = []
         for i, line in enumerate(lines):
             if "gc.collect()" in line and "_trim_heap()" not in line:
                 nxt = lines[i + 1] if i + 1 < len(lines) else ""
-                if "_trim_heap()" not in nxt:
+                if "_trim_heap()" not in nxt and 'globals().get("_trim_heap")' not in nxt:
                     missing.append(i + 1)
         self.assertEqual(missing, [], f"gc.collect() without a trim at lines {missing}")
 

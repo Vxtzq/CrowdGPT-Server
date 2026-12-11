@@ -131,8 +131,9 @@ class TaskPayloadAndHfStalenessTests(unittest.TestCase):
                 "engram_bf16.safetensors": {"size": 50, "sha256": "b" * 64},
             },
             "_hf_resolve_url": lambda rev, fn: f"https://hf/{rev}/{fn}",
+            "_HF_REVISIONS": [], "_WEIGHT_SNAPSHOTS": {},
         }
-        _load(("_build_hf_weights_metadata",), ns)
+        _load(("_hf_metadata_from_entry", "_build_hf_weights_metadata"), ns)
         # Default HF_STALE_STEPS=0 requires exact step match
         self.assertIsNone(ns["_build_hf_weights_metadata"]("bf16"))
         self.assertIsNotNone(ns["_build_hf_weights_metadata"]("bf16", target_step=100))
