@@ -304,7 +304,14 @@ CROWDGPT_AGG_MODE = "online"
 # deployed together (an outdated outer_step.py without `decay` previously raised KeyError).
 # 0.7 (~2.7x steady-state Nesterov gain, ~140M-token horizon at 50M/step) avoids the valley-wall
 # oscillation and logit-std inflation observed with 0.9 (~6.7x gain, ~475M horizon) on steps 379..598.
-CROWDGPT_OUTER_MOMENTUM = 0.85
+CROWDGPT_OUTER_MOMENTUM = 0.7
+
+# Decoupled outer momentum for the leading tied embedding table (`wte`, first vocabSize*dim
+# params). With a 151k multilingual vocab, wte receives dense coherent softmax drift and ate
+# 96.9% of update energy under beta=0.85 while the 24-layer trunk got 3.1%. Setting this to 0.0
+# keeps Nesterov momentum on the trunk (0.7) while removing momentum overshoot on wte.
+# Override via CROWDGPT_WTE_OUTER_MOMENTUM (float in [0, 0.99], or "inherit" to match trunk).
+CROWDGPT_WTE_OUTER_MOMENTUM = 0.0
 
 # Fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online mode
 # (default 50M tokens = ~400 true DiLoCo outer steps per 20B tokens, using server-assigned
@@ -386,10 +393,10 @@ CROWDGPT_GATE_FALLBACK = "legacy"
 # dense again.
 CLIENT_CODEC = "sparse"
 try:
-    _sf_env = float(os.getenv("CROWDGPT_SPARSE_FRAC", "0.03125"))
-    CLIENT_SPARSE_FRAC = _sf_env if (math.isfinite(_sf_env) and 0.0 < _sf_env <= 1.0) else 0.03125
+    _sf_env = float(os.getenv("CROWDGPT_SPARSE_FRAC", "0.0625"))
+    CLIENT_SPARSE_FRAC = _sf_env if (math.isfinite(_sf_env) and 0.0 < _sf_env <= 1.0) else 0.0625
 except Exception:
-    CLIENT_SPARSE_FRAC = 0.03125
+    CLIENT_SPARSE_FRAC = 0.0625
 
 # What the coordinator does with a delta that arrives DENSE while it is asking for sparse.
 #
@@ -2007,6 +2014,30 @@ shard_lock = threading.RLock()
 # norm are taken in separate locked blocks, so two interleaved aggregations would compare the
 # norm across each other's writes and trip the sanity gate at random.  One serialisation point.
 _apply_lock = threading.Lock()
+# Delta files currently popped out of `pools` / `ready_pools` and queued for or inside
+# `apply_round_aggregation()`. Protected by `pool_lock` so `_cleanup_tick()` (every 60s)
+# cannot unlink >30-min-old Peer-1 delta files while an online pool waits behind `_apply_lock`.
+_inflight_agg_deltas: Dict[str, int] = {}
+
+
+def _protect_agg_deltas(entries) -> None:
+    """Pin delta paths handed to apply_round_aggregation against orphan cleanup (hold pool_lock)."""
+    for entry in (entries or ()):
+        for item in entry.get("deltas", ()):
+            p = str(item[0])
+            _inflight_agg_deltas[p] = _inflight_agg_deltas.get(p, 0) + 1
+
+
+def _release_agg_deltas(entries) -> None:
+    """Unpin delta paths after apply_round_aggregation completes (hold pool_lock)."""
+    for entry in (entries or ()):
+        for item in entry.get("deltas", ()):
+            p = str(item[0])
+            cnt = _inflight_agg_deltas.get(p, 0) - 1
+            if cnt <= 0:
+                _inflight_agg_deltas.pop(p, None)
+            else:
+                _inflight_agg_deltas[p] = cnt
 # Weight streams in flight.  In round mode the base never moved during a round, so a stream
 # could not be torn; online, an update landing mid-stream would give a client half-old,
 # half-new weights.  An online update waits for this to reach zero (bounded, see below).
@@ -4378,6 +4409,8 @@ def _complete_pool_sync(pool: dict):
                                  "deltas": survivors,
                                  "target_steps": pool.get("target_steps"),
                                  "target_bs": _pool_bs, **stats}
+            if out_entry is not None and online:
+                _protect_agg_deltas([out_entry])
             pools.pop(pool_id, None)
             _persist_pool_removed(pool_id)
         if out_entry is not None:
@@ -4385,9 +4418,13 @@ def _complete_pool_sync(pool: dict):
                 # One update for this pool, now, instead of waiting for the round to end.
                 # _apply_lock serialises the whole call: the norm sanity check reads pre and post
                 # in two separate locked blocks and would otherwise straddle another aggregation.
-                with _apply_lock:
-                    _wait_no_serving()
-                    apply_round_aggregation([out_entry])
+                try:
+                    with _apply_lock:
+                        _wait_no_serving()
+                        apply_round_aggregation([out_entry])
+                finally:
+                    with pool_lock:
+                        _release_agg_deltas([out_entry])
             else:
                 with pool_lock:
                     ready_pools.append(out_entry)
@@ -5170,6 +5207,7 @@ def _sweep_orphans():
         for e in ready_pools:
             for item in e.get("deltas", []):
                 live.add(str(item[0]))
+        live.update(_inflight_agg_deltas.keys())
     n = 0
     for pat in ("merged_*.bin", "tmp_*.bin"):
         for f in DELTA_TEMP_DIR.glob(pat):
@@ -5285,6 +5323,7 @@ def _cleanup_tick():
         for _e in ready_pools:
             for _it in _e.get("deltas", []):
                 _live.add(str(_it[0]))
+        _live.update(_inflight_agg_deltas.keys())
     _tn = time.time()
     for f in DELTA_TEMP_DIR.glob("delta_*.bin"):
         try:
@@ -5366,12 +5405,18 @@ def round_watchdog():
                         _complete_pool_sync(p)
                     with pool_lock:
                         ready = list(ready_pools); ready_pools.clear()
+                        if ready:
+                            _protect_agg_deltas(ready)
                     success = False; loss_rejected = False
                     if ready:
                         step_before = global_step
                         if HARDEN["LOSS_CHECK_MODE"] == "enforce": _ensure_rollback_point()
-                        with _apply_lock:
-                            apply_round_aggregation(ready)
+                        try:
+                            with _apply_lock:
+                                apply_round_aggregation(ready)
+                        finally:
+                            with pool_lock:
+                                _release_agg_deltas(ready)
                         success = global_step > step_before
                         if not success: log.warning("⚠️ Aggregation was a no-op; chunk will NOT advance")
                         elif HARDEN["LOSS_CHECK_MODE"] != "off":
@@ -6191,15 +6236,113 @@ def outer_momentum() -> float:
     return _resolve_outer_momentum(raw if (raw is not None and raw != "") else CROWDGPT_OUTER_MOMENTUM)
 
 
+def wte_outer_momentum() -> float:
+    """Outer momentum for the leading ``wte`` embedding slice.
+
+    Defaults to ``CROWDGPT_WTE_OUTER_MOMENTUM`` (0.0). Set env ``CROWDGPT_WTE_OUTER_MOMENTUM``
+    to ``"inherit"`` (or ``"same"``) to match the trunk ``outer_momentum()``.
+    """
+    raw = os.getenv("CROWDGPT_WTE_OUTER_MOMENTUM")
+    if raw is not None and raw.strip().lower() in ("inherit", "same"):
+        return outer_momentum()
+    return _resolve_outer_momentum(raw if (raw is not None and raw != "") else CROWDGPT_WTE_OUTER_MOMENTUM)
+
+
+def _wte_param_slice_end() -> int:
+    """End offset of the leading tied ``wte`` table inside the flat base parameter vector.
+
+    Returns 0 when ``MODEL_SIZE <= vocabSize * dim`` (e.g. tiny synthetic unit-test models)
+    so decoupled ``wte`` momentum only activates on real full-model layouts.
+    """
+    try:
+        n_wte = int(MODEL_CONFIG.get("vocabSize", 0)) * int(MODEL_CONFIG.get("dim", 0))
+    except Exception:
+        return 0
+    return n_wte if (0 < n_wte < MODEL_SIZE) else 0
+
+
+def _scatter_base_delta_decoupled(weights: torch.Tensor, grad_buf: torch.Tensor, df,
+                                  eff: float, oscale: dict, wte_oscale: dict,
+                                  wte_end: int, wte_mom: float) -> None:
+    """Stream-scatter one base delta with decoupled outer momentum on ``[:wte_end]`` vs ``[wte_end:]``."""
+    w_wte = wte_oscale["weight"] * eff
+    b_wte = (wte_oscale["buffer"] * eff) if wte_mom > 0.0 else 0.0
+    w_tr = oscale["weight"] * eff
+    b_tr = (oscale["buffer"] * eff) if oscale.get("decay", 0.0) > 0.0 else 0.0
+    if getattr(df, "base_codec", "dense") == "sparse":
+        with open(df.path, "rb") as f:
+            f.seek(df.base_offset)
+            raw = f.read(df.base_bytes)
+        if len(raw) != df.base_bytes:
+            raise ValueError("short base delta")
+        idx, vals = _parse_sparse_block(raw, df.model_size)
+        if idx.numel() == 0:
+            return
+        if idx.numel() == 1 or bool((idx[1:] >= idx[:-1]).all()):
+            split = int(torch.searchsorted(idx, wte_end, right=False).item())
+            idx_w, vals_w = idx[:split], vals[:split]
+            idx_t, vals_t = idx[split:], vals[split:]
+        else:
+            mask = idx < wte_end
+            idx_w, vals_w = idx[mask], vals[mask]
+            idx_t, vals_t = idx[~mask], vals[~mask]
+        if idx_w.numel():
+            weights[:df.model_size].index_add_(0, idx_w, vals_w * w_wte)
+            if b_wte != 0.0:
+                grad_buf[:df.model_size].index_add_(0, idx_w, vals_w * b_wte)
+        if idx_t.numel():
+            weights[:df.model_size].index_add_(0, idx_t, vals_t * w_tr)
+            if b_tr != 0.0:
+                grad_buf[:df.model_size].index_add_(0, idx_t, vals_t * b_tr)
+        return
+    # Dense fallback: stream in bounded 4M-param chunks (~16 MB fp32)
+    chunk_params = 4_000_000
+    with open(df.path, "rb") as f:
+        f.seek(df.base_offset)
+        off = 0
+        while off < df.model_size:
+            cnt = min(chunk_params, df.model_size - off)
+            raw = f.read(cnt * 2)
+            if len(raw) < cnt * 2:
+                raise ValueError("short base delta")
+            arr = torch.from_numpy(np.frombuffer(raw, dtype=np.int16).copy()).view(torch.bfloat16).to(torch.float32)
+            end = off + cnt
+            if end <= wte_end:
+                weights[off:end].add_(arr, alpha=w_wte)
+                if b_wte != 0.0:
+                    grad_buf[off:end].add_(arr, alpha=b_wte)
+            elif off >= wte_end:
+                weights[off:end].add_(arr, alpha=w_tr)
+                if b_tr != 0.0:
+                    grad_buf[off:end].add_(arr, alpha=b_tr)
+            else:
+                cut = wte_end - off
+                weights[off:wte_end].add_(arr[:cut], alpha=w_wte)
+                if b_wte != 0.0:
+                    grad_buf[off:wte_end].add_(arr[:cut], alpha=b_wte)
+                weights[wte_end:end].add_(arr[cut:], alpha=w_tr)
+                if b_tr != 0.0:
+                    grad_buf[wte_end:end].add_(arr[cut:], alpha=b_tr)
+            off = end
+
+
 OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
 
 
 def _outer_momentum_config_sig() -> dict:
-    return {
-        "momentum": round(float(outer_momentum()), 6),
+    mom = round(float(outer_momentum()), 6)
+    sig = {
+        "momentum": mom,
         "target_lr": float(CROSS_CHECK.get("TARGET_LR", LEGACY_CLIENT_LR)),
         "online_step_tokens": int(ONLINE_STEP_TOKENS),
     }
+    _wfn = globals().get("wte_outer_momentum")
+    _wend_fn = globals().get("_wte_param_slice_end")
+    if callable(_wfn) and (not callable(_wend_fn) or _wend_fn() > 0):
+        wm = round(float(_wfn()), 6)
+        if abs(wm - mom) > 1e-9:
+            sig["wte_momentum"] = wm
+    return sig
 
 
 def _outer_grad_buffer():
@@ -6686,9 +6829,11 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 except Exception: pass
         return
     mom = outer_momentum()
-    grad_buf = _outer_grad_buffer() if mom > 0 else None
-    if mom > 0 and grad_buf is None:
-        mom = 0.0
+    wte_end = _wte_param_slice_end()
+    wte_mom = wte_outer_momentum() if wte_end > 0 else mom
+    grad_buf = _outer_grad_buffer() if (mom > 0 or wte_mom > 0) else None
+    if (mom > 0 or wte_mom > 0) and grad_buf is None:
+        mom = 0.0; wte_mom = 0.0
     engram_specs = []
     row_lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
     total_applied = 0; total_tokens = 0; clipped_count = 0; rejected_count = 0
@@ -6764,13 +6909,21 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     # multi-step DiLoCo time constant and cuts online single-pool noise by ~4x.
     applied_pw = sum(pw_i * w_i for _pid, _p, w_i, _df, _eff, pw_i in validated)
     step_fraction = min(1.0, max(0.0, applied_pw)) if CROWDGPT_AGG_MODE == "online" else 1.0
-    if mom > 0:
+    decoupled_wte = (grad_buf is not None and wte_end > 0 and abs(wte_mom - mom) > 1e-9)
+    if mom > 0 or decoupled_wte:
         try:
             oscale = _outer_scales(lr=lr, momentum=mom, step_fraction=step_fraction)
         except TypeError:
             oscale = _outer_scales(lr=lr, momentum=mom)
     else:
         oscale = None
+    if decoupled_wte:
+        try:
+            wte_oscale = _outer_scales(lr=lr, momentum=wte_mom, step_fraction=step_fraction)
+        except TypeError:
+            wte_oscale = _outer_scales(lr=lr, momentum=wte_mom)
+    else:
+        wte_oscale = None
     with shard_lock:
         # Measure pre_norm BEFORE momentum carry and weight decay so the sanity gate
         # checks the true pre-update norm.
@@ -6785,12 +6938,31 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             #   w += carry * v_{t-1}; v <- decay * v_{t-1}; then v += -sum(eff * d).
             # Guard against a partial deploy where an older outer_step.py lacks "decay" so
             # we log loudly instead of raising KeyError and freezing global_step.
-            global_weights.add_(grad_buf, alpha=oscale["carry"])
-            if "decay" in oscale:
-                grad_buf.mul_(oscale["decay"])
+            if not decoupled_wte:
+                global_weights.add_(grad_buf, alpha=oscale["carry"])
+                if "decay" in oscale:
+                    grad_buf.mul_(oscale["decay"])
+                else:
+                    log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
+                    grad_buf.zero_()
             else:
-                log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
-                grad_buf.zero_()
+                if mom > 0.0:
+                    global_weights[wte_end:].add_(grad_buf[wte_end:], alpha=oscale["carry"])
+                    if "decay" in oscale:
+                        grad_buf[wte_end:].mul_(oscale["decay"])
+                    else:
+                        log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
+                        grad_buf[wte_end:].zero_()
+                else:
+                    grad_buf[wte_end:].zero_()
+                if wte_mom > 0.0:
+                    global_weights[:wte_end].add_(grad_buf[:wte_end], alpha=wte_oscale["carry"])
+                    if "decay" in wte_oscale:
+                        grad_buf[:wte_end].mul_(wte_oscale["decay"])
+                    else:
+                        grad_buf[:wte_end].zero_()
+                else:
+                    grad_buf[:wte_end].zero_()
         if wd > 0.0:
             global_weights.mul_(1.0 - lr * wd * applied_pw)
     try:
@@ -6800,6 +6972,9 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                     with shard_lock:
                         if grad_buf is None:
                             stream_add_base_delta(global_weights, df, lr * eff)
+                        elif decoupled_wte:
+                            _scatter_base_delta_decoupled(global_weights, grad_buf, df, eff,
+                                                          oscale, wte_oscale, wte_end, wte_mom)
                         else:
                             stream_add_base_delta_pair(global_weights,
                                                        oscale["weight"] * eff,
@@ -6899,7 +7074,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
               poolWeights=[round(x, 4) for x in pool_w], stepScales=sorted(set(step_scales)),
               poolNRefs=pool_n_refs,
               stepScaled=step_scaled, legacySteps=legacy_steps, maxDeltaApplyNorm=cap,
-              outerMomentum=mom, stepFraction=round(step_fraction, 4),
+              outerMomentum=mom, wteOuterMomentum=wte_mom, stepFraction=round(step_fraction, 4),
               outerDecay=round(oscale.get("decay", 0.0), 5) if oscale else 0.0)
     # The single number that decides whether learning is fast or slow: how much of ||W|| the
     # update actually moved. 0.3%/round over 3h is what v1.5 was doing; the LR is the knob.
@@ -6909,7 +7084,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
              f"tokens={total_tokens:,}, norm={norm:.2f}, moved={drel * 100:+.4f}% of ||W||, "
              f"lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
              f"step_scaled={step_scaled}, legacy_steps={legacy_steps}"
-             + (f", outer_momentum={mom} (dt={step_fraction:.4f}, decay={oscale.get('decay', 0.0):.5f}, x{oscale.get('factor', 1.0):.3f} update)" if (mom > 0 and oscale) else ""))
+             + (f", outer_momentum={mom} (wte={wte_mom}, dt={step_fraction:.4f}, decay={oscale.get('decay', 0.0):.5f}, x{oscale.get('factor', 1.0):.3f} update)" if ((mom > 0 or decoupled_wte) and oscale) else ""))
     if HARDEN["LOSS_CHECK_MODE"] == "off":
         # A checkpoint is 2.6 GB of model + 1.4 GB of engram.  Writing it per update would be
         # ~4 GB every few minutes in online mode; every AGG_CHECKPOINT_EVERY updates keeps the
@@ -7157,6 +7332,7 @@ def get_round_status(request: Request):
         "hfDirectDownloads": bool(_build_hf_weights_metadata("bf16")),
         "requiredDeltaCodec": CLIENT_CODEC, "sparseFrac": CLIENT_SPARSE_FRAC,
         "engramCodec": CLIENT_ENGRAM_CODEC, "engramCodecPolicy": ENGRAM_CODEC_POLICY,
+        "outerMomentum": outer_momentum(), "wteOuterMomentum": wte_outer_momentum(),
         "minClientVersion": _min_client_version or None,
         "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
