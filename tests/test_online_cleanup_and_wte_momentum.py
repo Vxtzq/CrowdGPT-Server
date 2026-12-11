@@ -1,0 +1,502 @@
+"""Regression tests for:
+1. Online/round aggregation in-flight delta protection against `_cleanup_tick` / `_sweep_orphans`
+   (prevents 60s cleanup from unlinking >30-min-old Peer-1 deltas while queued behind `_apply_lock`).
+2. Decoupled `wte` outer momentum (`CROWDGPT_WTE_OUTER_MOMENTUM=0.0`, trunk `CROWDGPT_OUTER_MOMENTUM=0.7`)
+   and updated `CROWDGPT_SPARSE_FRAC` default (`0.0625`).
+"""
+
+import ast
+import json
+import logging
+import math
+import os
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Dict, List, Optional
+from unittest import mock
+
+import numpy as np
+
+SERVER_DIR = Path(__file__).resolve().parents[1]
+SERVER_PY = SERVER_DIR / "server.py"
+SOURCE = SERVER_PY.read_text(encoding="utf-8")
+TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
+
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+import outer_step  # noqa: E402
+
+try:
+    import torch
+    import krum_stream
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
+
+
+def _load_server_funcs(names, ns):
+    body = []
+    for node in TREE.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+            node.decorator_list = []
+            body.append(node)
+    found = {n.name for n in body}
+    missing = set(names) - found
+    if missing:
+        raise AssertionError(f"Missing functions in server.py: {sorted(missing)}")
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER_PY), "exec"), ns)
+    return ns
+
+
+def _write_sparse_delta_file(path: Path, model_size: int, idx: list, vals: list) -> Path:
+    meta = json.dumps({
+        "delta_norm": float(math.sqrt(sum(v * v for v in vals))),
+        "tokensProcessed": 1000,
+        "baseCodec": "sparse",
+        "baseBytes": 12 + len(idx) * 6,
+        "baseCount": len(idx),
+    }).encode("utf-8")
+    idx_bytes = np.asarray(idx, dtype=np.uint32).tobytes()
+    val_bytes = torch.tensor(vals, dtype=torch.bfloat16).view(torch.int16).numpy().astype(np.uint16).tobytes()
+    block = b"SPK1" + struct.pack("<II", len(idx), model_size) + idx_bytes + val_bytes
+    with open(path, "wb") as f:
+        f.write(struct.pack("<I", len(meta)))
+        f.write(meta)
+        f.write(block)
+        f.write(struct.pack("<I", 0))
+    return path
+
+
+def _write_dense_delta_file(path: Path, vals: list) -> Path:
+    meta = json.dumps({
+        "delta_norm": float(math.sqrt(sum(v * v for v in vals))),
+        "tokensProcessed": 1000,
+    }).encode("utf-8")
+    val_bytes = torch.tensor(vals, dtype=torch.bfloat16).view(torch.int16).numpy().astype(np.uint16).tobytes()
+    with open(path, "wb") as f:
+        f.write(struct.pack("<I", len(meta)))
+        f.write(meta)
+        f.write(val_bytes)
+        f.write(struct.pack("<I", 0))
+    return path
+
+
+class InflightDeltaCleanupProtectionTests(unittest.TestCase):
+    def _make_cleanup_ns(self, tmpdir: Path):
+        log = logging.getLogger("test_inflight_cleanup")
+        log.addHandler(logging.NullHandler())
+        delta_dir = tmpdir / "pending_deltas"
+        delta_dir.mkdir(exist_ok=True)
+        work_tmp = tmpdir / "work_tmp"
+        work_tmp.mkdir(exist_ok=True)
+        ns = {
+            "os": os, "gc": SimpleNamespace(collect=lambda: 0), "time": time,
+            "threading": threading, "Path": Path, "Dict": Dict, "Optional": Optional,
+            "log": log,
+            "DELTA_TEMP_DIR": delta_dir,
+            "WORK_TMP": work_tmp,
+            "pool_lock": threading.Lock(),
+            "shard_lock": threading.RLock(),
+            "pools": {},
+            "ready_pools": [],
+            "_inflight_agg_deltas": {},
+            "round_state": {"is_aggregating": False},
+            "_auth_rate_lock": threading.Lock(),
+            "_register_attempts": {}, "_login_attempts": {},
+            "_reset_requests": {}, "_reset_attempts": {},
+            "active_clients": {}, "_WAITERS": {},
+            "client_hardware": {}, "client_last_submit": {},
+            "blacklisted_subnets": {}, "banned_client_keys": {}, "banned_users": {},
+            "db": {"tasks": {}, "shardMeta": {}, "pendingSubmissions": {}},
+            "FL_CONFIG": {"IP_TIMEOUT_S": 900, "SHARD_TIMEOUT_S": 1800},
+            "HARDEN": {"MIN_FREE_DISK_TASK_BYTES": 1},
+            "_last_disk_warn": {"t": 0.0},
+            "_cleanup_expired_uploads": lambda: None,
+            "_pool_cleanup_tick": lambda: None,
+            "_free_disk_bytes": lambda: 10**12,
+            "_disk_report": lambda: "ok",
+            "_trim_heap": lambda: 0.0,
+        }
+        return _load_server_funcs(
+            ("_protect_agg_deltas", "_release_agg_deltas", "_sweep_orphans", "_cleanup_tick"),
+            ns,
+        )
+
+    def test_cleanup_tick_preserves_old_inflight_delta_and_deletes_orphan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_cleanup_ns(Path(tmp))
+            ddir = ns["DELTA_TEMP_DIR"]
+            pinned = ddir / "delta_peer1_old.bin"
+            orphan = ddir / "delta_orphan_old.bin"
+            pinned.write_bytes(b"pinned")
+            orphan.write_bytes(b"orphan")
+            old_ts = time.time() - 2700  # 45 minutes old (> 1800s cutoff)
+            os.utime(pinned, (old_ts, old_ts))
+            os.utime(orphan, (old_ts, old_ts))
+
+            entry = {"pool_id": "p1", "deltas": [(str(pinned), 0.5)]}
+            with ns["pool_lock"]:
+                ns["_protect_agg_deltas"]([entry])
+
+            ns["_cleanup_tick"]()
+            self.assertTrue(pinned.exists(), "in-flight delta must survive _cleanup_tick")
+            self.assertFalse(orphan.exists(), "unreferenced >30m orphan must be cleaned up")
+
+            with ns["pool_lock"]:
+                ns["_release_agg_deltas"]([entry])
+            self.assertEqual(ns["_inflight_agg_deltas"], {})
+
+            ns["_cleanup_tick"]()
+            self.assertFalse(pinned.exists(), "released >30m delta should be cleaned up")
+
+    def test_protect_release_refcounts_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_cleanup_ns(Path(tmp))
+            e = {"deltas": [("/tmp/delta_a.bin", 1.0)]}
+            ns["_protect_agg_deltas"]([e])
+            ns["_protect_agg_deltas"]([e])
+            self.assertEqual(ns["_inflight_agg_deltas"]["/tmp/delta_a.bin"], 2)
+            ns["_release_agg_deltas"]([e])
+            self.assertEqual(ns["_inflight_agg_deltas"]["/tmp/delta_a.bin"], 1)
+            ns["_release_agg_deltas"]([e])
+            self.assertNotIn("/tmp/delta_a.bin", ns["_inflight_agg_deltas"])
+
+    def test_sweep_orphans_preserves_inflight_merged_delta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_cleanup_ns(Path(tmp))
+            m = ns["DELTA_TEMP_DIR"] / "merged_pool1_123.bin"
+            m.write_bytes(b"merged")
+            old_ts = time.time() - 30 * 3600  # 30 hours old (> 24h cutoff)
+            os.utime(m, (old_ts, old_ts))
+            ns["_protect_agg_deltas"]([{"deltas": [(str(m), 1.0)]}])
+            ns["_sweep_orphans"]()
+            self.assertTrue(m.exists())
+            ns["_release_agg_deltas"]([{"deltas": [(str(m), 1.0)]}])
+            ns["_sweep_orphans"]()
+            self.assertFalse(m.exists())
+
+    def test_complete_pool_sync_pins_before_pop_and_releases_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_cleanup_ns(Path(tmp))
+            ddir = ns["DELTA_TEMP_DIR"]
+            p1 = ddir / "delta_peer1_old.bin"
+            p2 = ddir / "delta_peer2_new.bin"
+            p1.write_bytes(b"p1")
+            p2.write_bytes(b"p2")
+            old_ts = time.time() - 3600  # 60 minutes old
+            os.utime(p1, (old_ts, old_ts))
+
+            pool = {
+                "pool_id": "pool_race",
+                "clients": ["c1", "c2"],
+                "chunk_idx": 1,
+                "target_steps": 500,
+                "hardware_sig": ("CUDA", 2),
+                "deltas": {"c1": str(p1), "c2": str(p2)},
+            }
+            ns["pools"]["pool_race"] = pool
+            ns["CROWDGPT_AGG_MODE"] = "online"
+            ns["CROSS_CHECK"] = {"TARGET_BATCH_SIZE": 2}
+            ns["POWER"] = {"SOLO_WEIGHT": 1.0}
+            ns["POWER_POOL_ID"] = "power"
+            ns["MODEL_SIZE"] = 16
+            ns["_apply_lock"] = threading.Lock()
+            ns["PUB"] = SimpleNamespace(event=lambda *a, **kw: None)
+            ns["_persist_pool_status"] = lambda *a, **kw: None
+            ns["_persist_pool_removed"] = lambda *a, **kw: None
+            ns["_run_pool_cross_check"] = lambda _p: [(str(p1), 0.5), (str(p2), 0.5)]
+            ns["_pub_pool_result"] = lambda *a, **kw: None
+            ns["_pool_delta_stats"] = lambda _s: {"tokens": 2000, "optimizerSteps": 10}
+            ns["_any_sparse"] = lambda _s: True
+            ns["_wait_no_serving"] = lambda: ns["_cleanup_tick"]()  # simulate 60s sweep mid-wait!
+
+            seen_p1_alive = []
+            def _fake_apply(entries):
+                # Pool has already been popped from `pools`, AND `_cleanup_tick` just ran!
+                self.assertNotIn("pool_race", ns["pools"])
+                seen_p1_alive.append(p1.exists())
+                raise RuntimeError("simulated agg failure")
+
+            ns["apply_round_aggregation"] = _fake_apply
+            _load_server_funcs(("_complete_pool_sync",), ns)
+            ns["_complete_pool_sync"](pool)
+
+            self.assertEqual(seen_p1_alive, [True], "Peer 1 >30m delta must not be deleted while queued")
+            self.assertEqual(ns["_inflight_agg_deltas"], {}, "in-flight pin must release even on exception")
+
+
+@unittest.skipUnless(HAS_TORCH, "needs torch")
+class DecoupledWteMomentumTests(unittest.TestCase):
+    def _make_mom_ns(self, model_size=16, vocab=4, dim=2, mom_default=0.7, wte_default=0.0):
+        return _load_server_funcs(
+            ("outer_momentum", "wte_outer_momentum", "_wte_param_slice_end",
+             "_outer_momentum_config_sig", "_scatter_base_delta_decoupled"),
+            {
+                "os": os, "np": np, "torch": torch,
+                "MODEL_SIZE": model_size,
+                "MODEL_CONFIG": {"vocabSize": vocab, "dim": dim},
+                "CROWDGPT_OUTER_MOMENTUM": mom_default,
+                "CROWDGPT_WTE_OUTER_MOMENTUM": wte_default,
+                "CROSS_CHECK": {"TARGET_LR": 1e-4},
+                "LEGACY_CLIENT_LR": 1e-4,
+                "ONLINE_STEP_TOKENS": 50_000_000,
+                "_resolve_outer_momentum": outer_step.resolve_momentum,
+                "_parse_sparse_block": krum_stream._parse_sparse,
+            },
+        )
+
+    def test_defaults_and_env_overrides(self):
+        self.assertIn("CROWDGPT_OUTER_MOMENTUM = 0.7", SOURCE)
+        self.assertIn("CROWDGPT_WTE_OUTER_MOMENTUM = 0.0", SOURCE)
+        self.assertIn('os.getenv("CROWDGPT_SPARSE_FRAC", "0.0625")', SOURCE)
+
+        ns = self._make_mom_ns()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CROWDGPT_OUTER_MOMENTUM", None)
+            os.environ.pop("CROWDGPT_WTE_OUTER_MOMENTUM", None)
+            self.assertAlmostEqual(ns["outer_momentum"](), 0.7)
+            self.assertAlmostEqual(ns["wte_outer_momentum"](), 0.0)
+        with mock.patch.dict(os.environ, {"CROWDGPT_WTE_OUTER_MOMENTUM": "0.3"}):
+            self.assertAlmostEqual(ns["wte_outer_momentum"](), 0.3)
+        with mock.patch.dict(os.environ, {"CROWDGPT_OUTER_MOMENTUM": "0.75", "CROWDGPT_WTE_OUTER_MOMENTUM": "inherit"}):
+            self.assertAlmostEqual(ns["wte_outer_momentum"](), 0.75)
+
+    def test_wte_param_slice_end_skips_synthetic_small_models(self):
+        # Like test_aggregation_v2 (MODEL_SIZE=8 with real MODEL_CONFIG 151669*1536)
+        ns_small = self._make_mom_ns(model_size=8, vocab=151669, dim=1536)
+        self.assertEqual(ns_small["_wte_param_slice_end"](), 0)
+        # Real layout where wte is a proper prefix
+        ns_real = self._make_mom_ns(model_size=16, vocab=4, dim=2)
+        self.assertEqual(ns_real["_wte_param_slice_end"](), 8)
+
+    def test_decoupled_sparse_and_dense_match_analytical_reference(self):
+        model_size, wte_end = 16, 8
+        ns = self._make_mom_ns(model_size=model_size, vocab=4, dim=2)
+        lr, dt, mom = 0.7, 0.25, 0.7
+
+        for wte_mom in (0.0, 0.3):
+            for mode in ("sparse_sorted", "sparse_unsorted", "dense"):
+                w = torch.zeros(model_size, dtype=torch.float32)
+                g = torch.zeros(model_size, dtype=torch.float32)
+                # Put stale velocity in wte when wte_mom == 0.0 to ensure it gets wiped
+                if wte_mom == 0.0:
+                    g[:wte_end].fill_(99.0)
+                w_ref = torch.zeros(model_size, dtype=torch.float32)
+                g_ref = torch.zeros(model_size, dtype=torch.float32)
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    for step in range(3):
+                        vals_list = [0.05 * (step + 1) * ((i % 5) - 2) for i in range(model_size)]
+                        # Quantize reference to bf16 to match wire precision
+                        d_vec = torch.tensor(vals_list, dtype=torch.bfloat16).float()
+                        p = Path(tmp) / f"d_{step}.bin"
+                        if mode == "sparse_sorted":
+                            _write_sparse_delta_file(p, model_size, list(range(model_size)), vals_list)
+                        elif mode == "sparse_unsorted":
+                            order = list(reversed(range(model_size)))
+                            _write_sparse_delta_file(p, model_size, order, [vals_list[i] for i in order])
+                        else:
+                            _write_dense_delta_file(p, vals_list)
+                        df = krum_stream.open_delta(str(p), model_size)
+
+                        oscale = outer_step.streaming_scales(lr=lr, momentum=mom, step_fraction=dt)
+                        wte_oscale = outer_step.streaming_scales(lr=lr, momentum=wte_mom, step_fraction=dt)
+
+                        # Pre-scatter carry + decay (exact server.py decoupled branch)
+                        w[wte_end:].add_(g[wte_end:], alpha=oscale["carry"])
+                        g[wte_end:].mul_(oscale["decay"])
+                        if wte_mom > 0.0:
+                            w[:wte_end].add_(g[:wte_end], alpha=wte_oscale["carry"])
+                            g[:wte_end].mul_(wte_oscale["decay"])
+                        else:
+                            g[:wte_end].zero_()
+
+                        ns["_scatter_base_delta_decoupled"](w, g, df, dt, oscale, wte_oscale, wte_end, wte_mom)
+
+                        # Analytical reference per slice
+                        w_ref[wte_end:] += oscale["carry"] * g_ref[wte_end:]
+                        g_ref[wte_end:] *= oscale["decay"]
+                        w_ref[wte_end:] += oscale["weight"] * dt * d_vec[wte_end:]
+                        g_ref[wte_end:] += oscale["buffer"] * dt * d_vec[wte_end:]
+
+                        if wte_mom > 0.0:
+                            w_ref[:wte_end] += wte_oscale["carry"] * g_ref[:wte_end]
+                            g_ref[:wte_end] *= wte_oscale["decay"]
+                            w_ref[:wte_end] += wte_oscale["weight"] * dt * d_vec[:wte_end]
+                            g_ref[:wte_end] += wte_oscale["buffer"] * dt * d_vec[:wte_end]
+                        else:
+                            w_ref[:wte_end] += lr * dt * d_vec[:wte_end]
+                            g_ref[:wte_end].zero_()
+
+                self.assertTrue(torch.allclose(w, w_ref, atol=1e-5), f"weights mismatch ({mode}, wte_mom={wte_mom})")
+                self.assertTrue(torch.allclose(g, g_ref, atol=1e-5), f"grad_buf mismatch ({mode}, wte_mom={wte_mom})")
+                if wte_mom == 0.0:
+                    self.assertEqual(float(g[:wte_end].abs().max()), 0.0)
+
+    def test_outer_momentum_config_sig_includes_wte_only_when_decoupled(self):
+        ns = self._make_mom_ns(model_size=16, vocab=4, dim=2, mom_default=0.7, wte_default=0.0)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CROWDGPT_OUTER_MOMENTUM", None)
+            os.environ.pop("CROWDGPT_WTE_OUTER_MOMENTUM", None)
+            sig = ns["_outer_momentum_config_sig"]()
+            self.assertEqual(sig["momentum"], 0.7)
+            self.assertEqual(sig["wte_momentum"], 0.0)
+        with mock.patch.dict(os.environ, {"CROWDGPT_WTE_OUTER_MOMENTUM": "inherit"}):
+            sig_same = ns["_outer_momentum_config_sig"]()
+            self.assertNotIn("wte_momentum", sig_same)
+
+
+@unittest.skipUnless(HAS_TORCH, "needs torch")
+class DiskBackedWeightEmaTests(unittest.TestCase):
+    def _make_ema_ns(self, tmpdir: Path, model_size=24, eng_size=12, decay=0.95):
+        import gc as _gc
+        log = logging.getLogger("test_weight_ema")
+        log.addHandler(logging.NullHandler())
+        ns = {
+            "os": os, "gc": _gc, "json": json, "math": math, "np": np, "torch": torch,
+            "Path": Path, "Optional": Optional, "log": log,
+            "MODEL_SIZE": model_size,
+            "CROWDGPT_WEIGHT_EMA_DECAY": decay,
+            "EMA_WEIGHTS_FILE": tmpdir / "ema_weights.f32",
+            "EMA_ENGRAM_FILE": tmpdir / "ema_engram.f32",
+            "_EMA": {"model": None, "engram": None, "updates": 0, "step": 0},
+            "global_step": 100,
+            "global_weights": torch.full((model_size,), 2.0, dtype=torch.float32),
+            "global_engram_weights": torch.full((eng_size,), 5.0, dtype=torch.float32),
+            "HARDEN": {"MIN_FREE_DISK_UPLOAD_BYTES": 0},
+            "_mem_guard": lambda *_a, **_kw: True,
+            "_free_disk_bytes": lambda: 10**12,
+            "_drop_page_cache": lambda _p: None,
+            "_trim_heap": lambda: 0.0,
+        }
+        return _load_server_funcs(
+            ("weight_ema_decay", "_reset_weight_ema", "_seed_memmap_from_tensor",
+             "_ensure_weight_ema_buffers", "_update_weight_ema"),
+            ns,
+        )
+
+    def test_ema_seeds_unbiased_compounds_fractionally_persists_and_resets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            ns = self._make_ema_ns(tpath, model_size=24, eng_size=12, decay=0.8)
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("CROWDGPT_WEIGHT_EMA_DECAY", None)
+                # First call seeds from initial weights (2.0 / 5.0), then moves to new weights (4.0 / 9.0)
+                self.assertTrue(ns["_ensure_weight_ema_buffers"]())
+                self.assertTrue(torch.allclose(ns["_EMA"]["model"], torch.full((24,), 2.0)))
+                self.assertTrue(torch.allclose(ns["_EMA"]["engram"], torch.full((12,), 5.0)))
+
+                # Apply 4 fractional steps of dt=0.25 with weights at 4.0 / 9.0:
+                # 4 steps of decay**0.25 must compound to exact single-step decay=0.8!
+                ns["global_weights"].fill_(4.0)
+                ns["global_engram_weights"].fill_(9.0)
+                for s in range(1, 5):
+                    d_eff = ns["_update_weight_ema"](0.25, 100 + s, chunk=7)
+                    self.assertAlmostEqual(d_eff, 0.8 ** 0.25, places=6)
+
+                # After dt_total = 1.0: ema = 0.8 * 2.0 + 0.2 * 4.0 = 2.4; engram = 0.8 * 5 + 0.2 * 9 = 5.8
+                self.assertTrue(torch.allclose(ns["_EMA"]["model"], torch.full((24,), 2.4), atol=1e-5))
+                self.assertTrue(torch.allclose(ns["_EMA"]["engram"], torch.full((12,), 5.8), atol=1e-5))
+                self.assertEqual(ns["_EMA"]["updates"], 4)
+                self.assertEqual(ns["_EMA"]["step"], 104)
+
+                # Simulate server restart: reopen from disk without re-seeding
+                ns["_EMA"]["model"] = None
+                ns["_EMA"]["engram"] = None
+                ns["_EMA"]["updates"] = 0
+                import gc
+                gc.collect()
+                self.assertTrue(ns["_ensure_weight_ema_buffers"]())
+                self.assertTrue(torch.allclose(ns["_EMA"]["model"], torch.full((24,), 2.4), atol=1e-5))
+                self.assertEqual(ns["_EMA"]["updates"], 4)
+
+                # Reset clears handles and unlinks disk files cleanly
+                ns["_reset_weight_ema"]()
+                self.assertFalse((tpath / "ema_weights.f32").exists())
+                self.assertFalse((tpath / "ema_engram.f32").exists())
+                self.assertEqual(ns["_EMA"]["updates"], 0)
+
+    def test_ema_disabled_when_env_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_ema_ns(Path(tmp))
+            with mock.patch.dict(os.environ, {"CROWDGPT_WEIGHT_EMA_DECAY": "0"}):
+                self.assertEqual(ns["weight_ema_decay"](), 0.0)
+                self.assertIsNone(ns["_update_weight_ema"](0.5, 101))
+                self.assertFalse((Path(tmp) / "ema_weights.f32").exists())
+
+
+class HfOutboundRingBufferTests(unittest.TestCase):
+    def _make_hf_ns(self, stale_steps=128):
+        log = logging.getLogger("test_hf_ring")
+        log.addHandler(logging.NullHandler())
+        ns = {
+            "Optional": Optional, "List": List, "log": log,
+            "HF_ENABLED": True,
+            "HF_REPO_ID": "Vxtzq/Crowd-v1.6",
+            "HF_WEIGHT_FILES": ["model_bf16.safetensors", "engram_bf16.safetensors"],
+            "HF_STALE_STEPS": stale_steps,
+            "HF_REVISION_RING_MAX": 4,
+            "hf_info_lock": threading.Lock(),
+            "current_hf_revision": None,
+            "hf_revision_global_step": 0,
+            "hf_files_info": {},
+            "_HF_REVISIONS": [],
+            "_WEIGHT_SNAPSHOTS": {},
+            "global_step": 2670,
+            "_hf_resolve_url": lambda rev, fn: f"https://hf.co/{rev}/{fn}",
+            "_refresh_hf_file_info": lambda rev: {
+                "model_bf16.safetensors": {"size": 1315574872, "sha256": f"m_{rev}"},
+                "engram_bf16.safetensors": {"size": 700001368, "sha256": f"e_{rev}"},
+            },
+        }
+        return _load_server_funcs(
+            ("_set_hf_revision", "_hf_metadata_from_entry", "_build_hf_weights_metadata"),
+            ns,
+        )
+
+    def test_inflight_pool_resolves_prior_hf_revision_instead_of_lag_negative_miss(self):
+        ns = self._make_hf_ns(stale_steps=128)
+        self.assertTrue(ns["_set_hf_revision"]("rev2626", 2626))
+        self.assertTrue(ns["_set_hf_revision"]("rev2666", 2666))
+        self.assertEqual(len(ns["_HF_REVISIONS"]), 2)
+
+        # New pool at step 2670 gets latest HF commit rev2666 (lag = 4)
+        md_new = ns["_build_hf_weights_metadata"]("bf16", target_step=2670)
+        self.assertIsNotNone(md_new)
+        self.assertEqual(md_new["revision"], "rev2666")
+        self.assertEqual(md_new["step"], 2666)
+
+        # In-flight pool opened at step 2650 BEFORE rev2666 landed used to fail lag=-16 < 0
+        # and stream 2.0 GB directly from coordinator; now it resolves cleanly to rev2626!
+        md_old_pool = ns["_build_hf_weights_metadata"]("bf16", target_step=2650)
+        self.assertIsNotNone(md_old_pool)
+        self.assertEqual(md_old_pool["revision"], "rev2626")
+        self.assertEqual(md_old_pool["step"], 2626)
+
+    def test_post_restart_fallback_avoids_coordinator_stream_when_no_local_snapshot(self):
+        ns = self._make_hf_ns(stale_steps=128)
+        ns["global_step"] = 2710
+        self.assertTrue(ns["_set_hf_revision"]("rev2710", 2710))
+        # Restored pool has base_step=2705 (no local disk snapshot exists after restart)
+        md = ns["_build_hf_weights_metadata"]("bf16", target_step=2705)
+        self.assertIsNotNone(md)
+        self.assertEqual(md["revision"], "rev2710")
+        # If target_step is way too stale (> HF_STALE_STEPS), still returns None
+        self.assertIsNone(ns["_build_hf_weights_metadata"]("bf16", target_step=2500))
+
+    def test_server_defaults_prevent_outbound_bleed(self):
+        self.assertIn('_env_int("CROWDGPT_HF_STALE_STEPS", 128)', SOURCE)
+        self.assertIn('_env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)', SOURCE)
+        self.assertIn('_env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)', SOURCE)
+        self.assertIn('CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS', SOURCE)
+
+
+if __name__ == "__main__":
+    unittest.main()
