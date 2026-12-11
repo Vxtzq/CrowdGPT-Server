@@ -356,42 +356,46 @@ class DecoupledWteMomentumTests(unittest.TestCase):
 @unittest.skipUnless(HAS_TORCH, "needs torch")
 class DiskBackedWeightEmaTests(unittest.TestCase):
     def _make_ema_ns(self, tmpdir: Path, model_size=24, eng_size=12, decay=0.95):
-        import gc as _gc
         log = logging.getLogger("test_weight_ema")
         log.addHandler(logging.NullHandler())
         ns = {
-            "os": os, "gc": _gc, "json": json, "math": math, "np": np, "torch": torch,
+            "os": os, "json": json, "math": math, "struct": struct, "np": np, "torch": torch,
             "Path": Path, "Optional": Optional, "log": log,
             "MODEL_SIZE": model_size,
             "CROWDGPT_WEIGHT_EMA_DECAY": decay,
             "EMA_WEIGHTS_FILE": tmpdir / "ema_weights.f32",
             "EMA_ENGRAM_FILE": tmpdir / "ema_engram.f32",
-            "_EMA": {"model": None, "engram": None, "updates": 0, "step": 0},
+            "_EMA": {"ready": False, "has_engram": False, "updates": 0, "step": 0},
+            "_ST_DTYPES": {"bf16": ("BF16", 2), "fp32": ("F32", 4), "fp16": ("F16", 2)},
             "global_step": 100,
             "global_weights": torch.full((model_size,), 2.0, dtype=torch.float32),
             "global_engram_weights": torch.full((eng_size,), 5.0, dtype=torch.float32),
             "HARDEN": {"MIN_FREE_DISK_UPLOAD_BYTES": 0},
             "_mem_guard": lambda *_a, **_kw: True,
             "_free_disk_bytes": lambda: 10**12,
-            "_drop_page_cache": lambda _p: None,
-            "_trim_heap": lambda: 0.0,
+            "_drop_page_cache": lambda *_a, **_kw: None,
         }
         return _load_server_funcs(
-            ("weight_ema_decay", "_reset_weight_ema", "_seed_memmap_from_tensor",
-             "_ensure_weight_ema_buffers", "_update_weight_ema"),
+            ("weight_ema_decay", "_reset_weight_ema", "_seed_f32_file_from_tensor",
+             "_stream_ema_file_update", "_ensure_weight_ema_files", "_update_weight_ema",
+             "_write_flat_safetensors", "_save_flat_safetensors_from_f32_file"),
             ns,
         )
 
-    def test_ema_seeds_unbiased_compounds_fractionally_persists_and_resets(self):
+    def _read_f32(self, path: Path) -> torch.Tensor:
+        return torch.from_numpy(np.fromfile(path, dtype="<f4").copy())
+
+    def test_ema_streams_without_memmap_compounds_fractionally_persists_exports_and_resets(self):
         with tempfile.TemporaryDirectory() as tmp:
             tpath = Path(tmp)
             ns = self._make_ema_ns(tpath, model_size=24, eng_size=12, decay=0.8)
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("CROWDGPT_WEIGHT_EMA_DECAY", None)
-                # First call seeds from initial weights (2.0 / 5.0), then moves to new weights (4.0 / 9.0)
-                self.assertTrue(ns["_ensure_weight_ema_buffers"]())
-                self.assertTrue(torch.allclose(ns["_EMA"]["model"], torch.full((24,), 2.0)))
-                self.assertTrue(torch.allclose(ns["_EMA"]["engram"], torch.full((12,), 5.0)))
+                # First call seeds from initial weights (2.0 / 5.0) via pure chunked file I/O (no mmap!)
+                self.assertTrue(ns["_ensure_weight_ema_files"]())
+                self.assertNotIn("model", ns["_EMA"])
+                self.assertTrue(torch.allclose(self._read_f32(tpath / "ema_weights.f32"), torch.full((24,), 2.0)))
+                self.assertTrue(torch.allclose(self._read_f32(tpath / "ema_engram.f32"), torch.full((12,), 5.0)))
 
                 # Apply 4 fractional steps of dt=0.25 with weights at 4.0 / 9.0:
                 # 4 steps of decay**0.25 must compound to exact single-step decay=0.8!
@@ -402,22 +406,31 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                     self.assertAlmostEqual(d_eff, 0.8 ** 0.25, places=6)
 
                 # After dt_total = 1.0: ema = 0.8 * 2.0 + 0.2 * 4.0 = 2.4; engram = 0.8 * 5 + 0.2 * 9 = 5.8
-                self.assertTrue(torch.allclose(ns["_EMA"]["model"], torch.full((24,), 2.4), atol=1e-5))
-                self.assertTrue(torch.allclose(ns["_EMA"]["engram"], torch.full((12,), 5.8), atol=1e-5))
+                self.assertTrue(torch.allclose(self._read_f32(tpath / "ema_weights.f32"), torch.full((24,), 2.4), atol=1e-5))
+                self.assertTrue(torch.allclose(self._read_f32(tpath / "ema_engram.f32"), torch.full((12,), 5.8), atol=1e-5))
                 self.assertEqual(ns["_EMA"]["updates"], 4)
                 self.assertEqual(ns["_EMA"]["step"], 104)
 
-                # Simulate server restart: reopen from disk without re-seeding
-                ns["_EMA"]["model"] = None
-                ns["_EMA"]["engram"] = None
+                # Export directly from f32 disk file to bf16 safetensors without mmap
+                st_out = tpath / "model_ema_bf16.safetensors"
+                sz = ns["_save_flat_safetensors_from_f32_file"](st_out, tpath / "ema_weights.f32", 24, torch.bfloat16, piece=7)
+                self.assertGreater(sz, 48)
+                raw = st_out.read_bytes()
+                hlen = struct.unpack("<Q", raw[:8])[0]
+                hdr = json.loads(raw[8:8 + hlen].decode())
+                self.assertEqual(hdr["weights"]["dtype"], "BF16")
+                self.assertEqual(hdr["weights"]["shape"], [24])
+                vals = torch.frombuffer(bytearray(raw[8 + hlen:]), dtype=torch.uint16).view(torch.bfloat16).float()
+                self.assertTrue(torch.allclose(vals, torch.full((24,), 2.4), atol=0.02))
+
+                # Simulate server restart: reopen metadata from disk without re-seeding
+                ns["_EMA"]["ready"] = False
                 ns["_EMA"]["updates"] = 0
-                import gc
-                gc.collect()
-                self.assertTrue(ns["_ensure_weight_ema_buffers"]())
-                self.assertTrue(torch.allclose(ns["_EMA"]["model"], torch.full((24,), 2.4), atol=1e-5))
+                self.assertTrue(ns["_ensure_weight_ema_files"]())
+                self.assertTrue(torch.allclose(self._read_f32(tpath / "ema_weights.f32"), torch.full((24,), 2.4), atol=1e-5))
                 self.assertEqual(ns["_EMA"]["updates"], 4)
 
-                # Reset clears handles and unlinks disk files cleanly
+                # Reset clears metadata and unlinks disk files cleanly
                 ns["_reset_weight_ema"]()
                 self.assertFalse((tpath / "ema_weights.f32").exists())
                 self.assertFalse((tpath / "ema_engram.f32").exists())
@@ -430,6 +443,34 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 self.assertEqual(ns["weight_ema_decay"](), 0.0)
                 self.assertIsNone(ns["_update_weight_ema"](0.5, 101))
                 self.assertFalse((Path(tmp) / "ema_weights.f32").exists())
+
+    def test_evict_memmap_flushes_madvises_and_drops_page_cache(self):
+        calls = []
+        class _FakeMmap:
+            def madvise(self, opt):
+                calls.append(("madvise", opt))
+        class _FakeMemmap:
+            def __init__(self):
+                self._mmap = _FakeMmap()
+            def flush(self):
+                calls.append(("flush",))
+
+        ns = _load_server_funcs(("_evict_memmap",), {
+            "_drop_page_cache": lambda p, sync=False: calls.append(("drop", str(p), sync)),
+        })
+        ns["_evict_memmap"](_FakeMemmap(), Path("/tmp/outer_momentum.f32"))
+        self.assertEqual(calls[0], ("flush",))
+        self.assertEqual(calls[-1], ("drop", str(Path("/tmp/outer_momentum.f32")), True))
+
+        calls.clear()
+        class _FakeTensor:
+            def __init__(self, mm):
+                self._outer_mm = mm
+        ns["_evict_memmap"](_FakeTensor(_FakeMemmap()), Path("/tmp/outer_momentum.f32"))
+        self.assertEqual(calls[0], ("flush",))
+        self.assertEqual(calls[-1], ("drop", str(Path("/tmp/outer_momentum.f32")), True))
+        self.assertIn('elif not _OUTER.get("wte_zeroed"):', SOURCE)
+        self.assertIn('_evict_memmap(grad_buf, OUTER_MOMENTUM_FILE)', SOURCE)
 
 
 class HfOutboundRingBufferTests(unittest.TestCase):
