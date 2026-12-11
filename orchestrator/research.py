@@ -393,8 +393,13 @@ class ResearchService:
     def _issue(self, conn, e, node_id: str, now: float) -> dict:
         rung = e["rung"]
         budget = RUNGS[rung]
+        # The client runs the baseline first on an even seed and the candidate first on an odd one.
+        # Alternating parity across replicas turns any arm-order effect into replica disagreement.
+        prior = conn.execute("SELECT COUNT(*) FROM research_units WHERE experiment_id=? AND rung=?",
+                             (e["experiment_id"], rung)).fetchone()[0]
+        seed = (secrets.randbelow(2 ** 30) << 1) | (prior & 1)
         unit = {"v": 1, "unit_id": secrets.token_hex(16), "experiment_id": e["experiment_id"],
-                "rung": rung, "time_budget_s": budget, "seed": secrets.randbelow(2 ** 31),
+                "rung": rung, "time_budget_s": budget, "seed": seed,
                 "data_sha256": self.data_sha256,
                 "arms": {"baseline": json.loads(e["baseline"]), "candidate": json.loads(e["candidate"])},
                 "issued_at": now, "expires_at": now + min(MAX_TTL_S, 4 * budget + 3600),

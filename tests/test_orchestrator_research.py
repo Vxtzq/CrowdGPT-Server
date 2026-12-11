@@ -352,3 +352,9 @@ def test_open_from_env_off_by_default_and_hash_checked(tmp_path):
             open_from_env(store, tmp_path, env)
     finally:
         store.close()
+
+
+def test_replicas_alternate_arm_order_via_seed_parity(svc):
+    approved(svc)
+    seeds = [json.loads(svc.next_unit(n)["payload"])["seed"] for n in ("n1", "n2")]
+    assert {s % 2 for s in seeds} == {0, 1}
