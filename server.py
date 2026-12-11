@@ -317,8 +317,12 @@ CROWDGPT_WTE_OUTER_MOMENTUM = 0.0
 # Uses continuous-time fractional-step decay (`d_eff = decay ** step_fraction`), matching
 # `outer_step.py`: at 0.95 per 50M-token outer step the half-life is ~13.5 outer steps (~675M
 # tokens / ~4h), smoothing online single-pool & domain-shard valley-wall bouncing with 0 GB
-# fixed RAM (stored on disk via np.memmap, updated in 8M-param chunks). Set to 0 to disable.
+# fixed RAM (streamed via chunked file I/O, no mmap). Set to 0 to disable.
 CROWDGPT_WEIGHT_EMA_DECAY = 0.95
+# Minimum accumulated effective step fraction before streaming an EMA disk pass in online
+# mode (0.5 = ~25M tokens / ~10 pools, 27 samples per half-life; cuts disk I/O 10x vs updating
+# on every ~0.05-step pool). Override via CROWDGPT_WEIGHT_EMA_MIN_DT (0 updates every step).
+CROWDGPT_WEIGHT_EMA_MIN_DT = 0.5
 
 # Fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online mode
 # (default 50M tokens = ~400 true DiLoCo outer steps per 20B tokens, using server-assigned
@@ -1777,7 +1781,9 @@ HARDEN = {
     "ENGRAM_ROW_NORM_MAX": _env_float("CROWDGPT_ENGRAM_ROW_NORM_MAX", 8.0),
     "ENGRAM_FULL_TRUST_WEIGHT": _env_float("CROWDGPT_ENGRAM_FULL_TRUST_WEIGHT", 0.2),
     "KRUM_F": _env_int("CROWDGPT_KRUM_F", 1),
-    "KRUM_RAM_BYTES": _env_int("CROWDGPT_KRUM_RAM_BYTES", 512 * 1024 * 1024),
+    # 1.5 GiB accommodates 2-3 sparse deltas at sparseFrac=0.0625 (~941 MB for a duo)
+    # without bypassing token-weight cross-checking while staying far under the 12-14 GiB cap.
+    "KRUM_RAM_BYTES": _env_int("CROWDGPT_KRUM_RAM_BYTES", 1536 * 1024 * 1024),
     "TOKEN_CAP_FACTOR": _env_float("CROWDGPT_TOKEN_CAP_FACTOR", 3.0),
     "DUP_REL_DIST": _env_float("CROWDGPT_DUP_REL_DIST", 0.02),
     "MIN_FREE_DISK_TASK_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_TASK_BYTES", 10 * 1024**3),
@@ -2056,6 +2062,12 @@ async def _run_bulk(fn, *args):
 
 
 shard_lock = threading.RLock()
+# Separate lock for multi-second global_weights/global_engram_weights mutations during
+# aggregation so /fl/task, _activate_pool (which holds pool_lock!), /fl/submit/finalize,
+# and /fl/round_status never stall behind disk-backed outer momentum or aggregation passes.
+# Lock hierarchy: pool_lock -> shard_lock -> weights_lock (never acquire shard_lock while
+# holding weights_lock).
+weights_lock = threading.RLock()
 # In online mode apply_round_aggregation is called from the per-pool completion threads, so
 # several can be in flight at once.  shard_lock only serialises individual writes: pre_norm and
 # norm are taken in separate locked blocks, so two interleaved aggregations would compare the
@@ -4066,9 +4078,9 @@ def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional
     metadata_length = struct.pack('<I', len(metadata_json))
 
     def _encode_chunk(src, start, count, fmt):
-        # global_weights is a CPU tensor, so a slice is a view: clone it under the lock,
+        # global_weights is a CPU tensor, so a slice is a view: clone it under weights_lock,
         # otherwise an online update tears the chunk being serialised.
-        with shard_lock:
+        with weights_lock:
             chunk = src[start:start + count].clone()
         try:
             if fmt == "bf16": return chunk.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
@@ -6586,7 +6598,7 @@ def _scatter_base_delta_decoupled(weights: torch.Tensor, grad_buf: torch.Tensor,
 OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
 EMA_WEIGHTS_FILE = CHECKPOINT_DIR / "ema_weights.f32"
 EMA_ENGRAM_FILE = CHECKPOINT_DIR / "ema_engram.f32"
-_EMA = {"ready": False, "has_engram": False, "updates": 0, "step": 0}
+_EMA = {"ready": False, "has_engram": False, "updates": 0, "step": 0, "pending_dt": 0.0}
 
 
 def weight_ema_decay() -> float:
@@ -6602,12 +6614,26 @@ def weight_ema_decay() -> float:
     return min(0.9999, val)
 
 
+def weight_ema_min_dt() -> float:
+    """Minimum accumulated effective step fraction before streaming an EMA disk pass (0 = every step)."""
+    raw = os.getenv("CROWDGPT_WEIGHT_EMA_MIN_DT")
+    src = raw if (raw is not None and raw != "") else globals().get("CROWDGPT_WEIGHT_EMA_MIN_DT", 0.5)
+    try:
+        val = float(src)
+    except (TypeError, ValueError):
+        return 0.5
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return min(4.0, val)
+
+
 def _reset_weight_ema() -> None:
     """Reset EMA metadata and unlink disk files (used on checkpoint reload/reset)."""
     _EMA["ready"] = False
     _EMA["has_engram"] = False
     _EMA["updates"] = 0
     _EMA["step"] = 0
+    _EMA["pending_dt"] = 0.0
     for p in (EMA_WEIGHTS_FILE, EMA_ENGRAM_FILE, EMA_WEIGHTS_FILE.with_suffix(".meta.json")):
         try:
             if p.exists():
@@ -6632,7 +6658,7 @@ def _seed_f32_file_from_tensor(path: Path, src: torch.Tensor, chunk: int = 4_000
             raw = flat[i:j].to(device="cpu", dtype=torch.float32).numpy().astype("<f4", copy=False).tobytes()
             f.write(raw)
             dirty += len(raw)
-            if dirty >= 128 * 1024 * 1024:
+            if dirty >= 256 * 1024 * 1024:
                 f.flush()
                 if fdatasync is not None:
                     try: fdatasync(fd)
@@ -6647,7 +6673,7 @@ def _seed_f32_file_from_tensor(path: Path, src: torch.Tensor, chunk: int = 4_000
 
 
 def _stream_ema_file_update(path: Path, src: torch.Tensor, d_eff: float, alpha: float, chunk: int = 4_000_000) -> None:
-    """In-place chunked sequential EMA update on a disk fp32 file (zero mmap, <=128 MB page cache)."""
+    """In-place chunked sequential EMA update on a disk fp32 file (zero mmap, <=256 MB page cache)."""
     flat = src.detach().reshape(-1)
     n = int(flat.numel())
     fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
@@ -6670,7 +6696,7 @@ def _stream_ema_file_update(path: Path, src: torch.Tensor, d_eff: float, alpha: 
             f.write(ema_c.numpy().astype("<f4", copy=False).tobytes())
             del ema_c, raw
             dirty += nbytes
-            if dirty >= 128 * 1024 * 1024:
+            if dirty >= 256 * 1024 * 1024:
                 f.flush()
                 if fdatasync is not None:
                     try: fdatasync(fd)
@@ -6701,12 +6727,14 @@ def _ensure_weight_ema_files() -> bool:
         if need_create_m:
             _seed_f32_file_from_tensor(EMA_WEIGHTS_FILE, global_weights)
             _EMA["updates"] = 0
+            _EMA["pending_dt"] = 0.0
             log.info(f"💾 Weight EMA seeded from step {global_step}: {EMA_WEIGHTS_FILE.name} ({MODEL_SIZE * 4 / 2**30:.2f} GiB on disk, streamed I/O)")
         elif not _EMA["ready"] and meta_path.exists():
             try:
                 m = json.loads(meta_path.read_text(encoding="utf-8"))
                 _EMA["updates"] = int(m.get("updates") or 0)
                 _EMA["step"] = int(m.get("step") or 0)
+                _EMA["pending_dt"] = float(m.get("pending_dt") or 0.0)
             except Exception:
                 pass
         if eng_n > 0:
@@ -6724,15 +6752,27 @@ def _ensure_weight_ema_files() -> bool:
         return False
 
 
-def _update_weight_ema(step_fraction: float, step_now: int, chunk: int = 4_000_000) -> Optional[float]:
-    """Stream-update disk EMA weights in bounded chunks (~16 MB working set, zero mmap RSS)."""
+def _update_weight_ema(step_fraction: float, step_now: int, chunk: int = 4_000_000, force: bool = False) -> Optional[float]:
+    """Stream-update disk EMA weights in bounded chunks (~16 MB working set, zero mmap RSS).
+
+    In online mode, accumulates small per-pool ``step_fraction`` increments and only runs the
+    full disk pass once ``pending_dt >= weight_ema_min_dt()`` (default 0.5 effective steps,
+    ~25M tokens / ~10 pools), cutting SSD wear & I/O by ~10x with exact ``decay ** pending_dt``.
+    Must be called OUTSIDE ``shard_lock`` / ``weights_lock`` (serialized by ``_apply_lock``).
+    """
     decay = weight_ema_decay()
     if decay <= 0.0:
         return None
     if not _ensure_weight_ema_files():
         return None
     dt = max(1e-6, min(1.0, float(step_fraction)))
-    d_eff = float(decay) ** dt
+    pending_dt = float(_EMA.get("pending_dt", 0.0)) + dt
+    agg_mode = globals().get("CROWDGPT_AGG_MODE", "online")
+    min_dt = weight_ema_min_dt() if (agg_mode == "online" and not force) else 0.0
+    if min_dt > 0.0 and pending_dt + 1e-9 < min_dt:
+        _EMA["pending_dt"] = pending_dt
+        return None
+    d_eff = float(decay) ** pending_dt
     alpha = 1.0 - d_eff
     try:
         _stream_ema_file_update(EMA_WEIGHTS_FILE, global_weights, d_eff, alpha, chunk=chunk)
@@ -6740,9 +6780,10 @@ def _update_weight_ema(step_fraction: float, step_now: int, chunk: int = 4_000_0
             _stream_ema_file_update(EMA_ENGRAM_FILE, global_engram_weights, d_eff, alpha, chunk=chunk)
         _EMA["updates"] = int(_EMA.get("updates", 0)) + 1
         _EMA["step"] = int(step_now)
+        _EMA["pending_dt"] = 0.0
         try:
             EMA_WEIGHTS_FILE.with_suffix(".meta.json").write_text(
-                json.dumps({"decay": decay, "step": int(step_now), "updates": int(_EMA["updates"])}),
+                json.dumps({"decay": decay, "step": int(step_now), "updates": int(_EMA["updates"]), "pending_dt": 0.0}),
                 encoding="utf-8",
             )
         except Exception:
@@ -7352,7 +7393,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             wte_oscale = _outer_scales(lr=lr, momentum=wte_mom)
     else:
         wte_oscale = None
-    with shard_lock:
+    with weights_lock:
         # Measure pre_norm BEFORE momentum carry and weight decay so the sanity gate
         # checks the true pre-update norm.
         pre_norm_sq = 0.0; cs = 10_000_000
@@ -7400,7 +7441,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         for pool_id, path, weight, df, eff, _pw in validated:
             try:
                 if weight > 0:
-                    with shard_lock:
+                    with weights_lock:
                         if grad_buf is None:
                             stream_add_base_delta(global_weights, df, lr * eff)
                         elif decoupled_wte:
@@ -7418,7 +7459,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 import traceback; traceback.print_exc()
             finally:
                 gc.collect(); _trim_heap()
-        with shard_lock:
+        with weights_lock:
             norm_sq = 0.0; cs = 10_000_000
             for i in range(0, MODEL_SIZE, cs):
                 chunk = global_weights[i:i + cs].float()
@@ -7487,9 +7528,13 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             if CROWDGPT_AGG_MODE == "online":
                 # Credit round weight only once validation and the norm guard both pass.
                 _ROUND_WEIGHT["applied"] += applied_pw
-            _update_weight_ema(step_fraction, global_step)
-            save_global_state()
+        # Release stale snapshot under shard_lock (<0.1 ms, strictly AFTER releasing weights_lock),
+        # then persist state and run disk-streamed EMA outside BOTH locks (serialized by _apply_lock)
+        # so HTTP /fl/task, _activate_pool, and /fl/submit/finalize never stall.
+        with shard_lock:
             _release_weight_snapshot()      # stale by construction; rebuilt on demand
+        save_global_state()
+        _update_weight_ema(step_fraction, global_step)
     finally:
         for _pid, path, _w, _df, _eff, _pw in validated:
             try: os.remove(path)
@@ -7766,6 +7811,7 @@ def get_round_status(request: Request):
         "engramCodec": CLIENT_ENGRAM_CODEC, "engramCodecPolicy": ENGRAM_CODEC_POLICY,
         "outerMomentum": outer_momentum(), "wteOuterMomentum": wte_outer_momentum(),
         "weightEma": {"enabled": weight_ema_decay() > 0.0, "decay": weight_ema_decay(),
+                      "minDt": weight_ema_min_dt(), "pendingDt": round(float(_EMA.get("pending_dt", 0.0)), 4),
                       "updates": int(_EMA.get("updates", 0)), "step": int(_EMA.get("step", 0))},
         "hfStaleSteps": HF_STALE_STEPS, "hfRevisionsCached": len(_HF_REVISIONS),
         "taskFlow": {"streams": _TASK_FLOW["streams"], "metadataOnly": _TASK_FLOW["metadata_only"],
@@ -8661,42 +8707,47 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
     # Admin routes run in the threadpool, so a reload could otherwise swap the weights in the middle of a merge.
     with shard_lock:
         if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
-        if step == -1: load_global_state(); load_model_weights(); load_engram_weights()
-        else:
-            cp_file = CHECKPOINT_DIR / f"model_step_{step}.bin"
-            if not cp_file.exists(): raise HTTPException(404, "Not found")
-            if cp_file.stat().st_size != MODEL_SIZE * 4: raise HTTPException(400, "Size mismatch")
-            globals()["global_weights"] = None
-            _gt = globals().get("_gc_trim")
-            if callable(_gt): _gt()
-            buf = np.fromfile(cp_file, dtype=np.float32)
-            if len(buf) != MODEL_SIZE: raise HTTPException(400, "Size mismatch")
-            global_weights = torch.from_numpy(buf); del buf
-            _dpc = globals().get("_drop_page_cache")
-            if callable(_dpc): _dpc(cp_file)
-            cp_eng_file = CHECKPOINT_DIR / f"engram_step_{step}.bin"
-            if cp_eng_file.exists() and cp_eng_file.stat().st_size == ENG_PARAMS * 4:
-                globals()["global_engram_weights"] = None
+        _wl = globals().get("weights_lock")
+        if _wl is not None: _wl.acquire()
+        try:
+            if step == -1: load_global_state(); load_model_weights(); load_engram_weights()
+            else:
+                cp_file = CHECKPOINT_DIR / f"model_step_{step}.bin"
+                if not cp_file.exists(): raise HTTPException(404, "Not found")
+                if cp_file.stat().st_size != MODEL_SIZE * 4: raise HTTPException(400, "Size mismatch")
+                globals()["global_weights"] = None
+                _gt = globals().get("_gc_trim")
                 if callable(_gt): _gt()
-                buf_eng = np.fromfile(cp_eng_file, dtype=np.float32)
-                if len(buf_eng) == ENG_PARAMS:
-                    global_engram_weights = torch.from_numpy(buf_eng)
-                    if callable(_dpc): _dpc(cp_eng_file)
-                del buf_eng
-            global_step = step
-        _OUTER.update(grad=None, rounds=0)  # momentum from the replaced weights would push the reloaded ones
-        _OUTER["wte_zeroed"] = False
-        if "OUTER_MOMENTUM_FILE" in globals():
-            try:
-                if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
-                _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
-                if _om_meta.exists(): _om_meta.unlink()
-            except Exception as e:
-                log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on reload: {e}")
-        if "_reset_weight_ema" in globals():
-            _reset_weight_ema()
-        loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
-        save_latest_checkpoint()
+                buf = np.fromfile(cp_file, dtype=np.float32)
+                if len(buf) != MODEL_SIZE: raise HTTPException(400, "Size mismatch")
+                global_weights = torch.from_numpy(buf); del buf
+                _dpc = globals().get("_drop_page_cache")
+                if callable(_dpc): _dpc(cp_file)
+                cp_eng_file = CHECKPOINT_DIR / f"engram_step_{step}.bin"
+                if cp_eng_file.exists() and cp_eng_file.stat().st_size == ENG_PARAMS * 4:
+                    globals()["global_engram_weights"] = None
+                    if callable(_gt): _gt()
+                    buf_eng = np.fromfile(cp_eng_file, dtype=np.float32)
+                    if len(buf_eng) == ENG_PARAMS:
+                        global_engram_weights = torch.from_numpy(buf_eng)
+                        if callable(_dpc): _dpc(cp_eng_file)
+                    del buf_eng
+                global_step = step
+            _OUTER.update(grad=None, rounds=0)  # momentum from the replaced weights would push the reloaded ones
+            _OUTER["wte_zeroed"] = False
+            if "OUTER_MOMENTUM_FILE" in globals():
+                try:
+                    if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
+                    _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
+                    if _om_meta.exists(): _om_meta.unlink()
+                except Exception as e:
+                    log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on reload: {e}")
+            if "_reset_weight_ema" in globals():
+                _reset_weight_ema()
+            loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
+            save_latest_checkpoint()
+        finally:
+            if _wl is not None: _wl.release()
     sync_huggingface_state(); update_and_save_status(push_hf=True)
     return {"status": "reloaded", "step": global_step}
 
@@ -8812,7 +8863,12 @@ def admin_reset(request: Request = None, secret: str = "", push: int = 1):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     with shard_lock:
         if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
-        _reset_weights_to_init()
+        _wl = globals().get("weights_lock")
+        if _wl is not None: _wl.acquire()
+        try:
+            _reset_weights_to_init()
+        finally:
+            if _wl is not None: _wl.release()
     save_latest_checkpoint()
     if push:
         sync_huggingface_state(); update_and_save_status(push_hf=True)
@@ -8828,7 +8884,12 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
     cleared = ["weights", "step", "tokens", "contributions", "loss_state"]
     with shard_lock:
         if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
-        _reset_weights_to_init()
+        _wl = globals().get("weights_lock")
+        if _wl is not None: _wl.acquire()
+        try:
+            _reset_weights_to_init()
+        finally:
+            if _wl is not None: _wl.release()
         if dataset:
             data_position.update({"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
                                   "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
