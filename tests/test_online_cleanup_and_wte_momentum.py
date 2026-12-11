@@ -353,5 +353,150 @@ class DecoupledWteMomentumTests(unittest.TestCase):
             self.assertNotIn("wte_momentum", sig_same)
 
 
+@unittest.skipUnless(HAS_TORCH, "needs torch")
+class DiskBackedWeightEmaTests(unittest.TestCase):
+    def _make_ema_ns(self, tmpdir: Path, model_size=24, eng_size=12, decay=0.95):
+        import gc as _gc
+        log = logging.getLogger("test_weight_ema")
+        log.addHandler(logging.NullHandler())
+        ns = {
+            "os": os, "gc": _gc, "json": json, "math": math, "np": np, "torch": torch,
+            "Path": Path, "Optional": Optional, "log": log,
+            "MODEL_SIZE": model_size,
+            "CROWDGPT_WEIGHT_EMA_DECAY": decay,
+            "EMA_WEIGHTS_FILE": tmpdir / "ema_weights.f32",
+            "EMA_ENGRAM_FILE": tmpdir / "ema_engram.f32",
+            "_EMA": {"model": None, "engram": None, "updates": 0, "step": 0},
+            "global_step": 100,
+            "global_weights": torch.full((model_size,), 2.0, dtype=torch.float32),
+            "global_engram_weights": torch.full((eng_size,), 5.0, dtype=torch.float32),
+            "HARDEN": {"MIN_FREE_DISK_UPLOAD_BYTES": 0},
+            "_mem_guard": lambda *_a, **_kw: True,
+            "_free_disk_bytes": lambda: 10**12,
+            "_drop_page_cache": lambda _p: None,
+            "_trim_heap": lambda: 0.0,
+        }
+        return _load_server_funcs(
+            ("weight_ema_decay", "_reset_weight_ema", "_seed_memmap_from_tensor",
+             "_ensure_weight_ema_buffers", "_update_weight_ema"),
+            ns,
+        )
+
+    def test_ema_seeds_unbiased_compounds_fractionally_persists_and_resets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            ns = self._make_ema_ns(tpath, model_size=24, eng_size=12, decay=0.8)
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("CROWDGPT_WEIGHT_EMA_DECAY", None)
+                # First call seeds from initial weights (2.0 / 5.0), then moves to new weights (4.0 / 9.0)
+                self.assertTrue(ns["_ensure_weight_ema_buffers"]())
+                self.assertTrue(torch.allclose(ns["_EMA"]["model"], torch.full((24,), 2.0)))
+                self.assertTrue(torch.allclose(ns["_EMA"]["engram"], torch.full((12,), 5.0)))
+
+                # Apply 4 fractional steps of dt=0.25 with weights at 4.0 / 9.0:
+                # 4 steps of decay**0.25 must compound to exact single-step decay=0.8!
+                ns["global_weights"].fill_(4.0)
+                ns["global_engram_weights"].fill_(9.0)
+                for s in range(1, 5):
+                    d_eff = ns["_update_weight_ema"](0.25, 100 + s, chunk=7)
+                    self.assertAlmostEqual(d_eff, 0.8 ** 0.25, places=6)
+
+                # After dt_total = 1.0: ema = 0.8 * 2.0 + 0.2 * 4.0 = 2.4; engram = 0.8 * 5 + 0.2 * 9 = 5.8
+                self.assertTrue(torch.allclose(ns["_EMA"]["model"], torch.full((24,), 2.4), atol=1e-5))
+                self.assertTrue(torch.allclose(ns["_EMA"]["engram"], torch.full((12,), 5.8), atol=1e-5))
+                self.assertEqual(ns["_EMA"]["updates"], 4)
+                self.assertEqual(ns["_EMA"]["step"], 104)
+
+                # Simulate server restart: reopen from disk without re-seeding
+                ns["_EMA"]["model"] = None
+                ns["_EMA"]["engram"] = None
+                ns["_EMA"]["updates"] = 0
+                import gc
+                gc.collect()
+                self.assertTrue(ns["_ensure_weight_ema_buffers"]())
+                self.assertTrue(torch.allclose(ns["_EMA"]["model"], torch.full((24,), 2.4), atol=1e-5))
+                self.assertEqual(ns["_EMA"]["updates"], 4)
+
+                # Reset clears handles and unlinks disk files cleanly
+                ns["_reset_weight_ema"]()
+                self.assertFalse((tpath / "ema_weights.f32").exists())
+                self.assertFalse((tpath / "ema_engram.f32").exists())
+                self.assertEqual(ns["_EMA"]["updates"], 0)
+
+    def test_ema_disabled_when_env_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_ema_ns(Path(tmp))
+            with mock.patch.dict(os.environ, {"CROWDGPT_WEIGHT_EMA_DECAY": "0"}):
+                self.assertEqual(ns["weight_ema_decay"](), 0.0)
+                self.assertIsNone(ns["_update_weight_ema"](0.5, 101))
+                self.assertFalse((Path(tmp) / "ema_weights.f32").exists())
+
+
+class HfOutboundRingBufferTests(unittest.TestCase):
+    def _make_hf_ns(self, stale_steps=128):
+        log = logging.getLogger("test_hf_ring")
+        log.addHandler(logging.NullHandler())
+        ns = {
+            "Optional": Optional, "List": List, "log": log,
+            "HF_ENABLED": True,
+            "HF_REPO_ID": "Vxtzq/Crowd-v1.6",
+            "HF_WEIGHT_FILES": ["model_bf16.safetensors", "engram_bf16.safetensors"],
+            "HF_STALE_STEPS": stale_steps,
+            "HF_REVISION_RING_MAX": 4,
+            "hf_info_lock": threading.Lock(),
+            "current_hf_revision": None,
+            "hf_revision_global_step": 0,
+            "hf_files_info": {},
+            "_HF_REVISIONS": [],
+            "_WEIGHT_SNAPSHOTS": {},
+            "global_step": 2670,
+            "_hf_resolve_url": lambda rev, fn: f"https://hf.co/{rev}/{fn}",
+            "_refresh_hf_file_info": lambda rev: {
+                "model_bf16.safetensors": {"size": 1315574872, "sha256": f"m_{rev}"},
+                "engram_bf16.safetensors": {"size": 700001368, "sha256": f"e_{rev}"},
+            },
+        }
+        return _load_server_funcs(
+            ("_set_hf_revision", "_hf_metadata_from_entry", "_build_hf_weights_metadata"),
+            ns,
+        )
+
+    def test_inflight_pool_resolves_prior_hf_revision_instead_of_lag_negative_miss(self):
+        ns = self._make_hf_ns(stale_steps=128)
+        self.assertTrue(ns["_set_hf_revision"]("rev2626", 2626))
+        self.assertTrue(ns["_set_hf_revision"]("rev2666", 2666))
+        self.assertEqual(len(ns["_HF_REVISIONS"]), 2)
+
+        # New pool at step 2670 gets latest HF commit rev2666 (lag = 4)
+        md_new = ns["_build_hf_weights_metadata"]("bf16", target_step=2670)
+        self.assertIsNotNone(md_new)
+        self.assertEqual(md_new["revision"], "rev2666")
+        self.assertEqual(md_new["step"], 2666)
+
+        # In-flight pool opened at step 2650 BEFORE rev2666 landed used to fail lag=-16 < 0
+        # and stream 2.0 GB directly from coordinator; now it resolves cleanly to rev2626!
+        md_old_pool = ns["_build_hf_weights_metadata"]("bf16", target_step=2650)
+        self.assertIsNotNone(md_old_pool)
+        self.assertEqual(md_old_pool["revision"], "rev2626")
+        self.assertEqual(md_old_pool["step"], 2626)
+
+    def test_post_restart_fallback_avoids_coordinator_stream_when_no_local_snapshot(self):
+        ns = self._make_hf_ns(stale_steps=128)
+        ns["global_step"] = 2710
+        self.assertTrue(ns["_set_hf_revision"]("rev2710", 2710))
+        # Restored pool has base_step=2705 (no local disk snapshot exists after restart)
+        md = ns["_build_hf_weights_metadata"]("bf16", target_step=2705)
+        self.assertIsNotNone(md)
+        self.assertEqual(md["revision"], "rev2710")
+        # If target_step is way too stale (> HF_STALE_STEPS), still returns None
+        self.assertIsNone(ns["_build_hf_weights_metadata"]("bf16", target_step=2500))
+
+    def test_server_defaults_prevent_outbound_bleed(self):
+        self.assertIn('_env_int("CROWDGPT_HF_STALE_STEPS", 128)', SOURCE)
+        self.assertIn('_env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)', SOURCE)
+        self.assertIn('_env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)', SOURCE)
+        self.assertIn('CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS', SOURCE)
+
+
 if __name__ == "__main__":
     unittest.main()

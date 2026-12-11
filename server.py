@@ -313,6 +313,13 @@ CROWDGPT_OUTER_MOMENTUM = 0.7
 # Override via CROWDGPT_WTE_OUTER_MOMENTUM (float in [0, 0.99], or "inherit" to match trunk).
 CROWDGPT_WTE_OUTER_MOMENTUM = 0.0
 
+# Disk-backed exponential moving average (EMA) of weights + engram for clean evals/releases.
+# Uses continuous-time fractional-step decay (`d_eff = decay ** step_fraction`), matching
+# `outer_step.py`: at 0.95 per 50M-token outer step the half-life is ~13.5 outer steps (~675M
+# tokens / ~4h), smoothing online single-pool & domain-shard valley-wall bouncing with 0 GB
+# fixed RAM (stored on disk via np.memmap, updated in 8M-param chunks). Set to 0 to disable.
+CROWDGPT_WEIGHT_EMA_DECAY = 0.95
+
 # Fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online mode
 # (default 50M tokens = ~400 true DiLoCo outer steps per 20B tokens, using server-assigned
 # pool token bounds). Set CROWDGPT_ONLINE_STEP_TOKENS=0 to fall back to the legacy adaptive
@@ -4720,33 +4727,81 @@ def _refresh_hf_file_info(revision: Optional[str]) -> Dict[str, Dict]:
                                 "sha256": remote_sha.get(fn)}
         except Exception as e: log.warning(f"Could not HEAD HF file {fn}: {e}")
     return info
+_HF_REVISIONS: List[dict] = []   # newest-first ring of recent HF commits so in-flight pools never miss on lag < 0
+HF_REVISION_RING_MAX = 8
+
+
 def _set_hf_revision(revision: Optional[str], step: int) -> bool:
     global current_hf_revision, hf_revision_global_step, hf_files_info
     if not revision: return False
     info = _refresh_hf_file_info(revision)
     if len(info) < len(HF_WEIGHT_FILES):
         log.warning("HF file info incomplete; HF direct downloads disabled"); return False
-    with hf_info_lock: hf_files_info = info
+    entry = {"revision": revision, "step": int(step), "files": dict(info)}
+    with hf_info_lock:
+        hf_files_info = info
+        _HF_REVISIONS[:] = [entry] + [r for r in _HF_REVISIONS if r.get("revision") != revision][:HF_REVISION_RING_MAX - 1]
     current_hf_revision = revision; hf_revision_global_step = int(step)
-    log.info(f"🤗 HF direct weights enabled: revision={revision[:12]} step={hf_revision_global_step}")
+    log.info(f"🤗 HF direct weights enabled: revision={revision[:12]} step={hf_revision_global_step} (ring={len(_HF_REVISIONS)})")
     return True
-HF_STALE_STEPS = max(0, _env_int("CROWDGPT_HF_STALE_STEPS", 0))
 
-def _build_hf_weights_metadata(fmt: str, target_step: Optional[int] = None) -> Optional[dict]:
-    if fmt != "bf16" or not HF_ENABLED or not current_hf_revision: return None
-    ref_step = int(global_step if target_step is None else target_step)
-    lag = ref_step - int(hf_revision_global_step)
-    if lag < 0 or lag > HF_STALE_STEPS: return None
-    with hf_info_lock: info = dict(hf_files_info)
+# Allow serving HF weights across multi-step online intervals (default 128 gives ample margin
+# above 40-step HF uploads so clients never fall back to 2 GB coordinator streams during upload).
+HF_STALE_STEPS = max(0, _env_int("CROWDGPT_HF_STALE_STEPS", 128))
+# Routine HF uploads push only bf16 (2 GB, 3x faster & smaller); fp32 (4 GB) archives every 24h
+# by default (0 = every upload, <0 = never).
+HF_FP32_UPLOAD_HOURS = _env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)
+WEIGHT_EMA_UPLOAD_HOURS = _env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)
+BLOCK_COORDINATOR_WEIGHT_STREAMS = os.getenv("CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS", "0") == "1"
+_HF_UPLOAD_TIMESTAMPS = {"fp32": 0.0, "ema": 0.0}
+_TASK_FLOW = {"streams": 0, "metadata_only": 0}
+
+
+def _hf_metadata_from_entry(entry: dict) -> Optional[dict]:
+    rev = entry.get("revision")
+    info = entry.get("files") or {}
+    if not rev:
+        return None
     files = {}
     for role, fn in (("model", "model_bf16.safetensors"), ("engram", "engram_bf16.safetensors")):
         fi = info.get(fn)
-        if not fi or not fi.get("size"): return None
-        files[role] = {"path": fn, "url": _hf_resolve_url(current_hf_revision, fn),
+        if not fi or not fi.get("size"):
+            return None
+        files[role] = {"path": fn, "url": _hf_resolve_url(rev, fn),
                        "size": int(fi["size"]), "dtype": "bf16", "layout": "flat",
                        "tensorKey": "weights", "sha256": fi.get("sha256")}
-    return {"source": "huggingface", "repo": HF_REPO_ID, "revision": current_hf_revision,
-            "step": int(hf_revision_global_step), "format": "bf16", "files": files}
+    return {"source": "huggingface", "repo": HF_REPO_ID, "revision": rev,
+            "step": int(entry["step"]), "format": "bf16", "files": files}
+
+
+def _build_hf_weights_metadata(fmt: str, target_step: Optional[int] = None) -> Optional[dict]:
+    if fmt != "bf16" or not HF_ENABLED: return None
+    ref_step = int(global_step if target_step is None else target_step)
+    with hf_info_lock:
+        candidates = list(_HF_REVISIONS)
+        if not candidates and current_hf_revision:
+            candidates = [{"revision": current_hf_revision, "step": int(hf_revision_global_step), "files": dict(hf_files_info)}]
+    if not candidates:
+        return None
+    # Pass 1: newest cached immutable HF commit at or before ref_step within HF_STALE_STEPS.
+    # Fixes the lag < 0 miss where a new HF commit landing invalidated all pools opened right
+    # before it and forced Peer 2 to stream 2.0 GB straight from the coordinator.
+    for entry in candidates:
+        lag = ref_step - int(entry["step"])
+        if 0 <= lag <= HF_STALE_STEPS:
+            md = _hf_metadata_from_entry(entry)
+            if md is not None:
+                return md
+    # Pass 2: post-restart fallback when a restored pool's base_step slightly predates the only
+    # known HF commit and no local snapshot exists for target_step (streaming would serve live
+    # weights anyway, so serving the closest HF revision avoids a pointless 2.0 GB stream).
+    if target_step is not None and int(target_step) not in _WEIGHT_SNAPSHOTS:
+        oldest = min(candidates, key=lambda e: abs(ref_step - int(e["step"])))
+        if abs(ref_step - int(oldest["step"])) <= HF_STALE_STEPS:
+            md = _hf_metadata_from_entry(oldest)
+            if md is not None:
+                return md
+    return None
 
 _ST_DTYPES = {"bf16": ("BF16", 2), "fp32": ("F32", 4), "fp16": ("F16", 2)}
 
@@ -4795,20 +4850,59 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                 log.info(f"🤗 Uploading to HF (attempt {attempt}/{retries})")
                 api = HfApi(token=HF_TOKEN)
                 temp_dir = Path(tempfile.mkdtemp(prefix="hf_upload_", dir=str(CHECKPOINT_DIR)))
-                _save_fp32 = _avail_mem_gb() > 4.5 and _free_disk_bytes() > 25 * 1024**3
-                formats = [("model_bf16.safetensors", torch.bfloat16), ("engram_bf16.safetensors", torch.bfloat16)]
-                if _save_fp32: formats.extend([("model_fp32.safetensors", torch.float32), ("engram_fp32.safetensors", torch.float32)])
-                else: log.info("⚠️ Skipping FP32 HF uploads to preserve RAM")
+                now_ts = time.time()
+                _want_fp32 = (HF_FP32_UPLOAD_HOURS >= 0.0) and (
+                    HF_FP32_UPLOAD_HOURS == 0.0
+                    or _HF_UPLOAD_TIMESTAMPS["fp32"] == 0.0
+                    or (now_ts - _HF_UPLOAD_TIMESTAMPS["fp32"]) >= HF_FP32_UPLOAD_HOURS * 3600.0
+                )
+                _save_fp32 = _want_fp32 and _avail_mem_gb() > 4.5 and _free_disk_bytes() > 25 * 1024**3
+                _want_ema = (
+                    weight_ema_decay() > 0.0
+                    and _EMA.get("updates", 0) > 0
+                    and _EMA.get("model") is not None
+                    and WEIGHT_EMA_UPLOAD_HOURS >= 0.0
+                    and (
+                        WEIGHT_EMA_UPLOAD_HOURS == 0.0
+                        or _HF_UPLOAD_TIMESTAMPS["ema"] == 0.0
+                        or (now_ts - _HF_UPLOAD_TIMESTAMPS["ema"]) >= WEIGHT_EMA_UPLOAD_HOURS * 3600.0
+                    )
+                    and _free_disk_bytes() > 15 * 1024**3
+                )
+                formats = [("model_bf16.safetensors", torch.bfloat16, "model"),
+                           ("engram_bf16.safetensors", torch.bfloat16, "engram")]
+                if _save_fp32:
+                    formats.extend([("model_fp32.safetensors", torch.float32, "model"),
+                                    ("engram_fp32.safetensors", torch.float32, "engram")])
+                elif _want_fp32:
+                    log.info("⚠️ Skipping FP32 HF uploads to preserve RAM/disk")
+                if _want_ema:
+                    formats.append(("model_ema_bf16.safetensors", torch.bfloat16, "ema_model"))
+                    if _EMA.get("engram") is not None:
+                        formats.append(("engram_ema_bf16.safetensors", torch.bfloat16, "ema_engram"))
                 # Snapshot under _apply_lock so online updates cannot tear the checkpoint
                 # mid-serialization or desync model_bf16, engram_bf16, and globalStep.
                 with _apply_lock:
                     step_snap = int(global_step)
                     round_snap = int(round_state["current_round"])
-                    for fn, dtype in formats:
-                        src = global_weights if fn.startswith("model_") else global_engram_weights
+                    for fn, dtype, kind in formats:
+                        if kind == "model":
+                            src = global_weights
+                        elif kind == "engram":
+                            src = global_engram_weights
+                        elif kind == "ema_model":
+                            src = _EMA["model"]
+                        else:
+                            src = _EMA["engram"]
+                        if src is None:
+                            continue
                         # Streamed: no full-size bf16 copy and no full-size bytes() copy.
-                        _save_flat_safetensors_torch(temp_dir / fn, src.cpu(), dtype)
+                        _save_flat_safetensors_torch(temp_dir / fn, src.cpu() if hasattr(src, "cpu") else src, dtype)
                         _drop_page_cache(temp_dir / fn)
+                        if kind == "ema_model":
+                            _drop_page_cache(EMA_WEIGHTS_FILE)
+                        elif kind == "ema_engram":
+                            _drop_page_cache(EMA_ENGRAM_FILE)
                         gc.collect(); _trim_heap()
                 config_data = {"architecture": MODEL_CONFIG["architecture"], "vocabSize": MODEL_CONFIG["vocabSize"],
                     "dim": MODEL_CONFIG["dim"], "nLayers": MODEL_CONFIG["nLayers"],
@@ -4816,6 +4910,7 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                     "headDim": MODEL_CONFIG["headDim"], "maxSeqLen": MODEL_CONFIG["maxSeqLen"],
                     "mlpHidden": MODEL_CONFIG["mlpHidden"], "weightTying": MODEL_CONFIG["weightTying"],
                     "globalStep": step_snap, "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
+                    "weightEmaUpdates": int(_EMA.get("updates", 0)),
                     "uploadedAt": datetime.now(timezone.utc).isoformat()}
                 with open(temp_dir / "training_state.json", 'w', encoding='utf-8') as f: json.dump(config_data, f, indent=2)
                 _audit_jsonl = BASE_DIR / "data" / "public_rounds.jsonl"
@@ -4827,8 +4922,10 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                 rev = _extract_commit_sha(commit) or _latest_hf_revision()
                 if rev and _set_hf_revision(rev, step_snap):
                     last_hf_upload_time = time.time()
-                    PUB.event("hf_upload", step=step_snap)
-                    log.info(f"✅ Uploaded to HF at step {step_snap}")
+                    if _save_fp32: _HF_UPLOAD_TIMESTAMPS["fp32"] = last_hf_upload_time
+                    if _want_ema: _HF_UPLOAD_TIMESTAMPS["ema"] = last_hf_upload_time
+                    PUB.event("hf_upload", step=step_snap, fp32=bool(_save_fp32), ema=bool(_want_ema))
+                    log.info(f"✅ Uploaded to HF at step {step_snap} (fp32={_save_fp32}, ema={_want_ema})")
                     return True
             except Exception as e:
                 log.error(f"❌ HF upload failed (attempt {attempt}): {e}")
@@ -6327,6 +6424,136 @@ def _scatter_base_delta_decoupled(weights: torch.Tensor, grad_buf: torch.Tensor,
 
 
 OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
+EMA_WEIGHTS_FILE = CHECKPOINT_DIR / "ema_weights.f32"
+EMA_ENGRAM_FILE = CHECKPOINT_DIR / "ema_engram.f32"
+_EMA = {"model": None, "engram": None, "updates": 0, "step": 0}
+
+
+def weight_ema_decay() -> float:
+    """Configured per-outer-step weight EMA decay in ``[0.0, 0.9999]`` (0 disables EMA)."""
+    raw = os.getenv("CROWDGPT_WEIGHT_EMA_DECAY")
+    src = raw if (raw is not None and raw != "") else CROWDGPT_WEIGHT_EMA_DECAY
+    try:
+        val = float(src)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return min(0.9999, val)
+
+
+def _reset_weight_ema() -> None:
+    """Drop in-memory EMA memmap handles and unlink disk files (used on checkpoint reload/reset)."""
+    _EMA["model"] = None
+    _EMA["engram"] = None
+    _EMA["updates"] = 0
+    _EMA["step"] = 0
+    gc.collect(); _trim_heap()
+    for p in (EMA_WEIGHTS_FILE, EMA_ENGRAM_FILE, EMA_WEIGHTS_FILE.with_suffix(".meta.json")):
+        try:
+            if p.exists():
+                p.unlink()
+        except Exception as e:
+            log.warning(f"could not remove {p.name}: {e}")
+
+
+def _seed_memmap_from_tensor(path: Path, src: torch.Tensor, chunk: int = 8_000_000) -> torch.Tensor:
+    """Create a file-backed fp32 memmap initialized chunk-by-chunk from ``src`` (~32 MB peak RAM)."""
+    n = int(src.numel())
+    with open(path, "wb") as f:
+        f.truncate(n * 4)
+    mm = np.memmap(path, dtype=np.float32, mode="r+", shape=(n,))
+    flat = src.detach().reshape(-1)
+    for i in range(0, n, chunk):
+        j = min(n, i + chunk)
+        mm[i:j] = flat[i:j].to(device="cpu", dtype=torch.float32).numpy()
+    mm.flush()
+    _drop_page_cache(path)
+    return torch.from_numpy(mm)
+
+
+def _ensure_weight_ema_buffers() -> bool:
+    """Lazy-open disk-backed EMA memmaps, seeding from current weights on first creation."""
+    if _EMA["model"] is not None:
+        return True
+    eng_n = int(global_engram_weights.numel()) if global_engram_weights is not None else 0
+    need_bytes = (MODEL_SIZE + eng_n) * 4
+    if not _mem_guard(0.3, "weight EMA buffer (disk-backed)"):
+        return False
+    need_create_m = (not EMA_WEIGHTS_FILE.exists()) or (EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4)
+    need_create_e = (eng_n > 0) and ((not EMA_ENGRAM_FILE.exists()) or (EMA_ENGRAM_FILE.stat().st_size != eng_n * 4))
+    if (need_create_m or need_create_e) and _free_disk_bytes() < need_bytes + HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]:
+        log.warning(f"⚠️ Weight EMA disabled: {need_bytes / 2**30:.2f} GB disk buffer would eat into reserve")
+        return False
+    meta_path = EMA_WEIGHTS_FILE.with_suffix(".meta.json")
+    try:
+        if need_create_m:
+            _EMA["model"] = _seed_memmap_from_tensor(EMA_WEIGHTS_FILE, global_weights)
+            _EMA["updates"] = 0
+            log.info(f"💾 Weight EMA seeded from step {global_step}: {EMA_WEIGHTS_FILE.name} ({MODEL_SIZE * 4 / 2**30:.2f} GiB on disk)")
+        else:
+            _EMA["model"] = torch.from_numpy(np.memmap(EMA_WEIGHTS_FILE, dtype=np.float32, mode="r+", shape=(MODEL_SIZE,)))
+            if meta_path.exists():
+                try:
+                    m = json.loads(meta_path.read_text(encoding="utf-8"))
+                    _EMA["updates"] = int(m.get("updates") or 0)
+                    _EMA["step"] = int(m.get("step") or 0)
+                except Exception:
+                    pass
+        if eng_n > 0:
+            if need_create_e:
+                _EMA["engram"] = _seed_memmap_from_tensor(EMA_ENGRAM_FILE, global_engram_weights)
+            else:
+                _EMA["engram"] = torch.from_numpy(np.memmap(EMA_ENGRAM_FILE, dtype=np.float32, mode="r+", shape=(eng_n,)))
+        else:
+            _EMA["engram"] = None
+        return True
+    except Exception as e:
+        log.warning(f"⚠️ Weight EMA unavailable: {e}")
+        _EMA["model"] = None
+        _EMA["engram"] = None
+        return False
+
+
+def _update_weight_ema(step_fraction: float, step_now: int, chunk: int = 8_000_000) -> Optional[float]:
+    """Stream-update disk-backed EMA weights in bounded chunks (~32 MB working set)."""
+    decay = weight_ema_decay()
+    if decay <= 0.0:
+        return None
+    if not _ensure_weight_ema_buffers():
+        return None
+    dt = max(1e-6, min(1.0, float(step_fraction)))
+    d_eff = float(decay) ** dt
+    alpha = 1.0 - d_eff
+    try:
+        em = _EMA["model"]
+        wm = global_weights.detach().reshape(-1)
+        n = int(wm.numel())
+        for i in range(0, n, chunk):
+            j = min(n, i + chunk)
+            em[i:j].mul_(d_eff).add_(wm[i:j].float(), alpha=alpha)
+        _drop_page_cache(EMA_WEIGHTS_FILE)
+        ee = _EMA.get("engram")
+        if ee is not None and global_engram_weights is not None:
+            we = global_engram_weights.detach().reshape(-1)
+            ne = int(we.numel())
+            for i in range(0, ne, chunk):
+                j = min(ne, i + chunk)
+                ee[i:j].mul_(d_eff).add_(we[i:j].float(), alpha=alpha)
+            _drop_page_cache(EMA_ENGRAM_FILE)
+        _EMA["updates"] = int(_EMA.get("updates", 0)) + 1
+        _EMA["step"] = int(step_now)
+        try:
+            EMA_WEIGHTS_FILE.with_suffix(".meta.json").write_text(
+                json.dumps({"decay": decay, "step": int(step_now), "updates": int(_EMA["updates"])}),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        return d_eff
+    except Exception as e:
+        log.warning(f"⚠️ Weight EMA update failed: {e}")
+        return None
 
 
 def _outer_momentum_config_sig() -> dict:
@@ -7056,6 +7283,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             if CROWDGPT_AGG_MODE == "online":
                 # Credit round weight only once validation and the norm guard both pass.
                 _ROUND_WEIGHT["applied"] += applied_pw
+            _update_weight_ema(step_fraction, global_step)
             save_global_state()
             _release_weight_snapshot()      # stale by construction; rebuilt on demand
     finally:
@@ -7333,6 +7561,14 @@ def get_round_status(request: Request):
         "requiredDeltaCodec": CLIENT_CODEC, "sparseFrac": CLIENT_SPARSE_FRAC,
         "engramCodec": CLIENT_ENGRAM_CODEC, "engramCodecPolicy": ENGRAM_CODEC_POLICY,
         "outerMomentum": outer_momentum(), "wteOuterMomentum": wte_outer_momentum(),
+        "weightEma": {"enabled": weight_ema_decay() > 0.0, "decay": weight_ema_decay(),
+                      "updates": int(_EMA.get("updates", 0)), "step": int(_EMA.get("step", 0))},
+        "hfStaleSteps": HF_STALE_STEPS, "hfRevisionsCached": len(_HF_REVISIONS),
+        "taskFlow": {"streams": _TASK_FLOW["streams"], "metadataOnly": _TASK_FLOW["metadata_only"],
+                     "bytesPerStream": (MODEL_SIZE + ENG_PARAMS) * 2,
+                     "taskGB": round(_TASK_FLOW["streams"] * (MODEL_SIZE + ENG_PARAMS) * 2 / 1e9, 1),
+                     "hfLag": max(0, int(global_step) - int(hf_revision_global_step)) if current_hf_revision else None,
+                     "hfStaleSteps": HF_STALE_STEPS},
         "minClientVersion": _min_client_version or None,
         "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
@@ -7455,8 +7691,19 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     headers = {"X-Task-Id": task_id, "X-Round": str(round_state["current_round"]),
         "X-Global-Step": str(metadata.get("globalStep", global_step)), "X-Pool-Id": pool["pool_id"]}
     if skip_weights:
+        _TASK_FLOW["metadata_only"] += 1
         _STREAM_STEP.pop(client_key, None)
         return JSONResponse(metadata, headers=headers)
+    if BLOCK_COORDINATOR_WEIGHT_STREAMS and HF_ENABLED:
+        return Response(
+            content=json.dumps({
+                "status": "wait",
+                "message": "Direct coordinator weight streaming disabled; waiting for Hugging Face weights",
+            }).encode(),
+            media_type="application/json",
+            headers={"X-Status": "wait"},
+        )
+    _TASK_FLOW["streams"] += 1
     return StreamingResponse(_stream_task_weights(metadata, format, client_key, target_step=pool.get("base_step")),
         media_type="application/octet-stream", headers=headers)
 
@@ -8241,6 +8488,8 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
                 if _om_meta.exists(): _om_meta.unlink()
             except Exception as e:
                 log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on reload: {e}")
+        if "_reset_weight_ema" in globals():
+            _reset_weight_ema()
         loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
         save_latest_checkpoint()
     sync_huggingface_state(); update_and_save_status(push_hf=True)
@@ -8347,6 +8596,7 @@ def _reset_weights_to_init():
         if _om_meta.exists(): _om_meta.unlink()
     except Exception as e:
         log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name}: {e}")
+    _reset_weight_ema()
 
 @app.post("/api/admin/reset")
 def admin_reset(request: Request = None, secret: str = "", push: int = 1):
