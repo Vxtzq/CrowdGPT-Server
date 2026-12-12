@@ -234,7 +234,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")
 class DecoupledWteMomentumTests(unittest.TestCase):
-    def _make_mom_ns(self, model_size=16, vocab=4, dim=2, mom_default=0.7, wte_default=0.0):
+    def _make_mom_ns(self, model_size=16, vocab=4, dim=2, mom_default=0.5, wte_default=0.0):
         return _load_server_funcs(
             ("outer_momentum", "wte_outer_momentum", "_wte_param_slice_end",
              "_outer_momentum_config_sig", "_scatter_base_delta_decoupled"),
@@ -253,7 +253,7 @@ class DecoupledWteMomentumTests(unittest.TestCase):
         )
 
     def test_defaults_and_env_overrides(self):
-        self.assertIn("CROWDGPT_OUTER_MOMENTUM = 0.7", SOURCE)
+        self.assertIn("CROWDGPT_OUTER_MOMENTUM = 0.5", SOURCE)
         self.assertIn("CROWDGPT_WTE_OUTER_MOMENTUM = 0.0", SOURCE)
         self.assertIn('os.getenv("CROWDGPT_SPARSE_FRAC", "0.0625")', SOURCE)
 
@@ -261,7 +261,7 @@ class DecoupledWteMomentumTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("CROWDGPT_OUTER_MOMENTUM", None)
             os.environ.pop("CROWDGPT_WTE_OUTER_MOMENTUM", None)
-            self.assertAlmostEqual(ns["outer_momentum"](), 0.7)
+            self.assertAlmostEqual(ns["outer_momentum"](), 0.5)
             self.assertAlmostEqual(ns["wte_outer_momentum"](), 0.0)
         with mock.patch.dict(os.environ, {"CROWDGPT_WTE_OUTER_MOMENTUM": "0.3"}):
             self.assertAlmostEqual(ns["wte_outer_momentum"](), 0.3)
@@ -594,6 +594,162 @@ class HfOutboundRingBufferTests(unittest.TestCase):
         self.assertIn('_env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)', SOURCE)
         self.assertIn('_env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)', SOURCE)
         self.assertIn('CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS', SOURCE)
+
+
+@unittest.skipUnless(HAS_TORCH, "needs torch")
+class OnlineThroughputAndStalenessTests(unittest.TestCase):
+    def test_stale_pool_scale_damps_lagged_pools_smoothly(self):
+        ns = _load_server_funcs(("_stale_pool_scale",), {
+            "Optional": Optional,
+            "STALE_DAMP_HALF_STEPS": 32.0,
+        })
+        fn = ns["_stale_pool_scale"]
+        self.assertAlmostEqual(fn(None, 3100), 1.0)
+        self.assertAlmostEqual(fn(3100, 3100), 1.0)
+        self.assertAlmostEqual(fn(3105, 3100), 1.0)
+        self.assertAlmostEqual(fn(3068, 3100), 0.5, places=6)
+        self.assertAlmostEqual(fn(3036, 3100), 1.0 / 3.0, places=6)
+        self.assertAlmostEqual(fn(3004, 3100), 0.25, places=6)
+        ns["STALE_DAMP_HALF_STEPS"] = 0.0
+        self.assertAlmostEqual(fn(3000, 3100), 1.0)
+
+    def test_should_periodic_hf_upload_gates_by_steps_cooldown_and_lock(self):
+        lock = threading.Lock()
+        ns = _load_server_funcs(("_should_periodic_hf_upload",), {
+            "Optional": Optional, "time": time,
+            "HF_ENABLED": True,
+            "round_state": {"is_aggregating": False},
+            "hf_upload_lock": lock,
+            "global_step": 3100,
+            "hf_revision_global_step": 3075,  # 25 steps behind (>= 20)
+            "last_hf_upload_time": 1000.0,
+            "_last_periodic_hf_attempt": 0.0,
+            "HF_UPLOAD_MAX_STEPS": 20,
+            "HF_UPLOAD_MIN_INTERVAL_S": 1500.0,  # 25 min
+            "HF_UPLOAD_INTERVAL_HOURS": 2.0,
+        })
+        fn = ns["_should_periodic_hf_upload"]
+        # Too soon after last upload (only 600s < 1500s)
+        self.assertFalse(fn(1600.0))
+        # Cooldown satisfied (1600s >= 1500s) and lag=25 >= 20 -> triggers!
+        self.assertTrue(fn(2600.0))
+        # Lock held -> never spawns duplicate upload
+        with lock:
+            self.assertFalse(fn(2600.0))
+        # Recent failed attempt backoff (< 300s) -> suppresses spin
+        ns["_last_periodic_hf_attempt"] = 2500.0
+        self.assertFalse(fn(2600.0))
+        ns["_last_periodic_hf_attempt"] = 0.0
+        # Lag < 20 -> does not trigger at 30 min, DOES trigger after HF_UPLOAD_INTERVAL_HOURS (2h)
+        ns["hf_revision_global_step"] = 3095
+        self.assertFalse(fn(2600.0))
+        self.assertTrue(fn(1000.0 + 7201.0))
+
+    def test_online_queue_coalesces_concurrent_pools_into_bounded_batches(self):
+        log = logging.getLogger("test_online_coalesce")
+        log.addHandler(logging.NullHandler())
+        apply_lock = threading.Lock()
+        applied_batches = []
+        pool_lock = threading.Lock()
+        inflight = {}
+        queue = []
+
+        def _fake_apply(batch):
+            applied_batches.append([e["pool_id"] for e in batch])
+
+        ns = _load_server_funcs(
+            ("_protect_agg_deltas", "_release_agg_deltas", "_complete_pool_sync"),
+            {
+                "os": os, "time": time, "log": log,
+                "pool_lock": pool_lock, "_apply_lock": apply_lock,
+                "pools": {}, "ready_pools": [], "client_pool_map": {},
+                "_inflight_agg_deltas": inflight,
+                "_online_agg_queue": queue,
+                "ONLINE_AGG_MAX_BATCH": 2,
+                "CROWDGPT_AGG_MODE": "online",
+                "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2},
+                "POWER": {"SOLO_WEIGHT": 0.5},
+                "POWER_POOL_ID": "power_solo",
+                "MODEL_SIZE": 16,
+                "PUB": SimpleNamespace(event=lambda *a, **kw: None),
+                "_persist_pool_status": lambda *a, **kw: None,
+                "_pub_pool_result": lambda *a, **kw: None,
+                "_run_pool_cross_check": lambda p: [(list(p["deltas"].values())[0], 1.0)],
+                "_pool_delta_stats": lambda s: {"tokens": 1000, "optimizerSteps": 10},
+                "_any_sparse": lambda s: True,
+                "_merge_pool_deltas": lambda *a, **kw: None,
+                "_merge_power_solo": lambda *a, **kw: None,
+                "_persist_pool_removed": lambda *a, **kw: None,
+                "_wait_no_serving": lambda: None,
+                "apply_round_aggregation": _fake_apply,
+            },
+        )
+        # Hold _apply_lock so 3 pools finish concurrently and queue up before draining
+        apply_lock.acquire()
+        threads = []
+        for idx in range(3):
+            pid = f"p_{idx}"
+            pool = {
+                "pool_id": pid, "chunk_idx": idx, "clients": ["a", "b"],
+                "deltas": {"a": f"/tmp/d_{idx}.bin"}, "target_steps": 100,
+                "weight_step": 3050, "base_step": 3060,
+            }
+            ns["pools"][pid] = pool
+            t = threading.Thread(target=ns["_complete_pool_sync"], args=(pool,))
+            t.start()
+            threads.append(t)
+        deadline = time.time() + 5.0
+        while len(queue) < 3 and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(queue), 3)
+        self.assertEqual(len(inflight), 3)
+        apply_lock.release()
+        for t in threads:
+            t.join(timeout=5.0)
+        # ONLINE_AGG_MAX_BATCH=2 -> drained as [2 pools] + [1 pool] instead of 3 serial calls!
+        self.assertEqual(sorted(len(b) for b in applied_batches), [1, 2])
+        self.assertEqual(sorted(pid for b in applied_batches for pid in b), ["p_0", "p_1", "p_2"])
+        self.assertEqual(queue, [])
+        self.assertEqual(inflight, {})
+
+    def test_load_ema_meta_and_stream_promote_f32_into_tensor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            log = logging.getLogger("test_promote_ema")
+            log.addHandler(logging.NullHandler())
+            gw = torch.full((20,), 9.0, dtype=torch.float32)
+            ge = torch.full((10,), 8.0, dtype=torch.float32)
+            ema_w = tpath / "ema_weights.f32"
+            ema_e = tpath / "ema_engram.f32"
+            np.full(20, 2.5, dtype="<f4").tofile(ema_w)
+            np.full(10, 4.25, dtype="<f4").tofile(ema_e)
+            ema_w.with_suffix(".meta.json").write_text(
+                json.dumps({"decay": 0.95, "step": 3125, "updates": 59, "pending_dt": 0.25}),
+                encoding="utf-8",
+            )
+            ns = _load_server_funcs(("_load_weight_ema_meta", "_load_f32_file_into_tensor"), {
+                "os": os, "json": json, "np": np, "torch": torch, "Path": Path, "log": log,
+                "MODEL_SIZE": 20, "EMA_WEIGHTS_FILE": ema_w, "EMA_ENGRAM_FILE": ema_e,
+                "global_engram_weights": ge,
+                "_EMA": {"ready": False, "has_engram": False, "updates": 0, "step": 0, "pending_dt": 0.0},
+                "_drop_page_cache": lambda *_a, **_kw: None,
+            })
+            self.assertTrue(ns["_load_weight_ema_meta"]())
+            self.assertEqual(ns["_EMA"]["updates"], 59)
+            self.assertEqual(ns["_EMA"]["step"], 3125)
+            self.assertAlmostEqual(ns["_EMA"]["pending_dt"], 0.25, places=6)
+            self.assertTrue(ns["_EMA"]["has_engram"])
+
+            self.assertTrue(ns["_load_f32_file_into_tensor"](ema_w, gw, chunk=7))
+            self.assertTrue(ns["_load_f32_file_into_tensor"](ema_e, ge, chunk=4))
+            self.assertTrue(torch.allclose(gw, torch.full((20,), 2.5)))
+            self.assertTrue(torch.allclose(ge, torch.full((10,), 4.25)))
+
+    def test_conditional_memmap_eviction_and_promote_ema_endpoint_wired(self):
+        self.assertIn("OUTER_MEMMAP_EVICT_BELOW_GB", SOURCE)
+        self.assertIn('if CROWDGPT_AGG_MODE != "online" or _avail_mem_gb() < _evict_below:', SOURCE)
+        self.assertIn('@app.post("/api/admin/promote_ema")', SOURCE)
+        self.assertIn("elif _should_periodic_hf_upload(time.time()):", SOURCE)
 
 
 if __name__ == "__main__":
