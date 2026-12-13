@@ -198,7 +198,8 @@ class MailerTests(unittest.TestCase):
         with mock.patch("password_recovery.smtplib.SMTP") as connection:
             smtp = connection.return_value.__enter__.return_value
             mailer.send(mailbox(EMAIL), "z" * 43)
-        self.assertEqual([call[0] for call in smtp.method_calls], ["starttls", "login", "send_message"])
+        connection.return_value.starttls.assert_called_once()
+        self.assertEqual([call[0] for call in smtp.method_calls], ["login", "send_message"])
         self.assertEqual(smtp.send_message.call_args.kwargs["to_addrs"], [EMAIL])
         message = smtp.send_message.call_args.args[0]
         self.assertIn(f"https://node.example.test{RESET_PATH}#token={'z' * 43}", message.get_content())
