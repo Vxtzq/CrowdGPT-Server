@@ -140,7 +140,7 @@ Routes under `/api/admin/` require the admin secret.
 | `pending_uploads/` | Chunked uploads in progress (expire after 6 h) |
 | `users.json` | Accounts, stats and flags |
 
-Tasks and pools are kept in memory only: a restart drops every task in progress, and clients get a fresh one on their next request.
+Tasks and pools are kept in memory only: a restart drops every task in progress, and clients get a fresh one on their next request. Pools that already passed the cross-check and are waiting for an online aggregation are kept in the orchestrator database and applied after the restart.
 
 ## Security
 
