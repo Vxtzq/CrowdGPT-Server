@@ -44,7 +44,7 @@ def test_no_measurable_change_is_accepted():
 def test_equality_is_accepted():
     accepted, regression = judge(8.0, 8.0, 0.0)
     assert accepted is True
-    assert regression == 0.0
+    assert regression == pytest.approx(0.0)
 
 
 def test_measured_regression_is_rejected():
@@ -326,7 +326,7 @@ def test_paired_margin_collapses_to_the_floor_with_one_window():
     """Exactly v1's bug: one evaluation window has no measurable spread."""
     margin, mean_delta = paired_margin([5.0], [5.0])
     assert margin == DEFAULT_FLOOR
-    assert mean_delta == 0.0
+    assert mean_delta == pytest.approx(0.0)
 
 
 def test_paired_margin_grows_with_the_number_of_windows():
@@ -345,7 +345,7 @@ def test_paired_margin_is_widened_by_a_measured_bf16_band():
     quiet = paired_margin(base, cand)[0]
     loud = paired_margin(base, cand, bf16_band=0.02)[0]
     assert quiet == DEFAULT_FLOOR
-    assert loud == 0.02
+    assert loud == pytest.approx(0.02)
 
 
 def test_judge_paired_accepts_a_small_honest_improvement_that_a_floor_rejects():
@@ -363,13 +363,13 @@ def test_judge_paired_accepts_a_small_honest_improvement_that_a_floor_rejects():
 
 def test_judge_paired_rejects_a_non_finite_delta():
     accepted, mean_delta, _ = judge_paired([5.0], [float("nan")])
-    assert accepted is False and mean_delta == float("inf")
+    assert accepted is False and math.isinf(mean_delta)
 
 
 def test_bf16_band_is_the_measured_cost_of_shipping_the_delta():
     assert bf16_band_from_replay(7.020659, 7.020694) == pytest.approx(0.000035, abs=1e-9)
-    assert bf16_band_from_replay(7.0, 7.0, margin_factor=2.0) == 0.0
-    assert bf16_band_from_replay(float("nan"), 7.0) == 0.0
+    assert bf16_band_from_replay(7.0, 7.0, margin_factor=2.0) == pytest.approx(0.0)
+    assert bf16_band_from_replay(float("nan"), 7.0) == pytest.approx(0.0)
 
 
 def test_select_by_objective_uses_the_paired_rule_when_windows_are_given():

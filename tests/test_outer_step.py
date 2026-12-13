@@ -94,7 +94,7 @@ def test_zero_momentum_is_exactly_the_pre_diloco_update():
     """Default deployments must be bit-identical to weighted-mean SGD."""
     rounds = _rounds(2, seed=14)
     scales = streaming_scales(lr=0.05, momentum=0.0)
-    assert scales["carry"] == 0.0 and scales["weight"] == 0.05
+    assert scales["carry"] == pytest.approx(0.0) and scales["weight"] == pytest.approx(0.05)
     theta0 = torch.randn(16, generator=torch.Generator().manual_seed(15))
     plain = theta0.clone()
     for deltas in rounds:
@@ -113,14 +113,14 @@ def test_nesterov_scales_the_update_by_one_plus_momentum():
 
 
 def test_resolve_momentum_parses_and_clamps():
-    assert resolve_momentum(None) == 0.0            # absent = off, the shipped default
-    assert resolve_momentum("") == 0.0
+    assert resolve_momentum(None) == pytest.approx(0.0)            # absent = off, the shipped default
+    assert resolve_momentum("") == pytest.approx(0.0)
     assert resolve_momentum("0.9") == pytest.approx(0.9)
     assert resolve_momentum(0.85) == pytest.approx(0.85)
     assert resolve_momentum("5") == MAX_MOMENTUM    # clamped, not accepted
-    assert resolve_momentum("-2") == 0.0
-    assert resolve_momentum("nan") == 0.0
-    assert resolve_momentum("garbage") == 0.0
+    assert resolve_momentum("-2") == pytest.approx(0.0)
+    assert resolve_momentum("nan") == pytest.approx(0.0)
+    assert resolve_momentum("garbage") == pytest.approx(0.0)
     assert resolve_momentum("garbage", default=DEFAULT_MOMENTUM) == DEFAULT_MOMENTUM
 
 

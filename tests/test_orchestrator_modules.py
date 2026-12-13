@@ -1,5 +1,6 @@
 import json
 import os
+import tempfile
 import sqlite3
 import subprocess
 import sys
@@ -109,19 +110,19 @@ def test_submission_is_idempotent_by_content_hash(tmp_path):
         up = orch.submission.finalize_upload(upload_id)
         assert up["state"] == "open"
         assert orch.submission.get_upload(upload_id)["state"] == "finalized"
-        result = {"status": "success", "savedPath": "/tmp/delta.bin"}
+        result = {"status": "success", "savedPath": str(Path(tempfile.gettempdir()) / "delta.bin")}
         orch.submission.complete_upload(upload_id, result)
         assert orch.submission.get_upload_result(upload_id, client_key="ip:a") == result
         assert orch.submission.get_upload_result(upload_id, client_key="ip:b") is None
 
         first, created = orch.submission.record_submission(
             client_key="ip:a", round_no=12, content_sha256="b" * 64,
-            ticket_id="t1", pool_id="p1", delta_path="/tmp/delta.bin",
+            ticket_id="t1", pool_id="p1", delta_path=str(Path(tempfile.gettempdir()) / "delta.bin"),
             tokens=100, steps=7, loss_reported="3.100000",
         )
         second, created_again = orch.submission.record_submission(
             client_key="ip:a", round_no=12, content_sha256="b" * 64,
-            ticket_id="t1", pool_id="p1", delta_path="/tmp/delta.bin",
+            ticket_id="t1", pool_id="p1", delta_path=str(Path(tempfile.gettempdir()) / "delta.bin"),
             tokens=100, steps=7, loss_reported="3.100000",
         )
         assert created is True and created_again is False
@@ -139,7 +140,7 @@ def test_verification_and_publication(tmp_path):
         v = orch.verification.record("s1", "rejected", reason="delta_norm_mismatch",
                                      evidence={"reported": 1.0, "actual": 9.0})
         assert v.verdict == "rejected"
-        assert orch.verification.get("s1").evidence["actual"] == 9.0
+        assert orch.verification.get("s1").evidence["actual"] == pytest.approx(9.0)
         with pytest.raises(ValueError):
             orch.verification.record("s1", "maybe")
 

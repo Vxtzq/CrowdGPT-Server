@@ -77,9 +77,8 @@ class ResetMailer:
             connection = smtplib.SMTP_SSL(self.host, self.port, timeout=10, context=context)
         else:
             connection = smtplib.SMTP(self.host, self.port, timeout=10)
+            connection.starttls(context=context)
         with connection as smtp:
-            if self.port != 465:
-                smtp.starttls(context=context)
             if self.username:
                 smtp.login(self.username, self.password)
             smtp.send_message(message, from_addr=self.sender.addr_spec, to_addrs=[recipient.addr_spec])

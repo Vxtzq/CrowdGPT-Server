@@ -17,7 +17,17 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu \
         -r requirements.txt
 
-COPY . .
+COPY anchor_runtime.py ./
+COPY anchor_step.py ./
+COPY krum_stream.py ./
+COPY outer_step.py ./
+COPY password_recovery.py ./
+COPY password_recovery.html ./
+COPY pool_policy.py ./
+COPY public_log.py ./
+COPY server.py ./
+COPY solo_check.py ./
+COPY orchestrator ./orchestrator
 RUN useradd --system --uid 10001 --create-home --home-dir /data crowdgpt \
     && mkdir -p /data \
     && chown -R crowdgpt:crowdgpt /app /data

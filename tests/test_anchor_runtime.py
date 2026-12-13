@@ -3,6 +3,7 @@
 The stdlib-only CI job runs this file too, so every third-party import happens
 inside a function or behind the skip guard at the top.
 """
+import math
 import os
 import sys
 import types
@@ -131,7 +132,7 @@ class MakeAnchorStepTest(unittest.TestCase):
                                                lr=1e-2)
         before = flat.clone()
         losses = [step() for _ in range(5)]
-        self.assertTrue(all(loss == loss for loss in losses), "loss must be finite")
+        self.assertTrue(all(math.isfinite(loss) for loss in losses), "loss must be finite")
         self.assertLess(losses[-1], losses[0], "five steps on one batch must descend")
         self.assertFalse(torch.equal(before, flat), "the step must write back")
         self.assertEqual(step.describe()["batches"], 2)

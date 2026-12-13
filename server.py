@@ -551,7 +551,7 @@ def expected_init_norm(cfg: dict, mode: Optional[str] = None) -> float:
     """‖W‖ a fresh run should report from its initialisation (G0)."""
     mode = (mode or INIT_MODE)
     slices = flat_ln_slices(cfg)
-    ones = sum(n for _o, n, f in slices if f == 1.0)
+    ones = sum(n for _o, n, f in slices if math.isclose(f, 1.0, rel_tol=1e-9, abs_tol=1e-9))
     total = calculate_model_size(cfg)
     if mode == "flat":
         return math.sqrt(4e-4 * total)
@@ -1009,7 +1009,7 @@ def _write_engram_tail(out_f, engram_indices, engram_values, scale: float = 1.0)
     if engram_indices is not None and len(engram_indices) > 0:
         out_f.write(struct.pack('<I', len(engram_indices)))
         out_f.write(engram_indices.tobytes())
-        ev = engram_values if scale == 1.0 else engram_values.float().mul(scale).to(engram_values.dtype)
+        ev = engram_values if math.isclose(scale, 1.0, rel_tol=1e-9, abs_tol=1e-9) else engram_values.float().mul(scale).to(engram_values.dtype)
         out_f.write(ev.contiguous().view(torch.uint16).numpy().tobytes())
     else:
         out_f.write(struct.pack('<I', 0))
@@ -1123,7 +1123,7 @@ def _write_engram_tail_from_file(out_f, engram_indices, val_path: Optional[str],
     row_bytes = dim * 2
     chunk_bytes = _ENGRAM_IO_ROWS * row_bytes
     with open(val_path, 'rb') as in_f:
-        if scale == 1.0:
+        if math.isclose(scale, 1.0, rel_tol=1e-9, abs_tol=1e-9):
             rem = n_rows * row_bytes
             while rem > 0:
                 buf = in_f.read(min(chunk_bytes, rem))
@@ -1220,7 +1220,7 @@ def _accumulate_engram_band(f, val_off: int, src_idx: np.ndarray, band: np.ndarr
             rscale = torch.clamp(row_lim / rn.clamp_min(1e-12), max=1.0)
             vals.mul_(rscale.unsqueeze(1))
             del rn, rscale
-        if eff != 1.0:
+        if not math.isclose(eff, 1.0, rel_tol=1e-9, abs_tol=1e-9):
             vals.mul_(eff)
         acc.index_add_(0, torch.from_numpy(sub_dst.astype(np.int64)), vals)
         np.add.at(w_acc, sub_dst, weight)
@@ -1305,7 +1305,7 @@ def _apply_engram_tails_streaming(delta_specs, dim: int, num_buckets: int, row_l
             row_bytes = dim * 2
             for f, val_off, eng_idx, _weight, eff in sources:
                 scale = float(lr) * float(eff)
-                if scale == 0.0:
+                if not scale:
                     continue
                 n_rows = int(eng_idx.size)
                 f.seek(val_off)
@@ -1343,7 +1343,7 @@ def _apply_engram_tails_streaming(delta_specs, dim: int, num_buckets: int, row_l
                             sub_idx = sub_idx[ok.numpy()]
                         if vals.numel() == 0:
                             continue
-                    if scale != 1.0:
+                    if not math.isclose(scale, 1.0, rel_tol=1e-9, abs_tol=1e-9):
                         vals.mul_(scale)
                     eng_2d.index_add_(0, torch.from_numpy(sub_idx.astype(np.int64)), vals)
                     del vals
@@ -4145,6 +4145,13 @@ def _snapshot_bytes(src, start: int, count: int) -> bytes:
 def _read_snapshot_file_chunk(f, nbytes: int) -> bytes:
     return f.read(nbytes)
 
+def _open_snapshot_file(path):
+    return open(path, "rb")
+
+def _write_bytes_sync(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
 def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional[str] = None,
                          target_step: Optional[int] = None):
     snapshot = _weight_snapshot_for(fmt, target_step=target_step)
@@ -4185,13 +4192,16 @@ def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional
                     chunk_bytes = cs * 2
                     for p in paths:
                         if not p: continue
-                        with open(p, "rb") as sf:
+                        sf = await _run_bulk(_open_snapshot_file, p)
+                        try:
                             while True:
                                 buf = await _run_bulk(_read_snapshot_file_chunk, sf, chunk_bytes)
                                 if not buf:
                                     break
                                 yield buf
                             _drop_page_cache(sf.fileno())
+                        finally:
+                            sf.close()
                     return
             if snapshot is not None and snapshot.get("model") is not None:
                 for src, n in ((snapshot["model"], MODEL_SIZE), (snapshot["engram"], ENG_PARAMS)):
@@ -5117,6 +5127,7 @@ def _save_flat_safetensors_from_f32_file(out_path, f32_path, n, dtype, piece=4_0
 def upload_to_huggingface(retries: int = 3) -> bool:
     global last_hf_upload_time
     if not HF_ENABLED: return False
+    uploaded = False
     with hf_upload_lock:
         for attempt in range(1, retries + 1):
             temp_dir = None
@@ -5126,8 +5137,8 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                 temp_dir = Path(tempfile.mkdtemp(prefix="hf_upload_", dir=str(CHECKPOINT_DIR)))
                 now_ts = time.time()
                 _want_fp32 = (HF_FP32_UPLOAD_HOURS >= 0.0) and (
-                    HF_FP32_UPLOAD_HOURS == 0.0
-                    or _HF_UPLOAD_TIMESTAMPS["fp32"] == 0.0
+                    not HF_FP32_UPLOAD_HOURS
+                    or not _HF_UPLOAD_TIMESTAMPS["fp32"]
                     or (now_ts - _HF_UPLOAD_TIMESTAMPS["fp32"]) >= HF_FP32_UPLOAD_HOURS * 3600.0
                 )
                 _save_fp32 = _want_fp32 and _avail_mem_gb() > 4.5 and _free_disk_bytes() > 25 * 1024**3
@@ -5137,8 +5148,8 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                     and EMA_WEIGHTS_FILE.exists()
                     and WEIGHT_EMA_UPLOAD_HOURS >= 0.0
                     and (
-                        WEIGHT_EMA_UPLOAD_HOURS == 0.0
-                        or _HF_UPLOAD_TIMESTAMPS["ema"] == 0.0
+                        not WEIGHT_EMA_UPLOAD_HOURS
+                        or not _HF_UPLOAD_TIMESTAMPS["ema"]
                         or (now_ts - _HF_UPLOAD_TIMESTAMPS["ema"]) >= WEIGHT_EMA_UPLOAD_HOURS * 3600.0
                     )
                     and _free_disk_bytes() > 15 * 1024**3
@@ -5194,14 +5205,15 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                     if _want_ema: _HF_UPLOAD_TIMESTAMPS["ema"] = last_hf_upload_time
                     PUB.event("hf_upload", step=step_snap, fp32=bool(_save_fp32), ema=bool(_want_ema))
                     log.info(f"✅ Uploaded to HF at step {step_snap} (fp32={_save_fp32}, ema={_want_ema})")
-                    return True
+                    uploaded = True
+                    break
             except Exception as e:
                 log.error(f"❌ HF upload failed (attempt {attempt}): {e}")
                 if attempt < retries: time.sleep(5 * attempt)
             finally:
                 if temp_dir is not None and temp_dir.exists():
                     shutil.rmtree(temp_dir, ignore_errors=True)
-        return False
+        return uploaded
 
 def sync_huggingface_state():
     global last_hf_upload_time
@@ -6692,11 +6704,11 @@ def _scatter_base_delta_decoupled(weights: torch.Tensor, grad_buf: torch.Tensor,
             idx_t, vals_t = idx[~mask], vals[~mask]
         if idx_w.numel():
             weights[:df.model_size].index_add_(0, idx_w, vals_w * w_wte)
-            if b_wte != 0.0:
+            if b_wte:
                 grad_buf[:df.model_size].index_add_(0, idx_w, vals_w * b_wte)
         if idx_t.numel():
             weights[:df.model_size].index_add_(0, idx_t, vals_t * w_tr)
-            if b_tr != 0.0:
+            if b_tr:
                 grad_buf[:df.model_size].index_add_(0, idx_t, vals_t * b_tr)
         return
     # Dense fallback: stream in bounded 4M-param chunks (~16 MB fp32)
@@ -6713,19 +6725,19 @@ def _scatter_base_delta_decoupled(weights: torch.Tensor, grad_buf: torch.Tensor,
             end = off + cnt
             if end <= wte_end:
                 weights[off:end].add_(arr, alpha=w_wte)
-                if b_wte != 0.0:
+                if b_wte:
                     grad_buf[off:end].add_(arr, alpha=b_wte)
             elif off >= wte_end:
                 weights[off:end].add_(arr, alpha=w_tr)
-                if b_tr != 0.0:
+                if b_tr:
                     grad_buf[off:end].add_(arr, alpha=b_tr)
             else:
                 cut = wte_end - off
                 weights[off:wte_end].add_(arr[:cut], alpha=w_wte)
-                if b_wte != 0.0:
+                if b_wte:
                     grad_buf[off:wte_end].add_(arr[:cut], alpha=b_wte)
                 weights[wte_end:end].add_(arr[cut:], alpha=w_tr)
-                if b_tr != 0.0:
+                if b_tr:
                     grad_buf[wte_end:end].add_(arr[cut:], alpha=b_tr)
             off = end
 
@@ -6857,11 +6869,11 @@ def _apply_base_deltas_banded(weights: torch.Tensor, grad_buf: Optional[torch.Te
                         g_slice.mul_(decay)
                 elif zero_g and grad_buf is not None:
                     grad_buf[b0:b1].zero_()
-                if wd_scale != 1.0:
+                if not math.isclose(wd_scale, 1.0, rel_tol=1e-9, abs_tol=1e-9):
                     w_slice.mul_(wd_scale)
-                if w_scale != 0.0:
+                if w_scale:
                     w_slice.add_(acc, alpha=w_scale)
-                if has_mom and b_scale != 0.0:
+                if has_mom and b_scale:
                     grad_buf[b0:b1].add_(acc, alpha=b_scale)
                 w_f2 = w_slice if w_slice.dtype == torch.float32 else w_slice.float()
                 norm_sq += float(torch.dot(w_f2, w_f2).item())
@@ -7725,7 +7737,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 legacy_steps += 1
             else:
                 step_scale = _step_scale(pool_n_ref, md)
-                if step_scale != 1.0: step_scaled += 1
+                if not math.isclose(step_scale, 1.0, rel_tol=1e-9, abs_tol=1e-9): step_scaled += 1
             step_scales.append(round(step_scale, 4))
             eff = pw * weight * step_scale * scale
             validated.append((pool_id, path, weight, df, eff, pw))
@@ -8350,13 +8362,14 @@ async def object_put(request: Request, key: str, exp: int, sha256: str, sig: str
         raise HTTPException(403, {"reason": "bad_or_expired_grant"})
     tmp = WORK_TMP / f"obj_{uuid.uuid4().hex}.part"
     total = 0
+    buf = bytearray()
     try:
-        with open(tmp, "wb") as f:
-            async for chunk in request.stream():
-                total += len(chunk)
-                if total > MAX_TOTAL_UPLOAD_BYTES:
-                    raise HTTPException(413, "Object too large")
-                f.write(chunk)
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_TOTAL_UPLOAD_BYTES:
+                raise HTTPException(413, "Object too large")
+            buf += chunk
+        await _run_bulk(_write_bytes_sync, tmp, bytes(buf))
         if total == 0: raise HTTPException(400, "Empty object")
         result = await run_in_threadpool(OBJECT_STORE.commit_file, key, tmp, expected_sha256=sha256)
         return {"ok": True, **result}
@@ -8382,19 +8395,19 @@ async def submit_delta(request: Request):
     _check_upload_capacity()
     temp_compressed = None
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".bin.gz") as tmp_file:
-            temp_compressed = tmp_file.name
+        temp_compressed = str(Path(tempfile.gettempdir()) / f"crowdgpt_submit_{uuid.uuid4().hex}.bin.gz")
         size = 0
+        buf = bytearray()
         try:
-            with open(temp_compressed, 'wb') as f:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > MAX_DIRECT_BODY_BYTES:
-                        raise HTTPException(status_code=413, detail="Too large; use /fl/submit/init")
-                    f.write(chunk)
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_DIRECT_BODY_BYTES:
+                    raise HTTPException(status_code=413, detail="Too large; use /fl/submit/init")
+                buf += chunk
         except ClientDisconnect:
             raise HTTPException(status_code=499, detail="Client disconnected during upload")
         if size == 0: raise HTTPException(status_code=400, detail="Empty upload")
+        await _run_bulk(_write_bytes_sync, temp_compressed, bytes(buf))
         return await _run_upload(_guarded_process, temp_compressed, client_ip, client_key, request, None)
     finally:
         if temp_compressed and os.path.exists(temp_compressed):
@@ -8537,14 +8550,15 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
     part_final = up_dir / f"part_{index:06d}.bin"
     h = hashlib.sha256(); size = 0
     try:
-        with open(part_tmp, 'wb') as f:
-            try:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > chunk_limit: raise HTTPException(413, "Chunk larger than declared chunkSize")
-                    f.write(chunk); h.update(chunk)
-            except ClientDisconnect:
-                raise HTTPException(status_code=499, detail="Client disconnected during chunk upload")
+        buf = bytearray()
+        try:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > chunk_limit: raise HTTPException(413, "Chunk larger than declared chunkSize")
+                buf += chunk; h.update(chunk)
+        except ClientDisconnect:
+            raise HTTPException(status_code=499, detail="Client disconnected during chunk upload")
+        await _run_bulk(_write_bytes_sync, part_tmp, bytes(buf))
         if size == 0: raise HTTPException(400, "Empty chunk")
         expected_sha = request.headers.get("X-Chunk-Sha256")
         if expected_sha and expected_sha.lower() != h.hexdigest():
@@ -10042,5 +10056,5 @@ if __name__ == "__main__":
     except Exception: _np = '?'
     log.info(f"🔧 Threads: cpu={os.cpu_count()} torch={torch.get_num_threads()} active={_th.active_count()} "
              f"nproc_soft={_np}")
-    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info",
+    uvicorn.run(app, host=os.environ.get("CROWDGPT_HOST", "127.0.0.1"), port=PORT, log_level="info",
                 access_log=os.environ.get("CROWDGPT_ACCESS_LOG", "1") == "1")

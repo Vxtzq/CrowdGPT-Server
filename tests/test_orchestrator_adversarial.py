@@ -1,4 +1,6 @@
 import hashlib
+import tempfile
+from pathlib import Path
 
 from orchestrator.adversarial import plausible_loss, same_origin
 from orchestrator.identity import NodeIdentity
@@ -35,9 +37,9 @@ def test_duplicate_delta_content_is_excluded(tmp_path):
     store = StateStore(tmp_path / "state.sqlite3"); sub = SubmissionService(store)
     key = hashlib.sha256(b"same-delta").hexdigest()
     a, ca = sub.record_submission(client_key="ip:a", round_no=1, content_sha256=key,
-                                  delta_path="/tmp/a.bin")
+                                  delta_path=str(Path(tempfile.gettempdir()) / "a.bin"))
     b, cb = sub.record_submission(client_key="ip:b", round_no=1, content_sha256=key,
-                                  delta_path="/tmp/b.bin")
+                                  delta_path=str(Path(tempfile.gettempdir()) / "b.bin"))
     assert ca is True and cb is False
     assert a.submission_id == b.submission_id
     assert len(sub.load_submissions(round_no=1)) == 1

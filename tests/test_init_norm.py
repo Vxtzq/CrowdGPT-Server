@@ -55,7 +55,7 @@ class InitGateTest(unittest.TestCase):
                             f"slice at {off} (+{n}) is not uniformly {fill}")
         # something outside the LayerNorm slices must still be the random draw
         embed = w[:cfg["vocabSize"] * cfg["dim"]]
-        self.assertFalse(bool((embed == 1.0).any()))
+        self.assertGreater(float((embed - 1.0).abs().min()), 0.0)
         del w, slices
         gc.collect()
 
