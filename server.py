@@ -1540,10 +1540,15 @@ def _persist_pool_activated(pool: dict):
             target_seed=pool.get("target_seed"), target_autocast=pool.get("target_autocast"),
             target_optimizer=pool.get("target_optimizer"), target_steps=pool.get("target_steps"),
             target_lr=pool.get("target_lr"),
-            target_warmup_steps=pool.get("target_warmup_steps"))
+            target_warmup_steps=pool.get("target_warmup_steps"), base_step=pool.get("base_step"))
         if pool.get("power"): ORCH.scheduling.set_pool_status(pool["pool_id"], pool["status"], power=True)
     except Exception as e:
         log.warning(f"⚠️ pool activation persist failed: {e}")
+
+def _persist_pool_weight_step(pool: dict):
+    if ORCH is None: return
+    try: ORCH.scheduling.set_pool_weight_step(pool["pool_id"], pool["weight_step"])
+    except Exception as e: log.warning(f"⚠️ pool weight step persist failed: {e}")
 
 def _persist_pool_status(pool: dict, status: Optional[str] = None):
     if ORCH is None: return
@@ -1725,9 +1730,12 @@ def _restore_orchestrator_state() -> bool:
         if rnd is None:
             return False
         # Rounds that end without an update advance the round number but not the
-        # step, so compare the step the round was opened at, not round == step + 1.
-        if rnd.state != "open" or rnd.global_step != global_step:
-            log.info(f"🗄️ Not restoring round {rnd.round} (state={rnd.state}, globalStep={global_step})")
+        # step, so compare the step saved with the round, not round == step + 1. Online mode
+        # advances the step with every batch of pools and the round stays open, so the saved step
+        # is usually behind. Ahead means the run was reset or an older checkpoint was put back.
+        if rnd.state != "open" or rnd.global_step > global_step:
+            log.info(f"🗄️ Not restoring round {rnd.round} (state={rnd.state}, "
+                     f"savedStep={rnd.global_step}, globalStep={global_step})")
             return False
         pools_view = ORCH.scheduling.load_pools(round_no=rnd.round,
                                                 statuses=("forming", "training"))
@@ -1751,12 +1759,17 @@ def _restore_orchestrator_state() -> bool:
                     "target_optimizer": pv.target_optimizer, "target_steps": pv.target_steps,
                     "target_lr": _restored_lr,
                     "target_warmup_steps": _restored_warmup,
+                    "base_step": pv.base_step, "weight_step": pv.weight_step,
                     "round": pv.round, "deltas": dict(by_pool.get(pv.pool_id, {})),
                     "power": pv.power,
                 }
                 if pv.activated_at: p["activated_at"] = pv.activated_at
                 pools[pv.pool_id] = p
-                for c in pv.clients: client_pool_map[c] = pv.pool_id
+                for c in pv.clients:
+                    # Nobody could poll while the server was down. Count the silence from now, or
+                    # the first cleanup pass evicts every member.
+                    active_clients[c] = time.time()
+                    if c not in p["deltas"]: client_pool_map[c] = pv.pool_id
                 if pv.task_id:
                     db["tasks"][pv.task_id] = {
                         "poolId": pv.pool_id, "shardId": pv.pool_id,
@@ -1770,6 +1783,7 @@ def _restore_orchestrator_state() -> bool:
                         "targetOptimizer": pv.target_optimizer or CROSS_CHECK["TARGET_OPTIMIZER"],
                         "targetLr": _restored_lr,
                         "targetWarmupSteps": _restored_warmup,
+                        "baseStep": pv.base_step,
                     }
         with shard_lock:
             task_tickets.clear()
@@ -3870,6 +3884,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     # when served from HF) so online staleness damping sees the true gradient delay.
     _prev_ws = pool.get("weight_step")
     pool["weight_step"] = min(int(_prev_ws), _reported_step) if _prev_ws is not None else _reported_step
+    if pool["weight_step"] != _prev_ws: _persist_pool_weight_step(pool)
     metadata = {
         "taskId": pool["task_id"], "globalStep": _reported_step,
         "currentRound": round_state["current_round"],
