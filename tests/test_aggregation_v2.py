@@ -654,7 +654,7 @@ class AggregationV2Test(unittest.TestCase):
     def test_expected_init_norm_matches_the_documented_init(self):
         server.INIT_MODE = "ln_identity"
         real = self._saved["MODEL_CONFIG"]
-        n_ln_w = sum(n for _o, n, f in server.flat_ln_slices(real) if f == 1.0)
+        n_ln_w = sum(n for _o, n, f in server.flat_ln_slices(real) if math.isclose(f, 1.0, rel_tol=1e-9, abs_tol=1e-9))
         total = server.calculate_model_size(real)
         self.assertAlmostEqual(server.expected_init_norm(real),
                                math.sqrt(4e-4 * (total - 2 * n_ln_w) + n_ln_w), places=3)

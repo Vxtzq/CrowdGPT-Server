@@ -49,7 +49,7 @@ def resolve_momentum(raw, *, default: float = 0.0) -> float:
         value = float(raw)
     except (TypeError, ValueError):
         return float(default)
-    if value != value:                      # NaN
+    if math.isnan(value):                      # NaN
         return float(default)
     return max(0.0, min(MAX_MOMENTUM, value))
 
@@ -120,7 +120,7 @@ def streaming_scales(*, lr: float, momentum: float, nesterov: bool = True,
         dt = 1.0
     if not math.isfinite(dt) or dt < 0.0:
         dt = 0.0
-    if beta == 0.0:
+    if not beta:
         return {
             "carry": 0.0,
             "decay": 0.0,

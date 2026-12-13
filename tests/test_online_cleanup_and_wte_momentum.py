@@ -286,7 +286,7 @@ class DecoupledWteMomentumTests(unittest.TestCase):
                 w = torch.zeros(model_size, dtype=torch.float32)
                 g = torch.zeros(model_size, dtype=torch.float32)
                 # Put stale velocity in wte when wte_mom == 0.0 to ensure it gets wiped
-                if wte_mom == 0.0:
+                if not wte_mom:
                     g[:wte_end].fill_(99.0)
                 w_ref = torch.zeros(model_size, dtype=torch.float32)
                 g_ref = torch.zeros(model_size, dtype=torch.float32)
@@ -337,7 +337,7 @@ class DecoupledWteMomentumTests(unittest.TestCase):
 
                 self.assertTrue(torch.allclose(w, w_ref, atol=1e-5), f"weights mismatch ({mode}, wte_mom={wte_mom})")
                 self.assertTrue(torch.allclose(g, g_ref, atol=1e-5), f"grad_buf mismatch ({mode}, wte_mom={wte_mom})")
-                if wte_mom == 0.0:
+                if not wte_mom:
                     self.assertEqual(float(g[:wte_end].abs().max()), 0.0)
 
     def test_outer_momentum_config_sig_includes_wte_only_when_decoupled(self):
@@ -674,7 +674,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
                 "PUB": SimpleNamespace(event=lambda *a, **kw: None),
                 "_persist_pool_status": lambda *a, **kw: None,
                 "_pub_pool_result": lambda *a, **kw: None,
-                "_run_pool_cross_check": lambda p: [(list(p["deltas"].values())[0], 1.0)],
+                "_run_pool_cross_check": lambda p: [(next(iter(p["deltas"].values())), 1.0)],
                 "_pool_delta_stats": lambda s: {"tokens": 1000, "optimizerSteps": 10},
                 "_any_sparse": lambda s: True,
                 "_merge_pool_deltas": lambda *a, **kw: None,

@@ -140,7 +140,7 @@ def test_verification_and_publication(tmp_path):
         v = orch.verification.record("s1", "rejected", reason="delta_norm_mismatch",
                                      evidence={"reported": 1.0, "actual": 9.0})
         assert v.verdict == "rejected"
-        assert orch.verification.get("s1").evidence["actual"] == 9.0
+        assert orch.verification.get("s1").evidence["actual"] == pytest.approx(9.0)
         with pytest.raises(ValueError):
             orch.verification.record("s1", "maybe")
 

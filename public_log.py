@@ -13,7 +13,7 @@ Files written next to server.py:
   loss_history.json     {"rounds": [...], "pools": [last 2000]}   (what your site graphs)
   public_log_salt.txt   secret salt for the pseudonyms (do NOT publish)
 """
-import json, os, re, secrets, threading, time, hashlib, collections
+import json, math, os, re, secrets, threading, time, hashlib, collections
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -130,7 +130,7 @@ class PublicLog:
     def note_pool_losses(self, rnd: int, pool_id: str, samples: list, step: int):
         """samples = [(loss, tokens), ...] of the deltas that SURVIVED the cross-check in one pool."""
         good = [(float(l), max(1, int(t or 1))) for l, t in samples
-                if l is not None and l == l and 0 < float(l) < 1e6]
+                if l is not None and not math.isnan(float(l)) and 0 < float(l) < 1e6]
         if not good: return
         tok = sum(t for _, t in good)
         mean = sum(l * t for l, t in good) / tok

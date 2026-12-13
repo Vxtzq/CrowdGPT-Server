@@ -278,7 +278,7 @@ class _Spk2BandReader:
         self.data_off = df.base_offset + SPK2_HEADER_BYTES
 
     def accumulate_band(self, b0, b1, acc, scale):
-        if scale == 0.0:
+        if not scale:
             return
         end = min(b1, self.total)
         if b0 >= end:
@@ -358,7 +358,7 @@ class _Spk1BandReader:
             self._unsorted_vals = torch.frombuffer(bytearray(vraw), dtype=torch.uint16).view(torch.bfloat16).float()
 
     def accumulate_band(self, b0, b1, acc, scale):
-        if scale == 0.0 or self.count == 0:
+        if not scale or self.count == 0:
             return
         end = min(b1, self.total)
         if b0 >= end:
@@ -399,7 +399,7 @@ class _DenseBandReader:
         self.total = df.model_size
 
     def accumulate_band(self, b0, b1, acc, scale):
-        if scale == 0.0:
+        if not scale:
             return
         end = min(b1, self.total)
         cnt = end - b0

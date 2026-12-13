@@ -11,9 +11,9 @@ retried request cannot silently reuse a stale loss.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -40,11 +40,14 @@ async def evaluate_round(body: dict):
            "--mode", os.getenv("CROWDGPT_EVAL_MODE", "checkpoint"),
            "--windows", str(int(body.get("windows", 16))),
            "--device", os.getenv("CROWDGPT_EVAL_DEVICE", "cpu")]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=1800)
+    stdout = stdout_b.decode("utf-8", "replace")
+    stderr = stderr_b.decode("utf-8", "replace")
     if proc.returncode != 0:
-        raise HTTPException(500, {"reason": "eval_failed", "stderr": proc.stderr[-500:]})
+        raise HTTPException(500, {"reason": "eval_failed", "stderr": stderr[-500:]})
     try:
-        return json.loads(proc.stdout.strip().splitlines()[-1])
+        return json.loads(stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
         raise HTTPException(500, {"reason": "eval_output_invalid"})
 
