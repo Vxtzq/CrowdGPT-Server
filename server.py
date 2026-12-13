@@ -5117,6 +5117,7 @@ def _save_flat_safetensors_from_f32_file(out_path, f32_path, n, dtype, piece=4_0
 def upload_to_huggingface(retries: int = 3) -> bool:
     global last_hf_upload_time
     if not HF_ENABLED: return False
+    uploaded = False
     with hf_upload_lock:
         for attempt in range(1, retries + 1):
             temp_dir = None
@@ -5194,14 +5195,15 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                     if _want_ema: _HF_UPLOAD_TIMESTAMPS["ema"] = last_hf_upload_time
                     PUB.event("hf_upload", step=step_snap, fp32=bool(_save_fp32), ema=bool(_want_ema))
                     log.info(f"✅ Uploaded to HF at step {step_snap} (fp32={_save_fp32}, ema={_want_ema})")
-                    return True
+                    uploaded = True
+                    break
             except Exception as e:
                 log.error(f"❌ HF upload failed (attempt {attempt}): {e}")
                 if attempt < retries: time.sleep(5 * attempt)
             finally:
                 if temp_dir is not None and temp_dir.exists():
                     shutil.rmtree(temp_dir, ignore_errors=True)
-        return False
+        return uploaded
 
 def sync_huggingface_state():
     global last_hf_upload_time
@@ -10042,5 +10044,5 @@ if __name__ == "__main__":
     except Exception: _np = '?'
     log.info(f"🔧 Threads: cpu={os.cpu_count()} torch={torch.get_num_threads()} active={_th.active_count()} "
              f"nproc_soft={_np}")
-    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info",
+    uvicorn.run(app, host=os.environ.get("CROWDGPT_HOST", "127.0.0.1"), port=PORT, log_level="info",
                 access_log=os.environ.get("CROWDGPT_ACCESS_LOG", "1") == "1")
