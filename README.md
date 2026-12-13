@@ -150,6 +150,40 @@ Please don't report vulnerabilities in public issues. Use GitHub's private vulne
 
 I know this code is vibe-coded slop. It is the only way to maintain a constantly changing project I'm sorry about that 😭
 
+## Local checks (before committing)
+
+The same checks CI runs (`.github/workflows/checks.yml`) can run locally via the
+stdlib-only runner `scripts/check.py`. Missing tools **SKIP** locally (named in
+the output) while CI stays authoritative; `PASS`/`FAIL`/`SKIP` are the per-check
+results.
+
+macOS/Linux:
+
+```sh
+make check        # full tier
+make check-fast   # pre-commit tier
+make fix          # safe ruff autofixes if configured, then checks
+make hooks        # install tiered git hooks (.githooks/)
+```
+
+Windows:
+
+```bat
+.\check.cmd
+.\check.cmd --fast
+python scripts\check.py --install-hooks
+```
+
+Cross-platform direct form: `python scripts/check.py [--fast|--fix|--list|--tests]`
+(`--list` prints every check and exits without running them).
+
+Fast tier: `py_compile` (`server.py`), `yaml_parse` (workflows +
+`renovate.json`), `shellcheck` (only if `*.sh` files exist in the repo root; listed as
+`absent` when none do).
+Full tier adds: `pip_audit` (`requirements.txt`), `docker_compose_config`,
+`hadolint`, `trivy_fs`.
+The unittest suite is opt-in only: server suite excluded by default (red baseline); pass --tests to run anyway.
+
 ## License
 
 GPL-3.0. See [LICENSE](LICENSE).
