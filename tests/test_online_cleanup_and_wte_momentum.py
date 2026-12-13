@@ -159,14 +159,14 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
     def test_protect_release_refcounts_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:
             ns = self._make_cleanup_ns(Path(tmp))
-            e = {"deltas": [("/tmp/delta_a.bin", 1.0)]}
+            e = {"deltas": [(str(Path(tempfile.gettempdir()) / "delta_a.bin"), 1.0)]}
             ns["_protect_agg_deltas"]([e])
             ns["_protect_agg_deltas"]([e])
-            self.assertEqual(ns["_inflight_agg_deltas"]["/tmp/delta_a.bin"], 2)
+            self.assertEqual(ns["_inflight_agg_deltas"][str(Path(tempfile.gettempdir()) / "delta_a.bin")], 2)
             ns["_release_agg_deltas"]([e])
-            self.assertEqual(ns["_inflight_agg_deltas"]["/tmp/delta_a.bin"], 1)
+            self.assertEqual(ns["_inflight_agg_deltas"][str(Path(tempfile.gettempdir()) / "delta_a.bin")], 1)
             ns["_release_agg_deltas"]([e])
-            self.assertNotIn("/tmp/delta_a.bin", ns["_inflight_agg_deltas"])
+            self.assertNotIn(str(Path(tempfile.gettempdir()) / "delta_a.bin"), ns["_inflight_agg_deltas"])
 
     def test_sweep_orphans_preserves_inflight_merged_delta(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -461,17 +461,17 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
         ns = _load_server_funcs(("_evict_memmap",), {
             "_drop_page_cache": lambda p, sync=False: calls.append(("drop", str(p), sync)),
         })
-        ns["_evict_memmap"](_FakeMemmap(), Path("/tmp/outer_momentum.f32"))
+        ns["_evict_memmap"](_FakeMemmap(), Path(tempfile.gettempdir()) / "outer_momentum.f32")
         self.assertEqual(calls[0], ("flush",))
-        self.assertEqual(calls[-1], ("drop", str(Path("/tmp/outer_momentum.f32")), True))
+        self.assertEqual(calls[-1], ("drop", str(Path(tempfile.gettempdir()) / "outer_momentum.f32"), True))
 
         calls.clear()
         class _FakeTensor:
             def __init__(self, mm):
                 self._outer_mm = mm
-        ns["_evict_memmap"](_FakeTensor(_FakeMemmap()), Path("/tmp/outer_momentum.f32"))
+        ns["_evict_memmap"](_FakeTensor(_FakeMemmap()), Path(tempfile.gettempdir()) / "outer_momentum.f32")
         self.assertEqual(calls[0], ("flush",))
-        self.assertEqual(calls[-1], ("drop", str(Path("/tmp/outer_momentum.f32")), True))
+        self.assertEqual(calls[-1], ("drop", str(Path(tempfile.gettempdir()) / "outer_momentum.f32"), True))
         self.assertIn('elif not _OUTER.get("wte_zeroed"):', SOURCE)
         self.assertIn('_evict_memmap(grad_buf, OUTER_MOMENTUM_FILE)', SOURCE)
 
@@ -691,7 +691,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
             pid = f"p_{idx}"
             pool = {
                 "pool_id": pid, "chunk_idx": idx, "clients": ["a", "b"],
-                "deltas": {"a": f"/tmp/d_{idx}.bin"}, "target_steps": 100,
+                "deltas": {"a": str(Path(tempfile.gettempdir()) / f"d_{idx}.bin")}, "target_steps": 100,
                 "weight_step": 3050, "base_step": 3060,
             }
             ns["pools"][pid] = pool
