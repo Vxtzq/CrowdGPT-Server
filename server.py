@@ -160,6 +160,12 @@ def read_exact(file_obj, num_bytes):
 from krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
                           read_engram_tail, open_delta, streaming_pairwise_sq_l2,
                           Unmeasurable, _parse_sparse as _parse_sparse_block)
+try:
+    from krum_stream import (sparse_norm_and_validate as _sparse_norm_and_validate,
+                             open_base_delta_band_reader as _open_base_delta_band_reader)
+except ImportError:
+    _sparse_norm_and_validate = None
+    _open_base_delta_band_reader = None
 from anchor_step import (anchor_state as _anchor_state, resolve_every as _resolve_anchor_every,
                          should_anchor as _should_anchor)
 from outer_step import nesterov_update as _outer_nesterov_update, resolve_momentum as _resolve_outer_momentum, \
@@ -1289,6 +1295,59 @@ def _apply_engram_tails_streaming(delta_specs, dim: int, num_buckets: int, row_l
         del idx_parts
         log.info(f"🧠 Updating {len(union_idx)} engram buckets")
         eng_2d = target_engram.view(num_buckets, dim)
+        # Fast single-pass sequential path: client engram tails are ordered by row update
+        # magnitude (not bucket index), so the banded path below re-reads every unsorted
+        # delta tail once per 8,192-bucket band (~25x disk I/O amplification). Whenever
+        # ftw <= 0 or every source alone satisfies weight >= ftw (all 1-5 peer pools at the
+        # default ftw=0.2), trust[b] == 1.0 identically for every bucket with >=1 finite row,
+        # so each file can be streamed once sequentially in bounded _ENGRAM_IO_ROWS chunks.
+        if ftw <= 0.0 or all(w >= ftw for _, _, _, w, _ in sources):
+            row_bytes = dim * 2
+            for f, val_off, eng_idx, _weight, eff in sources:
+                scale = float(lr) * float(eff)
+                if scale == 0.0:
+                    continue
+                n_rows = int(eng_idx.size)
+                f.seek(val_off)
+                for r0 in range(0, n_rows, _ENGRAM_IO_ROWS):
+                    take = min(_ENGRAM_IO_ROWS, n_rows - r0)
+                    raw = f.read(take * row_bytes)
+                    if len(raw) < take * row_bytes:
+                        break
+                    sub_idx = eng_idx[r0:r0 + take]
+                    in_bounds = sub_idx < num_buckets
+                    if not bool(in_bounds.any()):
+                        continue
+                    vals = torch.frombuffer(bytearray(raw), dtype=torch.uint16).view(torch.bfloat16).reshape(take, dim).float()
+                    del raw
+                    if not bool(in_bounds.all()):
+                        vals = vals[torch.from_numpy(in_bounds)]
+                        sub_idx = sub_idx[in_bounds]
+                    if row_lim is not None:
+                        rn = vals.norm(dim=1)
+                        ok = torch.isfinite(rn)
+                        if not bool(ok.all()):
+                            ok_np = ok.numpy()
+                            vals = vals[ok]
+                            rn = rn[ok]
+                            sub_idx = sub_idx[ok_np]
+                        if vals.numel() == 0:
+                            continue
+                        rscale = torch.clamp(row_lim / rn.clamp_min(1e-12), max=1.0)
+                        vals.mul_(rscale.unsqueeze(1))
+                        del rn, rscale
+                    else:
+                        ok = torch.isfinite(vals).all(dim=1)
+                        if not bool(ok.all()):
+                            vals = vals[ok]
+                            sub_idx = sub_idx[ok.numpy()]
+                        if vals.numel() == 0:
+                            continue
+                    if scale != 1.0:
+                        vals.mul_(scale)
+                    eng_2d.index_add_(0, torch.from_numpy(sub_idx.astype(np.int64)), vals)
+                    del vals
+            return int(len(union_idx))
         for b0 in range(0, len(union_idx), _ENGRAM_BAND_BUCKETS):
             band = union_idx[b0:b0 + _ENGRAM_BAND_BUCKETS]
             vs = torch.zeros((len(band), dim), dtype=torch.float32)
@@ -6671,6 +6730,157 @@ def _scatter_base_delta_decoupled(weights: torch.Tensor, grad_buf: torch.Tensor,
             off = end
 
 
+_AGG_BAND_PARAMS = 4_194_304   # 16 MB fp32 band = 64 x 65536 (exact SPK2 chunk multiple)
+
+
+def _apply_base_deltas_banded(weights: torch.Tensor, grad_buf: Optional[torch.Tensor],
+                              validated: list, model_size: int, lr: float, wd: float,
+                              applied_pw: float, mom: float, wte_mom: float, wte_end: int,
+                              oscale: Optional[dict], wte_oscale: Optional[dict],
+                              lock=None, band_params: int = _AGG_BAND_PARAMS):
+    """Fused single-pass sequential band aggregation of all validated base deltas.
+
+    Accumulates all deltas in a batch into one reusable 16 MB fp32 band buffer outside
+    ``weights_lock``, then touches ``global_weights[b0:b1]`` and disk-backed ``grad_buf[b0:b1]``
+    once sequentially (fusing pre-norm, momentum carry/decay, weight decay, update, and
+    post-norm). Eliminates N x 40M scattered ``index_add_`` writes directly into the 2.45 GiB
+    ``OUTER_MOMENTUM_FILE`` memmap and keeps peak temporary RAM under ~30 MB.
+    """
+    decoupled_wte = (grad_buf is not None and wte_end > 0 and abs(wte_mom - mom) > 1e-9)
+    wd_scale = (1.0 - lr * wd * applied_pw) if wd > 0.0 else 1.0
+    if grad_buf is not None:
+        if not decoupled_wte and "decay" not in oscale:
+            log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
+        elif decoupled_wte:
+            if mom > 0.0 and "decay" not in oscale:
+                log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
+            if wte_mom > 0.0 and "decay" not in wte_oscale:
+                log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
+
+    active_readers = []
+    engram_specs = []
+    total_applied = 0
+    total_tokens = 0
+    try:
+        for pool_id, path, weight, df, eff, _pw in validated:
+            try:
+                if weight > 0:
+                    reader = _open_base_delta_band_reader(df)
+                    active_readers.append((reader, eff, pool_id, path))
+                    engram_specs.append((path, df, weight, eff))
+                total_applied += 1
+                total_tokens += df.tokens
+            except Exception as e:
+                log.error(f"Failed to open band reader for {path} (pool {pool_id}): {e}")
+                import traceback; traceback.print_exc()
+
+        bands = []
+        step = max(1, int(band_params))
+        for b0 in range(0, model_size, step):
+            b1 = min(model_size, b0 + step)
+            if decoupled_wte and b0 < wte_end < b1:
+                bands.append((b0, wte_end))
+                bands.append((wte_end, b1))
+            else:
+                bands.append((b0, b1))
+
+        max_band = max((b1 - b0 for b0, b1 in bands), default=0)
+        acc_full = torch.empty(max_band, dtype=torch.float32) if max_band > 0 else torch.empty(0, dtype=torch.float32)
+        pre_norm_sq = 0.0
+        norm_sq = 0.0
+        wte_was_zeroed = bool(_OUTER.get("wte_zeroed"))
+
+        for b0, b1 in bands:
+            cnt = b1 - b0
+            acc = acc_full[:cnt]
+            acc.zero_()
+            if active_readers:
+                failed = None
+                for i_r, (reader, eff, pool_id, path) in enumerate(active_readers):
+                    try:
+                        reader.accumulate_band(b0, b1, acc, eff)
+                    except Exception as e:
+                        log.error(f"Failed to accumulate band [{b0}:{b1}] for {path} (pool {pool_id}): {e}")
+                        try:
+                            reader.close()
+                        except Exception:
+                            pass
+                        if failed is None:
+                            failed = set()
+                        failed.add(i_r)
+                if failed is not None:
+                    active_readers = [r for i_r, r in enumerate(active_readers) if i_r not in failed]
+
+            if grad_buf is None:
+                has_mom = False; carry = 0.0; decay = 0.0; w_scale = lr; b_scale = 0.0; zero_g = False
+            elif not decoupled_wte:
+                has_decay = ("decay" in oscale)
+                has_mom = True; carry = oscale["carry"]
+                decay = oscale["decay"] if has_decay else 0.0
+                w_scale = oscale["weight"]; b_scale = oscale["buffer"]; zero_g = not has_decay
+            elif b1 <= wte_end:
+                if wte_mom > 0.0:
+                    has_decay = ("decay" in wte_oscale)
+                    has_mom = True; carry = wte_oscale["carry"]
+                    decay = wte_oscale["decay"] if has_decay else 0.0
+                    w_scale = wte_oscale["weight"]
+                    b_scale = wte_oscale["buffer"] if (has_decay and decay > 0.0) else 0.0
+                    zero_g = not has_decay
+                else:
+                    has_mom = False; carry = 0.0; decay = 0.0
+                    w_scale = wte_oscale["weight"]; b_scale = 0.0
+                    zero_g = not wte_was_zeroed
+            else:
+                if mom > 0.0:
+                    has_decay = ("decay" in oscale)
+                    has_mom = True; carry = oscale["carry"]
+                    decay = oscale["decay"] if has_decay else 0.0
+                    w_scale = oscale["weight"]
+                    b_scale = oscale["buffer"] if (has_decay and decay > 0.0) else 0.0
+                    zero_g = not has_decay
+                else:
+                    has_mom = False; carry = 0.0; decay = 0.0
+                    w_scale = oscale["weight"]; b_scale = 0.0; zero_g = True
+
+            if lock is not None:
+                lock.acquire()
+            try:
+                w_slice = weights[b0:b1]
+                w_f = w_slice if w_slice.dtype == torch.float32 else w_slice.float()
+                pre_norm_sq += float(torch.dot(w_f, w_f).item())
+                if has_mom:
+                    g_slice = grad_buf[b0:b1]
+                    w_slice.add_(g_slice, alpha=carry)
+                    if zero_g:
+                        g_slice.zero_()
+                    else:
+                        g_slice.mul_(decay)
+                elif zero_g and grad_buf is not None:
+                    grad_buf[b0:b1].zero_()
+                if wd_scale != 1.0:
+                    w_slice.mul_(wd_scale)
+                if w_scale != 0.0:
+                    w_slice.add_(acc, alpha=w_scale)
+                if has_mom and b_scale != 0.0:
+                    grad_buf[b0:b1].add_(acc, alpha=b_scale)
+                w_f2 = w_slice if w_slice.dtype == torch.float32 else w_slice.float()
+                norm_sq += float(torch.dot(w_f2, w_f2).item())
+            finally:
+                if lock is not None:
+                    lock.release()
+
+        del acc_full
+        if decoupled_wte:
+            _OUTER["wte_zeroed"] = (wte_mom <= 0.0)
+        return math.sqrt(max(0.0, pre_norm_sq)), math.sqrt(max(0.0, norm_sq)), total_applied, total_tokens, engram_specs
+    finally:
+        for reader, _eff, _pid, _path in active_readers:
+            try:
+                reader.close()
+            except Exception:
+                pass
+
+
 OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
 EMA_WEIGHTS_FILE = CHECKPOINT_DIR / "ema_weights.f32"
 EMA_ENGRAM_FILE = CHECKPOINT_DIR / "ema_engram.f32"
@@ -7317,6 +7527,8 @@ def _compute_norm_server(path: str, model_size: int) -> float:
     try: df = open_delta(path, model_size)
     except Exception: return 0.0
     if getattr(df, "base_codec", "dense") == "sparse":
+        if _sparse_norm_and_validate is not None:
+            return float(_sparse_norm_and_validate(path, df, model_size))
         try:
             with open(path, 'rb') as f:
                 f.seek(df.base_offset)
@@ -7456,6 +7668,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     step_scaled = 0; legacy_steps = 0; step_scales = []; pool_n_refs = []
     # Validate deltas before mutating global_weights or outer momentum so an all-rejected
     # batch never shifts weights, decays velocity, or advances global_step.
+    t_agg0 = time.monotonic()
     validated = []
     for pool_result, pw in zip(ready_pool_list, pool_w):
         pool_id = pool_result["pool_id"]
@@ -7540,79 +7753,92 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             wte_oscale = _outer_scales(lr=lr, momentum=wte_mom)
     else:
         wte_oscale = None
-    with weights_lock:
-        # Measure pre_norm BEFORE momentum carry and weight decay so the sanity gate
-        # checks the true pre-update norm.
-        pre_norm_sq = 0.0; cs = 10_000_000
-        for i in range(0, MODEL_SIZE, cs):
-            chunk = global_weights[i:i + cs].float()
-            pre_norm_sq += torch.sum(chunk * chunk).item()
-            del chunk
-        pre_norm = math.sqrt(pre_norm_sq)
-        if grad_buf is not None:
-            # True DiLoCo Nesterov/heavy-ball velocity recurrence (outer_step.streaming_scales):
-            #   w += carry * v_{t-1}; v <- decay * v_{t-1}; then v += -sum(eff * d).
-            # Guard against a partial deploy where an older outer_step.py lacks "decay" so
-            # we log loudly instead of raising KeyError and freezing global_step.
-            if not decoupled_wte:
-                global_weights.add_(grad_buf, alpha=oscale["carry"])
-                if "decay" in oscale:
-                    grad_buf.mul_(oscale["decay"])
-                else:
-                    log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
-                    grad_buf.zero_()
-            else:
-                if mom > 0.0:
-                    global_weights[wte_end:].add_(grad_buf[wte_end:], alpha=oscale["carry"])
-                    if "decay" in oscale:
-                        grad_buf[wte_end:].mul_(oscale["decay"])
-                    else:
-                        log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
-                        grad_buf[wte_end:].zero_()
-                else:
-                    grad_buf[wte_end:].zero_()
-                if wte_mom > 0.0:
-                    global_weights[:wte_end].add_(grad_buf[:wte_end], alpha=wte_oscale["carry"])
-                    if "decay" in wte_oscale:
-                        grad_buf[:wte_end].mul_(wte_oscale["decay"])
-                    else:
-                        grad_buf[:wte_end].zero_()
-                    _OUTER["wte_zeroed"] = False
-                elif not _OUTER.get("wte_zeroed"):
-                    # Zero stale wte velocity once; avoid dirtying 889 MiB of sparse zero pages every step.
-                    grad_buf[:wte_end].zero_()
-                    _OUTER["wte_zeroed"] = True
-        if wd > 0.0:
-            global_weights.mul_(1.0 - lr * wd * applied_pw)
+    t_val = time.monotonic() - t_agg0
+    t_base0 = time.monotonic()
+    t_eng = 0.0
+    _use_banded = (_open_base_delta_band_reader is not None)
     try:
-        for pool_id, path, weight, df, eff, _pw in validated:
-            try:
-                if weight > 0:
-                    with weights_lock:
-                        if grad_buf is None:
-                            stream_add_base_delta(global_weights, df, lr * eff)
-                        elif decoupled_wte:
-                            _scatter_base_delta_decoupled(global_weights, grad_buf, df, eff,
-                                                          oscale, wte_oscale, wte_end, wte_mom)
+        if _use_banded:
+            pre_norm, norm, total_applied, total_tokens, engram_specs = _apply_base_deltas_banded(
+                global_weights, grad_buf, validated, MODEL_SIZE, lr, wd, applied_pw,
+                mom, wte_mom, wte_end, oscale, wte_oscale, lock=weights_lock,
+            )
+            t_base = time.monotonic() - t_base0
+        else:
+            with weights_lock:
+                # Measure pre_norm BEFORE momentum carry and weight decay so the sanity gate
+                # checks the true pre-update norm.
+                pre_norm_sq = 0.0; cs = 10_000_000
+                for i in range(0, MODEL_SIZE, cs):
+                    chunk = global_weights[i:i + cs].float()
+                    pre_norm_sq += torch.sum(chunk * chunk).item()
+                    del chunk
+                pre_norm = math.sqrt(pre_norm_sq)
+                if grad_buf is not None:
+                    # True DiLoCo Nesterov/heavy-ball velocity recurrence (outer_step.streaming_scales):
+                    #   w += carry * v_{t-1}; v <- decay * v_{t-1}; then v += -sum(eff * d).
+                    # Guard against a partial deploy where an older outer_step.py lacks "decay" so
+                    # we log loudly instead of raising KeyError and freezing global_step.
+                    if not decoupled_wte:
+                        global_weights.add_(grad_buf, alpha=oscale["carry"])
+                        if "decay" in oscale:
+                            grad_buf.mul_(oscale["decay"])
                         else:
-                            stream_add_base_delta_pair(global_weights,
-                                                       oscale["weight"] * eff,
-                                                       grad_buf, oscale["buffer"] * eff, df)
-                    engram_specs.append((path, df, weight, eff))
-                total_applied += 1
-                total_tokens += df.tokens
-            except Exception as e:
-                log.error(f"Failed to apply {path} (pool {pool_id}): {e}")
-                import traceback; traceback.print_exc()
-            finally:
-                gc.collect(); _trim_heap()
+                            log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
+                            grad_buf.zero_()
+                    else:
+                        if mom > 0.0:
+                            global_weights[wte_end:].add_(grad_buf[wte_end:], alpha=oscale["carry"])
+                            if "decay" in oscale:
+                                grad_buf[wte_end:].mul_(oscale["decay"])
+                            else:
+                                log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
+                                grad_buf[wte_end:].zero_()
+                        else:
+                            grad_buf[wte_end:].zero_()
+                        if wte_mom > 0.0:
+                            global_weights[:wte_end].add_(grad_buf[:wte_end], alpha=wte_oscale["carry"])
+                            if "decay" in wte_oscale:
+                                grad_buf[:wte_end].mul_(wte_oscale["decay"])
+                            else:
+                                grad_buf[:wte_end].zero_()
+                            _OUTER["wte_zeroed"] = False
+                        elif not _OUTER.get("wte_zeroed"):
+                            # Zero stale wte velocity once; avoid dirtying 889 MiB of sparse zero pages every step.
+                            grad_buf[:wte_end].zero_()
+                            _OUTER["wte_zeroed"] = True
+                if wd > 0.0:
+                    global_weights.mul_(1.0 - lr * wd * applied_pw)
+            for pool_id, path, weight, df, eff, _pw in validated:
+                try:
+                    if weight > 0:
+                        with weights_lock:
+                            if grad_buf is None:
+                                stream_add_base_delta(global_weights, df, lr * eff)
+                            elif decoupled_wte:
+                                _scatter_base_delta_decoupled(global_weights, grad_buf, df, eff,
+                                                              oscale, wte_oscale, wte_end, wte_mom)
+                            else:
+                                stream_add_base_delta_pair(global_weights,
+                                                           oscale["weight"] * eff,
+                                                           grad_buf, oscale["buffer"] * eff, df)
+                        engram_specs.append((path, df, weight, eff))
+                    total_applied += 1
+                    total_tokens += df.tokens
+                except Exception as e:
+                    log.error(f"Failed to apply {path} (pool {pool_id}): {e}")
+                    import traceback; traceback.print_exc()
+                finally:
+                    gc.collect(); _trim_heap()
+            with weights_lock:
+                norm_sq = 0.0; cs = 10_000_000
+                for i in range(0, MODEL_SIZE, cs):
+                    chunk = global_weights[i:i + cs].float()
+                    norm_sq += torch.sum(chunk * chunk).item()
+                    del chunk
+                norm = math.sqrt(norm_sq)
+            t_base = time.monotonic() - t_base0
         with weights_lock:
-            norm_sq = 0.0; cs = 10_000_000
-            for i in range(0, MODEL_SIZE, cs):
-                chunk = global_weights[i:i + cs].float()
-                norm_sq += torch.sum(chunk * chunk).item()
-                del chunk
-            norm = math.sqrt(norm_sq)
             if pre_norm > 0 and norm > 0:
                 ratio = norm / pre_norm
                 if ratio < 0.70 or ratio > 1.50:
@@ -7653,10 +7879,12 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 global_weights.mul_(mxn / norm)
                 log.warning(f"⚠️ Weight norm {norm:.2f} clipped to {mxn}")
             if engram_specs and global_engram_weights is not None:
+                _t_eng0 = time.monotonic()
                 _apply_engram_tails_streaming(
                     engram_specs, MODEL_CONFIG["dim"], ENG_NUM_BUCKETS,
                     row_lim, lr, HARDEN["ENGRAM_FULL_TRUST_WEIGHT"], global_engram_weights,
                 )
+                t_eng = time.monotonic() - _t_eng0
                 gc.collect(); _trim_heap()
             every = anchor_every()
             if _ANCHOR["step"] is not None and _should_anchor(global_step + 1, every):
@@ -7709,7 +7937,8 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     log.info(f"✅ SGD step {global_step}: applied {total_applied}, rejected {rejected_count}, "
              f"tokens={total_tokens:,}, norm={norm:.2f}, moved={drel * 100:+.4f}% of ||W||, "
              f"lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
-             f"step_scaled={step_scaled}, legacy_steps={legacy_steps}"
+             f"step_scaled={step_scaled}, legacy_steps={legacy_steps}, "
+             f"elapsed={time.monotonic() - t_agg0:.1f}s (val={t_val:.1f}s base={t_base:.1f}s eng={t_eng:.1f}s)"
              + (f", outer_momentum={mom} (wte={wte_mom}, dt={step_fraction:.4f}, decay={oscale.get('decay', 0.0):.5f}, x{oscale.get('factor', 1.0):.3f} update)" if ((mom > 0 or decoupled_wte) and oscale) else ""))
     if HARDEN["LOSS_CHECK_MODE"] == "off":
         # A checkpoint is 2.6 GB of model + 1.4 GB of engram.  Writing it per update would be
