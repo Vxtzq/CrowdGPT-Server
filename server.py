@@ -308,13 +308,9 @@ CROWDGPT_OUTER_MOMENTUM = 0.5
 # Keep outer_momentum.f32 warm in Linux page cache (~1.56 GiB trunk) while available RAM stays
 # above this threshold. Evicting + synchronously flushing 1.56 GiB on every single online step
 # throttled VPS disk IOPS to ~15 MB/s (~199 s/step). Set higher (e.g. 99) to force eviction.
-OUTER_MEMMAP_EVICT_BELOW_GB = _env_float("CROWDGPT_OUTER_EVICT_BELOW_GB", 3.5)
-# Smooth async staleness damping for online pools: scale = 1 / (1 + lag_steps / half_steps).
-# At 32, a fresh pool (lag 0..4) keeps 89-100% weight while a severely stale pool (lag 64..107)
-# is damped to 23-33% so stale gradients cannot compound into runaway overshoot. Set 0 to disable.
-STALE_DAMP_HALF_STEPS = _env_float("CROWDGPT_STALE_DAMP_HALF_STEPS", 32.0)
+
 # Max queued online pools coalesced into a single apply_round_aggregation() call when busy.
-ONLINE_AGG_MAX_BATCH = max(1, _env_int("CROWDGPT_ONLINE_AGG_MAX_BATCH", 8))
+
 
 # Decoupled outer momentum for the leading tied embedding table (`wte`, first vocabSize*dim
 # params). With a 151k multilingual vocab, wte receives dense coherent softmax drift and ate
@@ -1765,6 +1761,12 @@ def _env_int(name, default):
 def _env_float(name, default):
     try: return float(os.getenv(name, str(default)))
     except Exception: return default
+ONLINE_AGG_MAX_BATCH = max(1, _env_int("CROWDGPT_ONLINE_AGG_MAX_BATCH", 8))
+OUTER_MEMMAP_EVICT_BELOW_GB = _env_float("CROWDGPT_OUTER_EVICT_BELOW_GB", 3.5)
+# Smooth async staleness damping for online pools: scale = 1 / (1 + lag_steps / half_steps).
+# At 32, a fresh pool (lag 0..4) keeps 89-100% weight while a severely stale pool (lag 64..107)
+# is damped to 23-33% so stale gradients cannot compound into runaway overshoot. Set 0 to disable.
+STALE_DAMP_HALF_STEPS = _env_float("CROWDGPT_STALE_DAMP_HALF_STEPS", 32.0)
 # FL_CONFIG is built before _env_float exists; apply the env overrides here.
 FL_CONFIG["MAX_DELTA_APPLY_NORM"] = _env_float("CROWDGPT_MAX_DELTA_APPLY_NORM",
                                                FL_CONFIG["MAX_DELTA_APPLY_NORM"])
