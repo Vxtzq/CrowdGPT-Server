@@ -36,13 +36,14 @@ class OuterMomentumContractTests(unittest.TestCase):
 
 class RoundEndGateTests(unittest.TestCase):
     def test_round_time_left_returns_inf_when_round_clock_absent(self):
-        ns = _load(("_round_time_left_s", "_round_step_cap"), {
+        ns = _load(("_round_time_left_s", "_effective_tok_s", "_round_step_cap"), {
             "time": time, "math": math, "Tuple": Tuple,
             "round_state": {"current_round": 1},
             "ROUND_END_MARGIN_S": 300,
             "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2, "TARGET_ACCUM_STEPS": 8},
             "MODEL_CONFIG": {"maxSeqLen": 2048},
             "client_hardware": {},
+            "MATCHMAKING": {},
             "log": logging.getLogger("test_round_gate"),
         })
         self.assertEqual(ns["_round_time_left_s"](), float("inf"))

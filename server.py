@@ -1991,6 +1991,16 @@ MATCHMAKING = {
     # that send X-Client-Tokens-Per-Sec).  The rest is for the weight download, the upload
     # and the partner.  0 turns the throughput cap off; values above 1 are clamped to 1.
     "STEP_BUDGET_FRACTION": _env_float("CROWDGPT_STEP_BUDGET_FRACTION", 0.6),
+    # Assumed tok/s for a member that sent NO measured throughput (first task on a
+    # device, or a client too old to send X-Client-Tokens-Per-Sec).  Such a member
+    # used to be ignored by both step caps, so a fast-looking peer (or nobody)
+    # sized its task and a slow unmeasured member trained flat-out into the
+    # round/pool deadline and had its work discarded.  Now it BINDS at this
+    # assumed rate -- the slowest GPU/CPU measured in the fleet (890M iGPU ~450
+    # tok/s, CPU ~150 tok/s) -- until its first measured task replaces the
+    # assumption.  0 restores the old ignore-unmeasured behaviour.
+    "UNMEASURED_TOK_S": _env_float("CROWDGPT_UNMEASURED_TOK_S", 450.0),
+    "UNMEASURED_CPU_TOK_S": _env_float("CROWDGPT_UNMEASURED_CPU_TOK_S", 150.0),
     "FORMING_TIMEOUT_S": _env_int("CROWDGPT_FORMING_TIMEOUT_S", 30 * 60),
     "HW_BS_TOLERANCE":   _env_float("CROWDGPT_HW_BS_TOLERANCE", 1.0),
     # v2.2: solo BF16 pools dissolve after BF16_SOLO_DISSOLVE_S.
@@ -2013,6 +2023,9 @@ if MATCHMAKING["BF16_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["BF16_SOLO_DISSOLVE_S"]
 if MATCHMAKING["FP32_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["FP32_SOLO_DISSOLVE_S"] = 60
 _sbf = MATCHMAKING["STEP_BUDGET_FRACTION"]
 MATCHMAKING["STEP_BUDGET_FRACTION"] = min(1.0, max(0.0, _sbf)) if math.isfinite(_sbf) else 0.6
+for _uk, _ud in (("UNMEASURED_TOK_S", 450.0), ("UNMEASURED_CPU_TOK_S", 150.0)):
+    _uv = MATCHMAKING[_uk]
+    MATCHMAKING[_uk] = _uv if (math.isfinite(_uv) and _uv >= 0) else _ud
 # Sanity: fp32 solo must outlast bf16 solo, otherwise the mixed-client
 # infinite-loop case comes back. If someone configured them backwards,
 # bump FP32 to BF16 + FORMING_TIMEOUT_S.
@@ -3325,40 +3338,62 @@ def _pool_target_autocast(pool: dict) -> str:
     if pool_ac in ("fp32", "bf16"): return pool_ac
     return "bf16"   # unknown native → safe default for homogeneous pools
 
-def _throughput_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, Optional[float], str]:
-    """Lower a pool's micro-step count so its slowest MEASURED member finishes in time.
+def _effective_tok_s(hw) -> Tuple[Optional[float], bool]:
+    """(tok/s, assumed) for one pool member: its measured rate, or the assumed
+    UNMEASURED_* rate when it sent none.  An unmeasured member must still bind
+    the step caps at a conservative rate -- ignoring it sized the pool by its
+    fastest measured peer and discarded the unmeasured member's unfinished
+    work.  (None, False) only when no rate is measured and the assumed rate is
+    configured off (0)."""
+    hw = hw or {}
+    rate = hw.get("tok_s")
+    if rate:
+        try: rate = float(rate)
+        except Exception: rate = None
+        if rate and math.isfinite(rate) and rate > 0: return rate, False
+    defaults = {"UNMEASURED_TOK_S": 450.0, "UNMEASURED_CPU_TOK_S": 150.0}
+    key = "UNMEASURED_CPU_TOK_S" if str(hw.get("backend") or "").upper() == "CPU" else "UNMEASURED_TOK_S"
+    try: assumed = float(MATCHMAKING.get(key, defaults[key]))
+    except Exception: return None, False
+    if not math.isfinite(assumed) or assumed <= 0: return None, False
+    return assumed, True
+
+def _throughput_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, Optional[float], bool, str]:
+    """Lower a pool's micro-step count so its slowest member finishes in time.
 
     `steps` is the VRAM-based count.  The budget is STEP_BUDGET_FRACTION x POOL_COMPLETE_S of
-    training; a member that reported its throughput fits floor(budget_s x tok_s / tokens per
-    micro-step) micro-steps, and the pool takes the smallest fit.  A capped count is rounded
+    training; a member fits floor(budget_s x tok_s / tokens per micro-step) micro-steps, and
+    the pool takes the smallest fit.  tok_s is the member's measured rate, or the assumed
+    UNMEASURED_TOK_S when it sent none (see _effective_tok_s).  A capped count is rounded
     down to whole accumulation windows (the client scales every micro-step by 1/accum, so a
     partial last window would be an under-weighted optimizer step) and never drops below two
-    optimizer steps.  The result is never above `steps`.  Members without a measurement are
-    ignored; when no member has one, `steps` comes back unchanged.
-    Returns (steps, tok/s of the binding member or None, note for the pacing log).
+    optimizer steps.  The result is never above `steps`.
+    Returns (steps, tok/s of the binding member or None, binding rate was assumed,
+    note for the pacing log).
     """
     frac = MATCHMAKING["STEP_BUDGET_FRACTION"]
-    if frac <= 0: return steps, None, ""
+    if frac <= 0: return steps, None, False, ""
     budget_s = frac * MATCHMAKING["POOL_COMPLETE_S"]
-    fit, tok_s = None, None
+    fit, tok_s, assumed = None, None, False
     for c in clients:
         hw = client_hardware.get(c) or {}
-        rate = hw.get("tok_s")
+        rate, is_assumed = _effective_tok_s(hw)
         if not rate: continue
         # Strict mode trains every member at TARGET_BATCH_SIZE; per_client_bs (0) at its own bs.
         bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
         n = int(budget_s * rate // (bs * MODEL_CONFIG["maxSeqLen"]))
-        if fit is None or n < fit: fit, tok_s = n, rate
-    if fit is None: return steps, None, ""
+        if fit is None or n < fit: fit, tok_s, assumed = n, rate, is_assumed
+    if fit is None: return steps, None, False, ""
     budget_min = budget_s / 60
+    label = f"slowest assumed {tok_s:,.0f} tok/s (unmeasured)" if assumed else f"slowest {tok_s:,.0f} tok/s"
     if fit >= steps:
-        return steps, tok_s, f", slowest {tok_s:,.0f} tok/s fits {steps} in {budget_min:.0f} min"
+        return steps, tok_s, assumed, f", {label} fits {steps} in {budget_min:.0f} min"
     accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
     capped = min(steps, max(2 * accum, fit // accum * accum))
     if capped > fit:
-        log.warning(f"⚠️ Pool {pool_id}: slowest member ({tok_s:,.0f} tok/s) fits only {fit} "
+        log.warning(f"⚠️ Pool {pool_id}: {label} fits only {fit} "
                     f"micro-steps in {budget_min:.0f} min; using {capped} (floor: 2 optimizer steps)")
-    return capped, tok_s, f", slowest {tok_s:,.0f} tok/s caps {steps}→{capped} ({budget_min:.0f} min budget)"
+    return capped, tok_s, assumed, f", {label} caps {steps}→{capped} ({budget_min:.0f} min budget)"
 
 def _round_time_left_s() -> float:
     """Seconds until the round the coordinator is serving closes (inf if unconfigured)."""
@@ -3376,19 +3411,20 @@ def _round_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, str]:
     The completion deadline (75 min) and the round boundary are two different clocks, and a
     pool that respects the first can still cross the second: the watchdog force-completes it
     with one delta and the cross-check discards both.  Sizing the pool to the time left, minus
-    the upload margin, is what keeps a duo alive across a round end.  With no measured
-    throughput there is nothing to convert steps into seconds, so the count is left alone and
-    the caller's window check (`ROUND_END_MIN_TRAIN_S`) does the work instead.
+    the upload margin, is what keeps a duo alive across a round end.  Rates are effective
+    rates (_effective_tok_s): an unmeasured member binds at the assumed UNMEASURED_TOK_S
+    instead of being ignored, so conversion to seconds always has a rate unless the
+    assumption is configured off.
     """
     left_raw = _round_time_left_s()
     if not math.isfinite(left_raw):
         return steps, ""
     left = left_raw - ROUND_END_MARGIN_S
     if left <= 0: return 0, f", round closes in {left_raw / 60:.0f} min"
-    rate = None
+    rate, rate_assumed = None, False
     for c in clients:
-        r = (client_hardware.get(c) or {}).get("tok_s")
-        if r and (rate is None or r < rate): rate = r
+        r, is_assumed = _effective_tok_s(client_hardware.get(c) or {})
+        if r and (rate is None or r < rate): rate, rate_assumed = r, is_assumed
     if not rate: return steps, ""
     bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int((client_hardware.get(clients[0]) or {}).get("bs") or 1))
     accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
@@ -3397,7 +3433,9 @@ def _round_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, str]:
     if fit < 2 * accum:
         log.info(f"⏳ Pool {pool_id}: {left / 60:.0f} min of training left in the round — too "
                  f"short for {2 * accum} optimizer steps, not activating")
-    return fit, f", {left / 60:.0f} min left caps {steps}→{max(0, fit)}"
+    note = f", {left / 60:.0f} min left caps {steps}→{max(0, fit)}"
+    if rate_assumed: note += f" (unmeasured assumed {rate:,.0f} tok/s)"
+    return fit, note
 
 def _activate_pool(pool: dict):
     global current_data_shard
@@ -3414,7 +3452,7 @@ def _activate_pool(pool: dict):
     scaled_steps = int(BASE_STEPS * hw_multiplier)
     target_steps = max(max(1, BASE_STEPS // 5), min(BASE_STEPS * 5, scaled_steps))
     vram_steps = target_steps
-    target_steps, slowest_tok_s, step_note = _throughput_step_cap(pool_id, pool["clients"], target_steps)
+    target_steps, slowest_tok_s, tok_s_assumed, step_note = _throughput_step_cap(pool_id, pool["clients"], target_steps)
     # Then the round boundary, and this must happen BEFORE a chunk is taken: a pool that
     # cannot finish inside the round must not consume a chunk or open a task.
     pre_round_steps = target_steps
@@ -3470,6 +3508,7 @@ def _activate_pool(pool: dict):
             "round": round_state["current_round"], "consumed": False})
     _persist_pool_activated(pool)
     pace = {"tok_s": round(slowest_tok_s), "vram_steps": vram_steps} if slowest_tok_s else {}
+    if tok_s_assumed: pace["tok_s_assumed"] = True
     PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx, steps=target_steps, autocast=pool_autocast, target_lr=pool_lr, target_warmup_steps=pool_warmup, power_solo=bool(pool.get("power")), **pace)
     log.info(f"🎯 Pool {pool_id} activated → chunk {chunk_idx}, {len(pool['clients'])} clients, "
              f"seed {target_seed}, steps={target_steps}, "
