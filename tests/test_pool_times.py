@@ -173,8 +173,13 @@ class CompletePoolOutcome(unittest.TestCase):
             "_any_sparse": lambda s: False, "_merge_pool_deltas": lambda pid, s: "/tmp/merged.delta",
             "_merge_power_solo": lambda pool, s: None, "_wait_no_serving": lambda: None,
             "apply_round_aggregation": lambda entries: applied.extend(entries),
+            "_protect_agg_deltas": lambda entries: None, "_release_agg_deltas": lambda entries: None,
+            "_persist_agg_queued": lambda entry: None, "_persist_agg_started": lambda batch: None,
+            "_persist_agg_finished": lambda batch: None,
+            "_online_agg_queue": [], "ONLINE_AGG_MAX_BATCH": 8,
         })
-        exec(compile(_extract(("_complete_pool_sync", "_complete_pool_async")), str(SERVER), "exec"), ns)
+        exec(compile(_extract(("_complete_pool_sync", "_complete_pool_async", "_drain_online_agg_queue")),
+                     str(SERVER), "exec"), ns)
         names = ["x", "y", "z"][:clients]
         pool = {"pool_id": "p1", "chunk_idx": 7, "clients": names, "hardware_sig": ("sig", 2),
                 "target_steps": 500, "activated_at": time.time() - 3600,
