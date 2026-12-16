@@ -20,10 +20,12 @@ The model and the client are described in the [client repository](https://github
 git clone https://github.com/Vxtzq/CrowdGPT-Server.git
 cd CrowdGPT-Server
 pip install -r requirements.txt
+export CROWDGPT_ADMIN_SECRET=$(openssl rand -hex 32)
+export HF_TOKEN=...               # Hugging Face write token, needed to publish the weights
 python server.py                  # listens on 0.0.0.0:5006
 ```
 
-Two values are set near the top of `server.py`, and both are empty in this repository. `ADMIN_SECRET` protects the `/api/admin/*` routes; while it is empty they refuse every call. `HF_TOKEN` is a Hugging Face write token; while it is empty the weights are not published. Generate a secret with `openssl rand -hex 32`.
+Without `CROWDGPT_ADMIN_SECRET` the `/api/admin/*` routes refuse every call, and without `HF_TOKEN` the weights are not published. A value written into `ADMIN_SECRET` or `HF_TOKEN` near the top of `server.py` takes precedence over the environment.
 
 With Docker:
 
@@ -32,12 +34,12 @@ cp .env.example .env              # docker compose requires CROWDGPT_ADMIN_SECRE
 docker compose up -d --build
 ```
 
-`server.py` does not read `CROWDGPT_ADMIN_SECRET` or `HF_TOKEN` from the environment, so set `ADMIN_SECRET` (and `HF_TOKEN` to publish) in `server.py` before building the image.
-
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) covers systemd, reverse proxies, password recovery and backups; [Run your own server](https://crowdgpt.net/docs/run-a-server/) is a shorter guide for experiments or for training a different model with your own group.
 
 | Variable | Needed | Description |
 |---|---|---|
+| `CROWDGPT_ADMIN_SECRET` | Yes | Secret for the `/api/admin/*` routes |
+| `HF_TOKEN` | To publish | Hugging Face write token for the weight uploads |
 | `CROWDGPT_PUBLIC_URL` | Public servers | URL the server gives to clients; default `https://server.crowdgpt.net` |
 | `CROWDGPT_TRUSTED_PROXIES` | Behind a proxy or tunnel | Address range of the proxy, so per-IP limits and bans see the real client |
 | `CROWDGPT_SMTP_HOST`, `_PORT`, `_FROM`, `_USERNAME`, `_PASSWORD` | For password recovery | Mail server, see [Password recovery](docs/DEPLOYMENT.md#password-recovery) |
@@ -72,7 +74,7 @@ Routes under `/api/admin/` require the admin secret.
 | `orchestrator_state.sqlite3` | Orchestrator state (`CROWDGPT_ORCHESTRATOR_DB`) |
 | `server.log` | Log |
 
-A restart loses the tasks in progress and the pools waiting to be applied. Clients get a new task on their next request.
+The open round, its training pools and the pools waiting to be applied are kept in `orchestrator_state.sqlite3` and come back after a restart, so clients in training keep their tasks. A batch that was being applied when the server stopped is not run again.
 
 ## Project structure
 
