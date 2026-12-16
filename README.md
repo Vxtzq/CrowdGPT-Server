@@ -61,7 +61,7 @@ Routes used by the client:
 | `POST /auth/forgot-password`, `GET`/`POST /auth/reset-password` | Password recovery |
 | `GET /api/stats`, `/api/leaderboard`, `/api/leaderboard/daily`, `/api/model_info`, `/api/public_log` | Public statistics |
 
-Routes under `/api/admin/` require the admin secret.
+`GET /health` is there for uptime monitors. Routes under `/api/admin/` require the admin secret.
 
 ## Data on disk
 
@@ -100,7 +100,7 @@ pip install -r requirements.txt pytest httpx
 python -m pytest tests
 ```
 
-CI compiles `server.py` on every push and pull request.
+CI compiles `server.py` and runs the tests on every push and pull request.
 
 ## Security
 
