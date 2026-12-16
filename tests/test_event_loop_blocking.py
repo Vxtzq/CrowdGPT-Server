@@ -67,8 +67,17 @@ class AsyncHandlerTest(unittest.TestCase):
         concurrency the coordinator allows, so waiting for an upload slot costs a queue entry
         instead of a held request-pool thread.
         """
-        for name in ("submit_delta", "submit_init", "submit_finalize"):
+        for name in ("submit_delta", "submit_init"):
             self.assertFalse(_calls(_function(name), "run_in_threadpool"), name)
+        # submit_finalize's async branch may use the request pool ONLY to dispatch
+        # _start_async_finalize (register + spawn a thread; the delta work runs on
+        # that spawned thread, never on the pool thread, and the 202 must not queue
+        # behind whole-delta processing on the upload executor). The sync branch —
+        # which does the assembling/processing itself — stays on _run_upload.
+        _fin = _function("submit_finalize")
+        for _call in _calls(_fin, "run_in_threadpool"):
+            self.assertEqual(getattr(_call.args[0], "id", None), "_start_async_finalize")
+        self.assertTrue(_calls(_fin, "_run_upload"))
 
     def test_weight_streams_do_not_pin_a_request_thread(self):
         """`iterate_in_threadpool` holds one thread for the whole 1.3 GB response.

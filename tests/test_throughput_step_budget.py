@@ -21,7 +21,8 @@ from typing import Dict, List, Optional, Tuple
 
 SERVER = Path(__file__).resolve().parents[1] / "server.py"
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-NAMES = ("_parse_tokens_per_sec", "_effective_tok_s", "_throughput_step_cap", "_round_time_left_s", "_round_step_cap", "_activate_pool")
+NAMES = ("_parse_tokens_per_sec", "_effective_tok_s", "_throughput_step_cap", "_round_time_left_s", "_round_step_cap", "_activate_pool",
+         "_pool_target_warmup_steps", "_pool_target_lr")
 
 POOL_COMPLETE_S = 75 * 60
 FRACTION = 0.6
@@ -69,6 +70,8 @@ def _load(fraction=FRACTION, unmeasured=UNMEASURED, unmeasured_cpu=UNMEASURED_CP
         "ROUND_END_MARGIN_S": 300,
         "HARDEN": {"MAX_TOKENS_PER_SEC": 1_000_000.0},
         "_pool_target_autocast": lambda pool: "bf16", "_pool_target_optimizer": lambda pool: "adamw_fp32",
+        # constants _pool_target_warmup_steps/_pool_target_lr read (shipped values in server.py)
+        "LEGACY_CLIENT_LR": 1e-4, "MAX_TARGET_LR": 1e-2, "MAX_TARGET_WARMUP_STEPS": 32,
         "_pool_target_warmup_steps": lambda pool: 0, "_pool_target_lr": lambda pool: 3e-4,
         "db": {"tasks": {}}, "current_data_shard": {}, "_persist_pool_activated": lambda pool: None,
         "PUB": _Pub(),

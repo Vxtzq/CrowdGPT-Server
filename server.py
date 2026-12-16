@@ -267,6 +267,7 @@ _open_orchestrator()
 
 MAX_CHUNK_BYTES = 80 * 1024 * 1024
 MAX_DIRECT_BODY_BYTES = 90 * 1024 * 1024
+MAX_SUBMIT_HEADER_BYTES = 4 * 1024 * 1024   # a submit header is metadata JSON, never delta bytes
 MAX_TOTAL_UPLOAD_BYTES = 3 * 1024 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
 MAX_CHUNKS = 512
@@ -397,6 +398,72 @@ _load_round_tokens()
 # this, advancing global_step per update invalidates every in-flight ticket and the whole
 # fleet gets 403 "base_weights_changed".
 CROWDGPT_MAX_STALE_STEPS = 64
+
+# Pool lag: how many updates the model has taken since a pool's members downloaded their base
+# weights, counted when that pool's delta is applied.  It is the number _stale_pool_scale damps
+# by, and asynchronous Local-SGD is sensitive to it (arXiv:2401.09135;
+# research/V2_STALENESS_CORRECTIONS.md in the client repo), so this measures it.  "outer" is the
+# same lag in DiLoCo outer steps: the sum of the dt of the updates in between.  Memory only, so
+# a restart starts the window over.
+POOL_LAG_WINDOW = 200
+_POOL_LAG = {"recent": [], "dt": {}}
+
+
+def _record_update_dt(step, dt):
+    """Remember the outer-step fraction applied by the update that started at `step`."""
+    hist = _POOL_LAG["dt"]
+    step = int(step)
+    # >= step: a reverted update re-uses its step number.
+    for s in [s for s in hist if s >= step or s < step - 4 * CROWDGPT_MAX_STALE_STEPS]:
+        del hist[s]
+    hist[step] = float(dt)
+
+
+def _pool_lag(base_step, step_before):
+    """(updates, outer steps) between a pool's base weights and the update that applies it.
+    Outer steps is None when the dt history does not reach back to base_step (after a restart)."""
+    try:
+        base, now = int(base_step), int(step_before)
+    except (TypeError, ValueError):
+        return None, None
+    if base > now:
+        return None, None
+    hist = _POOL_LAG["dt"]
+    steps = range(base, now)
+    outer = sum(hist[s] for s in steps) if all(s in hist for s in steps) else None
+    return now - base, outer
+
+
+def _note_pool_lags(ready_pool_list, applied_ids, step_before, step_fraction, now=None):
+    """Record the lag of each pool the update starting at `step_before` applied, then that
+    update's dt.  Returns [(updates, outer), ...] for the log and the public event."""
+    now = time.time() if now is None else now
+    out = []
+    for pr in ready_pool_list:
+        if pr.get("pool_id") not in applied_ids: continue
+        lag, outer = _pool_lag(pr.get("base_step"), step_before)
+        if lag is None: continue
+        act = pr.get("activated_at")
+        _POOL_LAG["recent"].append({"updates": lag, "outer": outer,
+                                    "ageS": (now - float(act)) if act is not None else None})
+        out.append((lag, outer))
+    del _POOL_LAG["recent"][:-POOL_LAG_WINDOW]
+    _record_update_dt(step_before, step_fraction)
+    return out
+
+
+def _pool_lag_summary():
+    """p50/p90/max of the last POOL_LAG_WINDOW pool lags, for /api/stats."""
+    recent = list(_POOL_LAG["recent"])
+    def dist(vals, nd):
+        vals = sorted(v for v in vals if v is not None)
+        if not vals: return None
+        pick = lambda q: vals[min(len(vals) - 1, int(q * len(vals)))]
+        return {"p50": round(pick(0.5), nd), "p90": round(pick(0.9), nd), "max": round(vals[-1], nd)}
+    return {"pools": len(recent), "maxAllowed": CROWDGPT_MAX_STALE_STEPS,
+            "updates": dist([r["updates"] for r in recent], 0),
+            "outerSteps": dist([r["outer"] for r in recent], 3),
+            "ageMinutes": dist([r["ageS"] / 60.0 for r in recent if r["ageS"] is not None], 1)}
 
 # In online mode handle_checkpoints() would otherwise write 4 GB per update.
 AGG_CHECKPOINT_EVERY = 10
@@ -1815,6 +1882,7 @@ def _restore_orchestrator_state() -> bool:
                     "target_lr": _restored_lr,
                     "target_warmup_steps": _restored_warmup,
                     "base_step": pv.base_step, "weight_step": pv.weight_step,
+                    "restored": True,
                     "round": pv.round, "deltas": dict(by_pool.get(pv.pool_id, {})),
                     "power": pv.power,
                 }
@@ -1930,7 +1998,14 @@ HARDEN = {
     "MIN_FREE_DISK_UPLOAD_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_UPLOAD_BYTES", 4 * 1024**3),
     "MAX_OPEN_UPLOADS": _env_int("CROWDGPT_MAX_OPEN_UPLOADS", 0),   # 0 = no cap, everyone can upload
     "MAX_CONCURRENT_UPLOADS": _env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6),
-    "UPLOAD_SLOT_WAIT_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 800),
+    "UPLOAD_SLOT_WAIT_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 60),
+    # The async finalize runs on a background thread with no proxy in front of it, so it
+    # waits for a slot instead of failing fast: the client polls /fl/submit/status until
+    # its 900 s deadline (SUBMIT_TRANSIENT_BUDGET_S, client.py `_await_async_finalize`)
+    # and treats a stored 503 as a lost round. That budget must also cover assembly
+    # (which precedes the wait) and processing after the slot is acquired, so the wait
+    # defaults to 480 s, leaving ~420 s of headroom.
+    "UPLOAD_SLOT_WAIT_ASYNC_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_ASYNC_S", 480),
     "MAX_PENDING_DELTAS": _env_int("CROWDGPT_MAX_PENDING_DELTAS", 0),
     "LOSS_CHECK_MODE": os.getenv("CROWDGPT_LOSS_CHECK_MODE", "off").strip().lower(),
     "LOSS_CHECK_URL": os.getenv("CROWDGPT_LOSS_CHECK_URL", "").strip(),
@@ -2084,6 +2159,15 @@ MATCHMAKING = {
     # and mixed-hardware fleets don't deadlock for 30 min. Same-actor guard and mandatory
     # cross-check remain strictly enforced. 0 disables fallback.
     "FALLBACK_WAIT_S": _env_int("CROWDGPT_MATCH_FALLBACK_S", 90),
+    # When a duo is left with one useful member (the other went silent, handed its task back,
+    # or is too slow for POOL_COMPLETE_S), the empty seat is offered with the SAME task to
+    # another client instead of discarding the delta already delivered.  Unlike the old
+    # overflow seat this never grows the pool's target: it still closes at POOL_SIZE deltas.
+    "RESCUE_ENABLED":     os.getenv("CROWDGPT_POOL_RESCUE", "1") != "0",
+    # Round time a rescue seat needs to be worth opening, after ROUND_END_MARGIN_S.
+    "RESCUE_MIN_LEFT_S":  _env_int("CROWDGPT_RESCUE_MIN_LEFT_S", 15 * 60),
+    # Added to a candidate's projected training time for the weight download.
+    "RESCUE_DL_MARGIN_S": _env_int("CROWDGPT_RESCUE_DL_MARGIN_S", 300),
 }
 if MATCHMAKING["FALLBACK_WAIT_S"] < 0: MATCHMAKING["FALLBACK_WAIT_S"] = 0
 if MATCHMAKING["POOL_SIZE"] < 2: MATCHMAKING["POOL_SIZE"] = 2
@@ -2123,6 +2207,102 @@ def _waited_s(client_key: str) -> float:
     if entry is None:
         return 0.0
     return max(0.0, time.time() - float(entry.get("since", time.time())))
+
+
+# Where volunteer time goes, for /api/stats: how long a client asks for work before it gets a task,
+# how long each pool member takes from activation to its delta (download, training and upload), how
+# far apart a pool's deltas land, how long completion takes, and how pools end. In memory only, over
+# the last POOL_TIMES_HOURS. A wait starts when /fl/task first hears from a client without a task,
+# so "server aggregating" and "round closing" answers count too. It has its own stamp instead of
+# _WAITERS: the member whose join activates a pool gets its task without passing _clear_waiting,
+# so its _WAITERS entry stays.
+POOL_TIMES_HOURS = 24
+POOL_TIMES_MAX = 5000
+_POOL_TIMES = {"waits": [], "members": [], "pools": []}
+_POOL_TIMES_LOCK = threading.Lock()
+_TASK_WAIT_SINCE: dict = {}     # client -> [first ask, last ask] while it has no task
+
+
+def _times_append(kind: str, rec: tuple) -> None:
+    with _POOL_TIMES_LOCK:
+        rows = _POOL_TIMES[kind]
+        rows.append(rec)
+        if len(rows) > POOL_TIMES_MAX:
+            del rows[:len(rows) - POOL_TIMES_MAX]
+
+
+def _note_task_ask(client_key: str, now: Optional[float] = None) -> None:
+    """/fl/task heard from a client. Its wait starts at the first ask; one that went quiet for
+    longer than IP_TIMEOUT_S left, and starts a new wait when it comes back."""
+    now = time.time() if now is None else float(now)
+    quiet = float(FL_CONFIG["IP_TIMEOUT_S"])
+    st = _TASK_WAIT_SINCE.get(client_key)
+    if st is None or now - st[1] > quiet:
+        _TASK_WAIT_SINCE[client_key] = [now, now]
+    else:
+        st[1] = now
+    if len(_TASK_WAIT_SINCE) > POOL_TIMES_MAX:
+        for key, (_first, last) in list(_TASK_WAIT_SINCE.items()):
+            if now - last > quiet:
+                _TASK_WAIT_SINCE.pop(key, None)
+
+
+def _note_task_issued(client_key: str, pool: dict, now: Optional[float] = None) -> None:
+    """A client is being handed its pool's task: record how long it asked for work first.
+    Fetching the same task again (after a failed download) is not a new wait."""
+    now = time.time() if now is None else float(now)
+    st = _TASK_WAIT_SINCE.pop(client_key, None)
+    issued = pool.setdefault("issued_to", [])
+    if client_key in issued:
+        return
+    issued.append(client_key)
+    if st is not None:
+        _times_append("waits", (now, max(0.0, now - float(st[0]))))
+
+
+def _note_pool_end(pool: dict, outcome: str, now: Optional[float] = None) -> None:
+    """A pool is leaving the table. outcome: complete / partial / discarded / failed (after a
+    completion), released (training timed out with no delta), dropped (round ended first),
+    dissolved (a solo forming pool that never found a partner)."""
+    now = time.time() if now is None else float(now)
+    try:
+        act = pool.get("activated_at")
+        subs = sorted(float(t) for t in (pool.get("submitted_at") or {}).values())
+        if act is not None:
+            for t in subs:
+                _times_append("members", (now, max(0.0, t - float(act))))
+        spread = subs[-1] - subs[0] if len(subs) > 1 else None
+        comp = pool.get("completing_at")
+        _times_append("pools", (now, outcome, spread, max(0.0, now - float(comp)) if comp is not None else None))
+    except Exception as e:
+        log.warning(f"⚠️ pool times not recorded for {pool.get('pool_id')}: {e}")
+
+
+def _pool_times_summary(now: Optional[float] = None) -> dict:
+    now = time.time() if now is None else float(now)
+    cut = now - POOL_TIMES_HOURS * 3600
+    with _POOL_TIMES_LOCK:
+        waits = [sec for t, sec in _POOL_TIMES["waits"] if t >= cut]
+        members = [sec for t, sec in _POOL_TIMES["members"] if t >= cut]
+        recs = [r for r in _POOL_TIMES["pools"] if r[0] >= cut]
+
+    def minutes(vals):
+        vals = sorted(v / 60.0 for v in vals if v is not None)
+        if not vals:
+            return None
+        def q(f): return round(vals[min(len(vals) - 1, int(f * len(vals)))], 1)
+        return {"p50": q(0.5), "p90": q(0.9), "max": round(vals[-1], 1)}
+
+    outcomes = {}
+    for r in recs:
+        outcomes[r[1]] = outcomes.get(r[1], 0) + 1
+    tw, tm = sum(waits), sum(members)
+    return {"hours": POOL_TIMES_HOURS, "tasks": len(waits), "deltas": len(members), "pools": len(recs),
+            "waitForTaskMinutes": minutes(waits), "activationToDeltaMinutes": minutes(members),
+            "deltaSpreadMinutes": minutes([r[2] for r in recs]),
+            "completionMinutes": minutes([r[3] for r in recs]), "outcomes": outcomes,
+            # share of member time spent asking for work rather than holding a task
+            "waitShare": round(tw / (tw + tm), 3) if tw + tm > 0 else None}
 
 
 def _starved_peer_waiting(pool) -> bool:
@@ -3824,6 +4004,13 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                     # Unexpected status; treat as stale
                     client_pool_map.pop(client_key, None)
 
+        # A half-done pool's empty seat first: its partner's work is already paid for.
+        _rescue = globals().get("_take_rescue_seat")
+        if callable(_rescue) and not power:
+            rescued = _rescue(client_key, hw_sig, existing_solo)
+            if rescued is not None:
+                return rescued
+
         # Scan candidates, EXCLUDING our own solo pool
         candidates = []
         now_mm = time.time()
@@ -4007,6 +4194,10 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             "targetOptimizer": pool.get("target_optimizer") or CROSS_CHECK["TARGET_OPTIMIZER"],
             "targetLr": pool.get("target_lr") if pool.get("target_lr") is not None else LEGACY_CLIENT_LR,
             "targetWarmupSteps": int(pool.get("target_warmup_steps")) if pool.get("target_warmup_steps") is not None else 0,
+            # Seconds left until the coordinator stops waiting for this pool (relative, so the
+            # client's clock does not matter).  A client that can't make it can hand the task
+            # back with POST /fl/task/release.
+            "deadlineInS": int(max(0.0, _pool_deadline(pool, time.time()) - time.time())),
             # The transfer cut, decided by the coordinator: every client gets the same codec
             # without a per-machine env var. The server accepts both encodings either way.
             "targetDeltaCodec": CLIENT_CODEC,
@@ -4325,6 +4516,13 @@ def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional
 def _maybe_complete_pool(pool: dict) -> bool:
     if pool["status"] != "training": return False
     n = len(pool["deltas"])
+    rescue = pool.get("rescue")
+    if rescue:
+        # The member list no longer says how many deltas to wait for: it can be one short
+        # (seat still open) or one long (the slow member races the rescuer).
+        if n >= MATCHMAKING["POOL_SIZE"] or (n >= 1 and time.time() > rescue["deadline"]):
+            pool["status"] = "completing"; return True
+        return False
     age = time.time() - pool.get("activated_at", time.time())
     timed_out = age > MATCHMAKING["POOL_COMPLETE_S"]
     if n >= len(pool["clients"]):
@@ -4332,6 +4530,136 @@ def _maybe_complete_pool(pool: dict) -> bool:
     if timed_out and n >= 1:
         pool["status"] = "completing"; return True
     return False
+
+def _rescue_deadline(pool: dict, now: float) -> Optional[float]:
+    """When a rescue seat opened now would have to be done, or None if this pool can't have one."""
+    if not MATCHMAKING.get("RESCUE_ENABLED", False): return None
+    # The rescue seat is not saved, so a pool reloaded after a restart may already have had its
+    # one: those keep the old rule.
+    if pool.get("power") or pool.get("restored") or "rescue" in pool: return None
+    base = pool.get("base_step")
+    if base is None or global_step - int(base) > CROWDGPT_MAX_STALE_STEPS // 2: return None
+    left = _round_time_left_s() - ROUND_END_MARGIN_S
+    if left < MATCHMAKING.get("RESCUE_MIN_LEFT_S", 15 * 60): return None
+    return min(now + MATCHMAKING["POOL_COMPLETE_S"], now + left)
+
+def _open_rescue_seat(pool: dict, reason: str, now: float) -> bool:
+    """Offer the pool's empty seat, with the same task, to another client (once per pool)."""
+    deadline = _rescue_deadline(pool, now)
+    if deadline is None: return False
+    pool["rescue"] = {"reason": reason, "opened_at": now, "deadline": deadline,
+                      "open": True, "by": None, "taken_at": None}
+    PUB.event("pool_rescue", pool=pool["pool_id"], state="opened", reason=reason)
+    log.info(f"🛟 Pool {pool['pool_id']}: rescue seat open ({reason}), "
+             f"{(deadline - now) / 60:.0f} min to deliver, {len(pool['deltas'])} delta(s) in")
+    return True
+
+def _after_member_left(pool: dict, reason: str, now: float) -> bool:
+    """A training pool just lost members (they are already out of pool["clients"]).
+    Opens the rescue seat when it can; True when the pool should be completed right away."""
+    if (pool["clients"] and len(pool["clients"]) < MATCHMAKING["POOL_SIZE"]
+            and _open_rescue_seat(pool, reason, now)):
+        return False
+    if (pool.get("rescue") or {}).get("open"):
+        return False   # a taker can still come before the rescue deadline
+    n = len(pool["deltas"])
+    if n >= 1 and n >= len(pool["clients"]):
+        pool["status"] = "completing"; return True
+    return False
+
+def _pool_deadline(pool: dict, now: float) -> float:
+    """When the coordinator stops waiting for this pool's deltas (epoch seconds)."""
+    rescue = pool.get("rescue")
+    if rescue: return float(rescue["deadline"])
+    return min(float(pool.get("activated_at", now)) + MATCHMAKING["POOL_COMPLETE_S"],
+               now + _round_time_left_s())
+
+def _release_task(task_id: str, client_key: str, now: float) -> Tuple[str, Optional[dict]]:
+    """A member gives its task back.  Returns ("released" | "not_member" | "already_submitted",
+    the pool to complete now or None)."""
+    meta = db["tasks"].get(task_id)
+    if not meta or meta.get("round") != round_state["current_round"]: return "not_member", None
+    with pool_lock:
+        pool = pools.get(meta.get("poolId"))
+        if not pool or pool["status"] != "training" or client_key not in pool["clients"]:
+            return "not_member", None
+        if client_key in pool["deltas"]: return "already_submitted", None
+        pid = pool["pool_id"]
+        pool["clients"].remove(client_key)
+        pool.setdefault("left", []).append(client_key)
+        if client_pool_map.get(client_key) == pid: client_pool_map.pop(client_key, None)
+        if ORCH is not None:
+            try: ORCH.scheduling.leave_pool(pid, client_key)
+            except Exception as e: log.warning(f"⚠️ pool leave persist failed: {e}")
+        log.info(f"↩️ {client_key}: handed task {task_id} back, leaving pool {pid} "
+                 f"({len(pool['deltas'])} delta(s) in, {len(pool['clients'])} member(s) left)")
+        if not pool["clients"] and not pool["deltas"]:
+            pools.pop(pid, None)
+            _persist_pool_removed(pid)
+            return "released", None
+        return "released", (pool if _after_member_left(pool, "released", now) else None)
+
+def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) -> bool:
+    """True if client_key can take this pool's open rescue seat and still deliver in time."""
+    rescue = pool.get("rescue") or {}
+    if pool.get("status") != "training" or not rescue.get("open"): return False
+    if pool.get("round") != round_state["current_round"]: return False
+    if not pool["clients"]: return False
+    if client_key in pool.get("left", ()) or client_key in pool["clients"]: return False
+    if now >= rescue["deadline"]: return False
+    # The joiner gets the pool's own base, but the live weights move on while the seat waits and
+    # _stale_pool_scale damps the result for every step of that.
+    base = pool.get("base_step")
+    if base is None or global_step - int(base) > CROWDGPT_MAX_STALE_STEPS // 2: return False
+    # The task is already fixed: the joiner has to train it exactly as the members did.  An
+    # fp32 pool accepts any precision, and the optimizer is checked against the target below.
+    if not _pools_compatible(hw_sig, pool["hardware_sig"],
+                             allow_fallback=(pool.get("target_autocast") == "fp32")):
+        return False
+    can_fp32, can_8bit = _client_opt_caps(client_key)
+    target_opt = _norm_opt(pool.get("target_optimizer"))
+    if (target_opt == "adamw8bit" and not can_8bit) or (target_opt == "adamw_fp32" and not can_fp32):
+        return False
+    if _pool_contains_same_actor(pool, client_key): return False
+    hw = client_hardware.get(client_key) or {}
+    # The pool's LR schedule was negotiated with its members (_pool_target_lr/_warmup_steps): an
+    # older client that can't follow it would train a different schedule than its partner.
+    if int(pool.get("target_warmup_steps") or 0) > 0 and not hw.get("supports_target_warmup"):
+        return False
+    _lr = pool.get("target_lr")
+    if _lr is not None and abs(float(_lr) - LEGACY_CLIENT_LR) > 1e-12 and not hw.get("supports_target_lr"):
+        return False
+    tok_s = hw.get("tok_s")
+    if not tok_s: return False   # unmeasured: no way to tell whether it makes the deadline
+    bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
+    need_s = (int(pool.get("target_steps") or 0) * bs * MODEL_CONFIG["maxSeqLen"] / tok_s
+              + MATCHMAKING.get("RESCUE_DL_MARGIN_S", 300))
+    return need_s <= rescue["deadline"] - now
+
+def _take_rescue_seat(client_key: str, hw_sig: tuple, existing_solo: Optional[dict]) -> Optional[dict]:
+    """Give client_key the oldest open rescue seat it fits, or None.  Caller holds pool_lock."""
+    now = time.time()
+    seats = sorted((p for p in pools.values() if (p.get("rescue") or {}).get("open")),
+                   key=lambda p: p["rescue"]["opened_at"])
+    pool = next((p for p in seats if _rescue_seat_fits(p, client_key, hw_sig, now)), None)
+    if pool is None: return None
+    if existing_solo is not None and existing_solo is not pool:
+        try: existing_solo["clients"].remove(client_key)
+        except ValueError: pass
+        if not existing_solo["clients"]:
+            pools.pop(existing_solo["pool_id"], None)
+            _persist_pool_removed(existing_solo["pool_id"])
+    pool["clients"].append(client_key)
+    pool["last_activity"] = now
+    client_pool_map[client_key] = pool["pool_id"]
+    pool["rescue"].update(open=False, by=client_key, taken_at=now)
+    _persist_pool_join(pool, client_key)
+    _clear_waiting(client_key)
+    PUB.event("pool_rescue", pool=pool["pool_id"], state="taken", reason=pool["rescue"]["reason"])
+    log.info(f"🛟 {client_key}: takes the rescue seat in pool {pool['pool_id']} "
+             f"({(pool['rescue']['deadline'] - now) / 60:.0f} min left, "
+             f"{len(pool['deltas'])} delta(s) in)")
+    return pool
 
 def _run_pool_cross_check(pool: dict) -> Optional[list]:
     """MANDATORY cross-check. Pools that can't be verified are DISCARDED."""
@@ -4455,7 +4783,8 @@ def _pub_pool_result(pool: dict, survivors) -> None:
         _persist_pool_verdicts(pool, survivors)
         pid = pool["pool_id"]; n_cl = len(pool["clients"]); n_sub = len(pool.get("deltas", {}))
         if not survivors:
-            PUB.event("pool_discarded", pool=pid, clients=n_cl, submitted=n_sub, power_solo=bool(pool.get("power")))
+            PUB.event("pool_discarded", pool=pid, clients=n_cl, submitted=n_sub, power_solo=bool(pool.get("power")),
+                      rescued=bool(pool.get("rescue")))
             return
         samples = []
         for item in survivors:
@@ -4463,7 +4792,7 @@ def _pub_pool_result(pool: dict, survivors) -> None:
             samples.append((md.get("loss"), md.get("tokensProcessed") or md.get("tokens") or 1))
         PUB.note_pool_losses(round_state["current_round"], pid, samples, global_step)
         PUB.event("pool_passed", pool=pid, clients=n_cl, submitted=n_sub, survivors=len(survivors),
-                  power_solo=bool(pool.get("power")))
+                  power_solo=bool(pool.get("power")), rescued=bool(pool.get("rescue")))
     except Exception: pass
 
 def _model_digest() -> str:
@@ -4639,6 +4968,8 @@ def _drain_restored_agg_queue() -> None:
 def _complete_pool_sync(pool: dict):
     pool_id = pool["pool_id"]
     out_entry = None
+    pool["completing_at"] = time.time()
+    survivors = None; failed = False
     try:
         _persist_pool_status(pool, "completing")
         survivors = _run_pool_cross_check(pool)
@@ -4705,6 +5036,11 @@ def _complete_pool_sync(pool: dict):
                                  "deltas": survivors,
                                  "target_steps": pool.get("target_steps"),
                                  "target_bs": _pool_bs, **stats}
+            if out_entry is not None:
+                # For the pool lag apply_round_aggregation records. Set before queueing: another
+                # pool's thread may apply the entry as soon as pool_lock is released.
+                out_entry["base_step"] = _pool_weight_step
+                out_entry["activated_at"] = pool.get("activated_at")
             if out_entry is not None and online:
                 _protect_agg_deltas([out_entry])
                 _persist_agg_queued(out_entry)
@@ -4718,13 +5054,18 @@ def _complete_pool_sync(pool: dict):
                 with pool_lock:
                     ready_pools.append(out_entry)
     except Exception as e:
+        failed = True
         PUB.event("pool_completion_failed", pool=pool_id, error=str(e)[:180], kind=type(e).__name__)
         log.error(f"❌ Pool {pool_id} completion failed: {e}")
         import traceback; traceback.print_exc()
         with pool_lock: pools.pop(pool_id, None)
         _persist_pool_removed(pool_id)
+    pool["outcome"] = ("failed" if failed else "discarded" if not survivors
+                       else "complete" if len(pool.get("deltas", {})) >= len(pool.get("clients", [])) else "partial")
 
-def _complete_pool_async(pool: dict): _complete_pool_sync(pool)
+def _complete_pool_async(pool: dict):
+    _complete_pool_sync(pool)
+    _note_pool_end(pool, pool.get("outcome") or "failed")
 def _spawn_pool_completion(pool: dict):
     threading.Thread(target=_complete_pool_async, args=(pool,), daemon=True).start()
 
@@ -4785,6 +5126,7 @@ def _pool_cleanup_tick():
                 if age > solo_timeout:
                     log.info(f"🧹 Dissolving solo forming pool {pid} "
                              f"(ac={pool_ac}, age={age:.0f}s > {solo_timeout}s)")
+                    _note_pool_end(pool, "dissolved", now)
                     for c in pool["clients"]:
                         if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                     pools.pop(pid, None)
@@ -4804,17 +5146,41 @@ def _pool_cleanup_tick():
                     log.info(f"👻 Pool {pid}: evicting {len(silent)} member(s) that stopped "
                              f"polling: {[c[:32] for c in silent]}")
                     pool["clients"] = [c for c in pool["clients"] if c not in silent]
+                    pool.setdefault("left", []).extend(silent)
                     for c in silent:
                         if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
-                    n_deltas = len(pool["deltas"])
-                    if n_deltas >= 1 and n_deltas >= len(pool["clients"]):
-                        pool["status"] = "completing"; to_spawn.append(pool); continue
+                    if "rescue" in pool and not pool["clients"] and not pool["deltas"]:
+                        log.info(f"🧹 Pool {pid}: every member gone and no delta — dropping it and its rescue seat")
+                        pools.pop(pid, None)
+                        _persist_pool_removed(pid)
+                        continue
+                    if _after_member_left(pool, "silent", now):
+                        to_spawn.append(pool); continue
                 age = now - pool.get("activated_at", now)
                 n_deltas = len(pool["deltas"])
+                rescue = pool.get("rescue")
+                if (rescue is None and age > MATCHMAKING["POOL_COMPLETE_S"] and n_deltas == 1
+                        and _open_rescue_seat(pool, "deadline", now)):
+                    continue   # the slow member keeps going: whoever delivers second first wins
+                if rescue is not None:
+                    if now > rescue["deadline"]:
+                        if n_deltas < MATCHMAKING["POOL_SIZE"] and not rescue.get("expired"):
+                            rescue["expired"] = True
+                            PUB.event("pool_rescue", pool=pid, state="expired", reason=rescue["reason"])
+                        if _maybe_complete_pool(pool): to_spawn.append(pool)
+                        else:
+                            log.warning(f"🧹 Rescue of pool {pid} expired with no delta — "
+                                        f"releasing {len(pool['clients'])} client(s)")
+                            for c in pool["clients"]:
+                                if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
+                            pools.pop(pid, None)
+                            _persist_pool_removed(pid)
+                    continue
                 if age > MATCHMAKING["POOL_COMPLETE_S"]:
                     if n_deltas >= 1 and _maybe_complete_pool(pool): to_spawn.append(pool)
                     else:
                         log.warning(f"🧹 Timed-out training pool {pid} (age={age:.0f}s, deltas={n_deltas}) — releasing {len(pool['clients'])} client(s)")
+                        _note_pool_end(pool, "released", now)
                         for c in pool["clients"]:
                             if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                         pools.pop(pid, None)
@@ -5908,6 +6274,7 @@ def round_watchdog():
                             pool = pools[pid]
                             should_drop = (pool["status"] == "forming" or (pool["status"] == "training" and len(pool["deltas"]) == 0))
                             if should_drop:
+                                if pool["status"] == "training": _note_pool_end(pool, "dropped")
                                 for p in pool.get("deltas", {}).values():
                                     try: os.remove(p)
                                     except Exception: pass
@@ -5917,6 +6284,7 @@ def round_watchdog():
                     for p in to_force:
                         log.info(f"⏱️ Force-completing pool {p['pool_id']} ({len(p['deltas'])}/{len(p['clients'])} deltas)")
                         _complete_pool_sync(p)
+                        _note_pool_end(p, p.get("outcome") or "failed")
                     with pool_lock:
                         ready = list(ready_pools); ready_pools.clear()
                         if ready:
@@ -6016,12 +6384,40 @@ threading.Thread(target=hf_status_loop, daemon=True).start()
 threading.Thread(target=status_writer_loop, daemon=True).start()
 
 # ============ SUBMISSION PROCESSING ============
+def _read_submit_header_task_id(dec_path: str) -> Optional[str]:
+    """taskId from a payload header, or None when it cannot be read safely.
+
+    The 4-byte length is client-controlled: a forged one would make the server read a whole
+    delta into memory just to look for a taskId, so anything above MAX_SUBMIT_HEADER_BYTES is
+    refused without reading.
+    """
+    try:
+        with open(dec_path, 'rb') as f:
+            raw = f.read(4)
+            if len(raw) < 4: return None
+            n = int.from_bytes(raw, "little")
+            if n == 0 or n > MAX_SUBMIT_HEADER_BYTES:
+                log.warning(f"⚠️ submit header length {n:,} refused (cap {MAX_SUBMIT_HEADER_BYTES:,} B)")
+                return None
+            body = json.loads(f.read(n).decode("utf-8"))
+        tid = body.get("taskId") if isinstance(body, dict) else None
+        return str(tid) if tid else None
+    except Exception:
+        return None
+
 def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
     _ticket_reason = _ticket_rejection(client_key,
         task_id=((init_meta or {}).get("taskId")),
         ticket_id=((init_meta or {}).get("ticketId")))
     if _ticket_reason in ("ticket_expired", "ticket_mismatch", "ticket_task_mismatch",
                           "ticket_consumed", "base_weights_changed"):
+        _fb_tid = (init_meta or {}).get("taskId") or _read_submit_header_task_id(dec_path)
+        # base_weights_changed is checked before `consumed` in _ticket_rejection, so a
+        # landed delta retried late (online mode advances global_step per pool) must
+        # still replay when _already_submitted proves the delta landed.
+        if _ticket_reason in ("ticket_consumed", "ticket_expired", "base_weights_changed") and _already_submitted(client_key, _fb_tid):
+            log.info(f"♻️ {client_key}: retry after a lost response; delta already stored, replaying success")
+            return _duplicate_response("already_submitted", client_key)
         log.warning(f"🚫 {client_key}: ticket rejected ({_ticket_reason})")
         raise HTTPException(status_code=403, detail={"reason": _ticket_reason})
     _receipt_reason = _check_receipt(client_key, init_meta)
@@ -6034,6 +6430,8 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             payload_len_bytes = dec_f.read(4)
             if len(payload_len_bytes) < 4: raise HTTPException(status_code=400, detail="Invalid payload")
             payload_len = struct.unpack('<I', payload_len_bytes)[0]
+            if payload_len > MAX_SUBMIT_HEADER_BYTES:
+                raise HTTPException(status_code=400, detail="Header too large")
             payload_bytes = dec_f.read(payload_len)
             if len(payload_bytes) < payload_len: raise HTTPException(status_code=400, detail="Incomplete JSON")
             body = json.loads(payload_bytes.decode('utf-8'))
@@ -6483,6 +6881,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                     return _duplicate_response("already_submitted", client_key)
                 _count_submission(client_key, client_ip, task_id)
                 pool["deltas"][client_key] = final_delta_path
+                pool.setdefault("submitted_at", {})[client_key] = time.time()
                 _persist_submission(pool, client_key, final_delta_path, delta_metadata,
                                     user_uuid=((get_current_user(request) or {}).get("uuid")))
                 submitted_path = final_delta_path
@@ -6598,6 +6997,34 @@ def _duplicate_response(reason: str, client_key: str = "") -> dict:
             pass
     return {"status": "success", "duplicate": True, "reason": reason, "globalStep": global_step,
             "normalized": False, "round": round_state["current_round"], "loss": None, "savedPath": None}
+def _already_submitted(client_key: str, task_id: Optional[str]) -> bool:
+    """True when this client's delta for the task is already stored in its pool.
+
+    A submit whose response was lost (proxy 524/502 after the coordinator had
+    accepted the delta) is retried with the same, now-consumed ticket. Answering
+    from the pool turns that retry into a replay of the landed outcome instead
+    of a ticket_consumed 403 the client reports as a lost round.
+    """
+    if not client_key or not task_id: return False
+    _tm = db["tasks"].get(task_id) if isinstance(db, dict) else None
+    _pool_id = _tm.get("poolId") if _tm else None
+    _pool = pools.get(_pool_id) if _pool_id else None
+    if _pool and client_key in _pool.get("deltas", {}): return True
+    # The pool row is popped as soon as the pool completes — often before a
+    # lost-response retry arrives (and the retrying client is usually the last
+    # member, whose submit completed the pool). The participating-clients
+    # record and the ORCH submission log survive the pop within the round.
+    _pc = round_state.get("participating_clients") if isinstance(round_state, dict) else None
+    _entry = _pc.get(client_key) if isinstance(_pc, dict) else None
+    if _entry and _entry.get("submitted") and (not _pool_id or _entry.get("poolId") == _pool_id): return True
+    if ORCH is not None and _pool_id:
+        try:
+            return any(s.client_key == client_key
+                       for s in ORCH.submission.load_submissions(pool_id=_pool_id))
+        except Exception:
+            return False
+    return False
+
 def _issue_ticket(client_key: str, task_id: str):
     with shard_lock:
         t = task_tickets.get(client_key)
@@ -6622,8 +7049,17 @@ def _bounded_tokens(body: dict, client_key: str, local_steps: int) -> int:
         log.warning(f"⚠️ {client_key}: tokens {claimed:,} clamped to {cap:,}")
         claimed = cap
     return claimed
-def _guarded_process(path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict]):
-    if not upload_slots.acquire(timeout=HARDEN["UPLOAD_SLOT_WAIT_S"]):
+def _guarded_process(path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict],
+                     slot_wait_s: Optional[float] = None):
+    # Fail fast when no slot is free instead of queueing inside the request: a
+    # proxied submit is cut by the proxy timeout (~100s, HTTP 524) long before
+    # the old 800s wait expired, while the queued work then ran anyway and
+    # consumed the ticket the client had written off. A 503 + Retry-After lets
+    # the client wait outside the request (chunked finalize is resumable).
+    wait_s = HARDEN["UPLOAD_SLOT_WAIT_S"] if slot_wait_s is None else slot_wait_s
+    try: wait_s = max(1.0, float(wait_s))
+    except Exception: wait_s = float(HARDEN["UPLOAD_SLOT_WAIT_S"])
+    if not upload_slots.acquire(timeout=wait_s):
         raise HTTPException(status_code=503, detail="Server busy", headers={"Retry-After": "120"})
     try: return process_compressed_payload(path, client_ip, client_key, request, init_meta)
     finally: upload_slots.release()
@@ -7779,7 +8215,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     engram_specs = []
     row_lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
     total_applied = 0; total_tokens = 0; clipped_count = 0; rejected_count = 0
-    step_scaled = 0; legacy_steps = 0; step_scales = []; pool_n_refs = []
+    step_scaled = 0; legacy_steps = 0; step_scales = []; pool_n_refs = []; lags = []
     # Validate deltas before mutating global_weights or outer momentum so an all-rejected
     # batch never shifts weights, decays velocity, or advances global_step.
     t_agg0 = time.monotonic()
@@ -8014,6 +8450,11 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             else:
                 anchored = False
             with stats_lock: global_step += 1
+            try:
+                lags = _note_pool_lags(ready_pool_list, {v[0] for v in validated},
+                                       step_before, step_fraction)
+            except Exception as e:
+                log.warning(f"⚠️ pool lag not recorded: {e}")
             if CROWDGPT_AGG_MODE == "online":
                 # Credit round weight only once validation and the norm guard both pass.
                 _ROUND_WEIGHT["applied"] += applied_pw
@@ -8043,7 +8484,9 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
               poolNRefs=pool_n_refs,
               stepScaled=step_scaled, legacySteps=legacy_steps, maxDeltaApplyNorm=cap,
               outerMomentum=mom, wteOuterMomentum=wte_mom, stepFraction=round(step_fraction, 4),
-              outerDecay=round(oscale.get("decay", 0.0), 5) if oscale else 0.0)
+              outerDecay=round(oscale.get("decay", 0.0), 5) if oscale else 0.0,
+              poolLag=[l for l, _o in lags],
+              poolLagOuter=[round(o, 3) if o is not None else None for _l, o in lags])
     # The single number that decides whether learning is fast or slow: how much of ||W|| the
     # update actually moved. 0.3%/round over 3h is what v1.5 was doing; the LR is the knob.
     drel = ((norm - pre_norm) / pre_norm) if pre_norm > 0 else 0.0
@@ -8053,6 +8496,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
              f"lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
              f"step_scaled={step_scaled}, legacy_steps={legacy_steps}, "
              f"elapsed={time.monotonic() - t_agg0:.1f}s (val={t_val:.1f}s base={t_base:.1f}s eng={t_eng:.1f}s)"
+             + (f", pool_lag={[l for l, _o in lags]}" if lags else "")
              + (f", outer_momentum={mom} (wte={wte_mom}, dt={step_fraction:.4f}, decay={oscale.get('decay', 0.0):.5f}, x{oscale.get('factor', 1.0):.3f} update)" if ((mom > 0 or decoupled_wte) and oscale) else ""))
     if HARDEN["LOSS_CHECK_MODE"] == "off":
         # A checkpoint is 2.6 GB of model + 1.4 GB of engram.  Writing it per update would be
@@ -8261,6 +8705,21 @@ def heartbeat(request: Request, taskId: Optional[str] = None):
     task = "active" if _task_alive_for(taskId, client_key) else "gone"
     return Response(content=json.dumps({"status": "ok", "task": task}), media_type="application/json")
 
+@app.post("/fl/task/release")
+def release_task(request: Request, taskId: str):
+    """The client gives its pool task back because it can't finish it in time.  The member
+    leaves the pool at once, so its seat can be offered while there is still time to use it,
+    instead of the pool waiting POOL_COMPLETE_S for a delta that won't come."""
+    if _banned_reason(request):
+        return Response(content='{"status":"blocked"}', media_type="application/json")
+    client_key = get_client_key(request)
+    active_clients[client_key] = time.time()
+    status, to_complete = _release_task(taskId, client_key, time.time())
+    if to_complete is not None: _spawn_pool_completion(to_complete)
+    if status == "already_submitted":
+        raise HTTPException(status_code=409, detail="already_submitted")
+    return {"status": "ok", "released": status == "released"}
+
 @app.get("/fl/round_status")
 def get_round_status(request: Request):
     _reason = _banned_reason(request)
@@ -8336,6 +8795,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     client_key = get_client_key(request)
     _capture_client_key(client_key, request)
     active_clients[client_key] = time.time()
+    _note_task_ask(client_key)
     client_hardware[client_key] = {
         "backend":  (request.headers.get("X-Client-Backend")    or "").upper(),
         "bs":        int(request.headers.get("X-Client-Batch-Size") or 0),
@@ -8421,6 +8881,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             media_type="application/json",
             headers={"X-Status": "wait", "X-Pool-Id": pool["pool_id"], "X-Pool-Fill": str(len(pool["clients"]))})
     task_id = pool["task_id"]
+    _note_task_issued(client_key, pool)
     _issue_ticket(client_key, task_id)
     metadata = _build_task_payload(pool, client_key)
     with shard_lock:
@@ -8639,12 +9100,7 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
         if not up: raise HTTPException(404, "Unknown uploadId")
         if up.get("status") != "open": raise HTTPException(409, "Upload not open")
         if index < 0 or index >= up["chunks"]: raise HTTPException(400, "Chunk out of range")
-        cur_user = get_current_user(request)
-        if up.get("user_uuid") is not None:
-            if not cur_user or cur_user["uuid"] != up["user_uuid"]: raise HTTPException(403, "Owner mismatch")
-        else:
-            if up.get("client_key") and get_client_key(request) != up["client_key"]:
-                raise HTTPException(403, "Owner mismatch")
+        _assert_upload_owner(up, request)
         up_dir = up["dir"]; up["last_activity"] = time.time()
         chunk_limit = up["chunk_size"]
     part_tmp = up_dir / f"part_{index:06d}.tmp"
@@ -8702,6 +9158,187 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
             if part_tmp.exists(): part_tmp.unlink()
         except Exception: pass
 
+# Async finalize registry: uploadId -> {"done": bool, "result": dict|None,
+#   "error_status": int, "error_detail": object, "finished_at": float,
+#   "owner_uuid": str|None, "owner_key": str|None}
+# Success stores a terminal (done) entry. Failures store NON-terminal error
+# entries (done=False + error fields): the failed upload reverts to "open" with
+# its chunks intact, so a later async finalize clears the entry and respawns.
+# A proxied finalize is cut by the proxy timeout (~100s, HTTP 524) while the
+# coordinator keeps working. Answering 202 and letting the client poll the
+# stored outcome keeps the heavy processing but moves the wait off the
+# proxied request; the synchronous path below is unchanged for older clients.
+_FINALIZE_RESULTS: Dict[str, dict] = {}
+_FINALIZE_RESULT_TTL_S = 1800
+# Bounds background finalizes (one assembled multi-GB file each, held across the
+# async slot wait) at the same concurrency the sync upload lane allows.
+_ASYNC_FINALIZE_SLOTS = threading.BoundedSemaphore(max(1, HARDEN["MAX_CONCURRENT_UPLOADS"]))
+
+def _purge_finalize_results():
+    """Drop finished entries past TTL. Runs under uploads_lock: callers invoke it
+    outside the lock while finalize threads insert under it."""
+    now = time.time()
+    with uploads_lock:
+        for _id in [k for k, v in _FINALIZE_RESULTS.items()
+                    if (v.get("done") or v.get("error_status") is not None)
+                    and now - v.get("finished_at", now) > _FINALIZE_RESULT_TTL_S]:
+            _FINALIZE_RESULTS.pop(_id, None)
+
+def _finalize_entry_response(entry):
+    if entry.get("result") is not None: return JSONResponse(entry["result"])
+    return JSONResponse({"detail": entry.get("error_detail")}, status_code=entry.get("error_status", 500))
+
+def _upload_owner(up: Optional[dict]):
+    """(user_uuid, client_key) recorded for an upload row — the ownership _finalize_upload enforces."""
+    if not up: return None, None
+    return up.get("user_uuid"), up.get("client_key")
+
+def _caller_owns_upload(request: Request, owner_uuid: Optional[str], owner_key: Optional[str]) -> bool:
+    """Same precedence as _finalize_upload: user_uuid wins over client_key; no owner recorded -> open."""
+    if owner_uuid is not None:
+        cu = get_current_user(request)
+        return bool(cu) and cu.get("uuid") == owner_uuid
+    if owner_key:
+        return get_client_key(request) == owner_key
+    return True
+
+def _assert_upload_owner(up: dict, request: Request) -> None:
+    if up.get("user_uuid") is not None:
+        cur_user = get_current_user(request)
+        if not cur_user or cur_user["uuid"] != up["user_uuid"]: raise HTTPException(403, "Owner mismatch")
+    elif up.get("client_key") and get_client_key(request) != up["client_key"]:
+        raise HTTPException(403, "Owner mismatch")
+
+def _run_async_finalize(request: Request, data: dict, upload_id: str):
+    # Errors are stored NON-terminal (done=False + error fields): _finalize_upload's
+    # finally reverts the upload to "open" with its chunks intact, so the upload is
+    # retryable — a later async finalize clears the errored entry and respawns, and
+    # the poll surfaces the error immediately instead of a stale terminal replay.
+    try:
+        try:
+            result = _finalize_upload(request, data, upload_id, slot_wait_s=HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"],
+                                      claimed=True)
+            if isinstance(result, JSONResponse):  # ORCH replay path inside _finalize_upload
+                try: payload = json.loads(bytes(result.body))
+                except Exception: payload = {"status": "success"}
+            else:
+                payload = result
+            if isinstance(payload, dict) and payload.get("duplicate") and \
+                    payload.get("reason") in ("round_ended_during_upload", "stale_round"):
+                # The async slot wait outlasts the round: surface a retryable
+                # 503 (retry next round) instead of a success-shaped duplicate the
+                # client cannot act on.
+                raise HTTPException(status_code=503,
+                                    detail={"reason": payload["reason"],
+                                            "message": "Round ended during upload; retry next round"},
+                                    headers={"Retry-After": "120"})
+            entry = {"done": True, "result": payload, "finished_at": time.time()}
+        except HTTPException as e:
+            entry = {"done": False, "result": None, "error_status": e.status_code,
+                     "error_detail": e.detail, "finished_at": time.time()}
+        except Exception as e:
+            log.error(f"❌ Async finalize failed for {upload_id}: {e}")
+            entry = {"done": False, "result": None, "error_status": 500,
+                     "error_detail": f"Finalize failed: {e}", "finished_at": time.time()}
+        with uploads_lock:
+            _prev = _FINALIZE_RESULTS.get(upload_id) or {}
+            entry.setdefault("owner_uuid", _prev.get("owner_uuid"))
+            entry.setdefault("owner_key", _prev.get("owner_key"))
+            _FINALIZE_RESULTS[upload_id] = entry
+    finally:
+        _ASYNC_FINALIZE_SLOTS.release()
+
+def _start_async_finalize(request: Request, data: dict, upload_id: str):
+    """Register + spawn finalize processing. Returns 202 while it runs, or the
+    terminal replay when this upload already finished."""
+    _purge_finalize_results()
+    client_key = get_client_key(request)
+    with uploads_lock:
+        entry = _FINALIZE_RESULTS.get(upload_id)
+        up = _active_uploads.get(upload_id)
+    if entry is not None:
+        # The registry is not a capability: only the upload's owner may read or
+        # respawn its entry (404 for anyone else — no existence oracle).
+        _ou, _ok = entry.get("owner_uuid"), entry.get("owner_key")
+        if _ou is None and _ok is None and up is not None:
+            _ou, _ok = _upload_owner(up)
+        if not _caller_owns_upload(request, _ou, _ok):
+            return JSONResponse({"detail": "Unknown uploadId"}, status_code=404)
+        if entry.get("done"): return _finalize_entry_response(entry)
+        if entry.get("error_status") is None:
+            return JSONResponse({"status": "finalizing"}, status_code=202)
+        with uploads_lock:  # errored entries are non-terminal: clear and respawn below
+            _FINALIZE_RESULTS.pop(upload_id, None)
+    if up is None:
+        # ORCH lookup outside uploads_lock: it runs SQLite I/O under the store lock.
+        if ORCH is not None:
+            _replay = ORCH.submission.get_upload_result(upload_id, client_key=client_key)
+            if _replay is not None: return JSONResponse(_replay)
+        if data.get("taskId") and _already_submitted(client_key, str(data["taskId"])):
+            return JSONResponse(_duplicate_response("already_submitted", client_key))
+        raise HTTPException(404, "Unknown uploadId")
+    # Ownership is validated BEFORE registering/spawning: a third party who knows
+    # the uploadId must not be able to poison the victim's entry (the spawn thread
+    # would store its own 403 as the upload's outcome).
+    _assert_upload_owner(up, request)
+    with uploads_lock:
+        if _FINALIZE_RESULTS.get(upload_id) is not None:
+            return JSONResponse({"status": "finalizing"}, status_code=202)
+        up = _active_uploads.get(upload_id)
+        if up is None: raise HTTPException(404, "Unknown uploadId")
+        if up.get("status") == "finalizing":
+            return JSONResponse({"status": "finalizing"}, status_code=202)
+        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
+        # Bound background finalizes BEFORE assembly (each holds an assembled
+        # multi-GB file): beyond the budget, fail fast instead of spawning.
+        if not _ASYNC_FINALIZE_SLOTS.acquire(blocking=False):
+            raise HTTPException(503, "Server busy", headers={"Retry-After": "30"})
+        # Register pending and flip the status under the same lock so a racing
+        # sync finalize or chunk upload cannot process the upload twice.
+        _FINALIZE_RESULTS[upload_id] = {"done": False, "owner_uuid": up.get("user_uuid"),
+                                        "owner_key": up.get("client_key")}
+        up["status"] = "finalizing"; up["last_activity"] = time.time()
+    try:
+        threading.Thread(target=_run_async_finalize, args=(request, data, upload_id),
+                         daemon=True, name=f"crowd-finalize-{upload_id[:8]}").start()
+    except Exception:
+        _ASYNC_FINALIZE_SLOTS.release()
+        with uploads_lock:
+            _FINALIZE_RESULTS.pop(upload_id, None)
+            _cur = _active_uploads.get(upload_id)
+            if _cur is not None and _cur.get("status") == "finalizing": _cur["status"] = "open"
+        raise HTTPException(503, "Server busy", headers={"Retry-After": "30"})
+    return JSONResponse({"status": "finalizing"}, status_code=202)
+
+def _finalize_status(upload_id: str, request: Request, task_id: Optional[str] = None):
+    """Poll outcome for an async finalize: stored result/error, 202 while running, else 404/replay."""
+    _purge_finalize_results()
+    client_key = get_client_key(request)
+    with uploads_lock:
+        entry = _FINALIZE_RESULTS.get(upload_id)
+        up = _active_uploads.get(upload_id)
+    if entry is not None:
+        # Only the upload's owner may read its entry — 404 for anyone else, so the
+        # poll cannot be used as a cross-client read or existence oracle.
+        _ou, _ok = entry.get("owner_uuid"), entry.get("owner_key")
+        if _ou is None and _ok is None and up is not None:
+            _ou, _ok = _upload_owner(up)
+        if not _caller_owns_upload(request, _ou, _ok):
+            return JSONResponse({"detail": "Unknown uploadId"}, status_code=404)
+        if entry.get("done") or entry.get("error_status") is not None:
+            return _finalize_entry_response(entry)
+        return JSONResponse({"status": "finalizing"}, status_code=202)
+    if ORCH is not None:
+        _replay = ORCH.submission.get_upload_result(upload_id, client_key=client_key)
+        if _replay is not None: return JSONResponse(_replay)
+    if up is not None:
+        if not _caller_owns_upload(request, *_upload_owner(up)):
+            return JSONResponse({"detail": "Unknown uploadId"}, status_code=404)
+        return JSONResponse({"status": "finalizing"}, status_code=202)
+    if task_id and _already_submitted(client_key, str(task_id)):
+        return JSONResponse(_duplicate_response("already_submitted", client_key))
+    return JSONResponse({"detail": "Unknown uploadId"}, status_code=404)
+
 @app.post("/fl/submit/finalize")
 async def submit_finalize(request: Request):
     _reason = _banned_reason(request)
@@ -8713,10 +9350,27 @@ async def submit_finalize(request: Request):
     except Exception: raise HTTPException(400, "Invalid JSON")
     upload_id = data.get("uploadId")
     if not _valid_upload_id(upload_id): raise HTTPException(400, "Invalid uploadId")
+    if data.get("async"):
+        # Registering/spawning is a dict write + thread start — keep it off the bounded
+        # upload executor so a burst of heavy submits cannot delay the 202.
+        return await run_in_threadpool(_start_async_finalize, request, data, upload_id)
     # Assembling and hashing the upload reads up to several GB; do it in a worker thread.
     return await _run_upload(_finalize_upload, request, data, upload_id)
 
-def _finalize_upload(request: Request, data: dict, upload_id: str):
+@app.get("/fl/submit/status")
+async def submit_status(request: Request, uploadId: str, taskId: Optional[str] = None):
+    _reason = _banned_reason(request)
+    if _reason: raise HTTPException(status_code=403, detail=_reason)
+    if not _valid_upload_id(uploadId): raise HTTPException(400, "Invalid uploadId")
+    # The poll must answer while the coordinator is busy: never queue it behind
+    # whole-delta processing on the bounded upload executor.
+    return await run_in_threadpool(_finalize_status, uploadId, request, taskId)
+
+def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: Optional[float] = None,
+                     claimed: bool = False):
+    # claimed=True: the async starter already flipped the upload to "finalizing"
+    # under uploads_lock when it registered the pending entry, so the open-check
+    # below must not re-refuse the starter's own thread.
     if ORCH is not None:
         _replay = ORCH.submission.get_upload_result(upload_id, client_key=get_client_key(request))
         if _replay is not None:
@@ -8726,13 +9380,8 @@ def _finalize_upload(request: Request, data: dict, upload_id: str):
         with uploads_lock:
             up = _active_uploads.get(upload_id)
         if not up: raise HTTPException(404, "Unknown uploadId")
-        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
-        cur_user = get_current_user(request)
-        if up.get("user_uuid") is not None:
-            if not cur_user or cur_user["uuid"] != up["user_uuid"]: raise HTTPException(403, "Owner mismatch")
-        else:
-            if up.get("client_key") and get_client_key(request) != up["client_key"]:
-                raise HTTPException(403, "Owner mismatch")
+        if up.get("status") != "open" and not claimed: raise HTTPException(409, "Upload not open")
+        _assert_upload_owner(up, request)
         object_key = up.get("object_key")
         if not object_key or data["objectKey"] != object_key:
             raise HTTPException(400, {"reason": "object_key_mismatch"})
@@ -8746,7 +9395,7 @@ def _finalize_upload(request: Request, data: dict, upload_id: str):
         up["status"] = "finalizing"; up["last_activity"] = time.time()
         try:
             result = _guarded_process(str(OBJECT_STORE.path_for(str(object_key))),
-                                             client_ip, client_key, request, up["meta"])
+                                             client_ip, client_key, request, up["meta"], slot_wait_s=slot_wait_s)
             if ORCH is not None:
                 try: ORCH.submission.complete_upload(upload_id, result)
                 except Exception as e: log.warning(f"⚠️ finalize result persist failed: {e}")
@@ -8763,14 +9412,16 @@ def _finalize_upload(request: Request, data: dict, upload_id: str):
                     current["status"] = "open"
     with uploads_lock:
         up = _active_uploads.get(upload_id)
-        if not up: raise HTTPException(404, "Unknown uploadId")
-        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
-        cur_user = get_current_user(request)
-        if up.get("user_uuid") is not None:
-            if not cur_user or cur_user["uuid"] != up["user_uuid"]: raise HTTPException(403, "Owner mismatch")
-        else:
-            if up.get("client_key") and get_client_key(request) != up["client_key"]:
-                raise HTTPException(403, "Owner mismatch")
+        if not up:
+            # A retried finalize after a lost response: the upload is gone once
+            # completed, so replay from the pool when the client names its task.
+            _fb_task = data.get("taskId")
+            if _fb_task and _already_submitted(get_client_key(request), str(_fb_task)):
+                log.info(f"♻️ finalize retry for completed upload {upload_id}; replaying already_submitted")
+                return _duplicate_response("already_submitted", get_client_key(request))
+            raise HTTPException(404, "Unknown uploadId")
+        if up.get("status") != "open" and not claimed: raise HTTPException(409, "Upload not open")
+        _assert_upload_owner(up, request)
         if len(up["received"]) != up["chunks"]: raise HTTPException(400, "Missing chunks")
         up["status"] = "finalizing"; up["last_activity"] = time.time()
     client_ip = get_client_ip(request)
@@ -8792,7 +9443,7 @@ def _finalize_upload(request: Request, data: dict, upload_id: str):
                         out.write(b); h.update(b)
         if total != up["total_bytes"]: raise HTTPException(400, "Size mismatch")
         if h.hexdigest() != up["checksum"]: raise HTTPException(400, "Checksum mismatch")
-        result = _guarded_process(str(compressed_path), client_ip, client_key, request, up["meta"])
+        result = _guarded_process(str(compressed_path), client_ip, client_key, request, up["meta"], slot_wait_s=slot_wait_s)
         completed = True
         if ORCH is not None:
             try: ORCH.submission.complete_upload(upload_id, result)
@@ -9521,7 +10172,8 @@ def _round_ref_steps(local_steps=None) -> int:
     """Optimizer steps a round of `local_steps` chunks contains (A3's `n_ref`).
 
     Derived from mainline's own accumulation target: `ceil(chunks / TARGET_ACCUM_STEPS)`,
-    i.e. 16 steps for a 500-chunk round and 63 for a 2000-chunk round.  0 when unknown.
+    i.e. with the shipped default accum of 8: 63 steps for a 500-chunk round and 250 for
+    a 2000-chunk round (at accum=32 those are 16 and 63). 0 when unknown.
     """
     try: local = int(local_steps or 0)
     except (TypeError, ValueError): local = 0
@@ -9783,6 +10435,7 @@ def get_stats(request: Request):
             "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
             "readyPools": len(ready_pools)}
         mm["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
+        mm["poolTimes"] = _pool_times_summary()
     return {"totalParticipants": total_users, "totalContributions": lora_stats.get("total_submissions", 0),
         "activeGpus": active_gpus, "totalTokens": global_stats["totalTokens"],
         "trainingLossChange": training_loss_change, "yourContribution": your_contribution,
@@ -9806,6 +10459,7 @@ def get_stats(request: Request):
             "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"],
             "banThreshold": CROSS_CHECK["BAN_THRESHOLD"]},
         "matchmaking": mm, "byzantineFlagCounts": dict(byzantine_flag_counts),
+        "poolLag": _pool_lag_summary(),
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
             "uploadIntervalHours": HF_UPLOAD_INTERVAL_HOURS,
             "revision": current_hf_revision, "revisionStep": hf_revision_global_step,
