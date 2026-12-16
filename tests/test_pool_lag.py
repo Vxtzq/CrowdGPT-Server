@@ -136,9 +136,11 @@ class CompletePoolPassesBaseStep(unittest.TestCase):
             "_wait_no_serving": lambda: None,
             "apply_round_aggregation": lambda entries: applied.extend(entries),
             "_protect_agg_deltas": lambda entries: None, "_release_agg_deltas": lambda entries: None,
+            "_persist_agg_queued": lambda entry: None, "_persist_agg_started": lambda batch: None,
+            "_persist_agg_finished": lambda batch: None,
+            "_online_agg_queue": [] if queue is None else queue, "ONLINE_AGG_MAX_BATCH": 8,
         }
-        if queue is not None: ns["_online_agg_queue"] = queue
-        exec(compile(_extract(("_complete_pool_sync",)), str(SERVER), "exec"), ns)
+        exec(compile(_extract(("_complete_pool_sync", "_drain_online_agg_queue")), str(SERVER), "exec"), ns)
         pool = {"pool_id": "p1", "chunk_idx": 7, "clients": ["x", "y"], "hardware_sig": ("sig", 2),
                 "target_steps": 500, "base_step": 1234, "activated_at": 99.5, **pool_extra}
         ns["pools"]["p1"] = pool
