@@ -79,6 +79,7 @@ CROWDGPT_PUBLIC_URL=https://node.example
 CROWDGPT_ORCHESTRATOR_DB=/var/lib/crowdgpt/orchestrator_state.sqlite3
 CROWDGPT_OBJECT_DIR=/var/lib/crowdgpt/objects
 CROWDGPT_TRUSTED_PROXIES=127.0.0.1/32
+# HF_TOKEN=hf_...   # optional, publishes the weights to Hugging Face
 ENV
 sudo chown -R crowdgpt:crowdgpt /opt/crowdgpt /var/lib/crowdgpt
 sudo systemctl daemon-reload
@@ -129,7 +130,8 @@ new password. The recovery page shows its availability when opened.
 ## Admin authentication
 
 Every `/api/admin/*` endpoint (and `/api/checkpoints`) takes the secret set in
-`CROWDGPT_ADMIN_SECRET`. Send it as a header:
+`CROWDGPT_ADMIN_SECRET`. A secret written into `ADMIN_SECRET` near the top of
+`server.py` takes precedence over the variable. Send it as a header:
 
 ```bash
 curl -fsS -H "X-Admin-Secret: $CROWDGPT_ADMIN_SECRET" \
@@ -141,9 +143,9 @@ curl -fsS -H "Authorization: Bearer $CROWDGPT_ADMIN_SECRET" \
 
 `?secret=...` still works and is deprecated: a query string is written to every
 proxy access log, the operator's browser history, the `Referer` header the page
-emits, and shell history. A header wins when both are present. If
-`CROWDGPT_ADMIN_SECRET` is unset the endpoints reject every call, so an
-unconfigured node has no admin surface rather than a guessable one.
+emits, and shell history. A header wins when both are present. If neither
+`ADMIN_SECRET` nor `CROWDGPT_ADMIN_SECRET` is set the endpoints reject every call,
+so an unconfigured node has no admin surface rather than a guessable one.
 
 ## Backup
 

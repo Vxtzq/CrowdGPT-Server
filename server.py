@@ -288,9 +288,10 @@ HF_REPO_ID = "Vxtzq/Crowd-v1.6"
 DATASET_REPO_ID = "Vxtzq/CrowdGPT"
 HF_UPLOAD_INTERVAL_HOURS = 2
 HF_ENABLED = HF_AVAILABLE and bool(HF_TOKEN)
-# The literal is the source of truth: an unset CROWDGPT_ADMIN_SECRET used to resolve this to
-# "" through `os.getenv(...) or ADMIN_SECRET`, and every /admin call answered 403.
+# The literal is the source of truth: a secret written here always wins. CROWDGPT_ADMIN_SECRET
+# is only read when the literal is empty, so an unset variable can never blank it.
 ADMIN_SECRET = ""
+ADMIN_SECRET = ADMIN_SECRET or os.getenv("CROWDGPT_ADMIN_SECRET", "").strip()
 os.environ.setdefault("CROWDGPT_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
 HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
 
@@ -1874,7 +1875,7 @@ HARDEN = {
     "PUBLIC_URL": os.getenv("CROWDGPT_PUBLIC_URL", "https://server.crowdgpt.net").rstrip("/"),
 }
 if HARDEN["LOSS_CHECK_MODE"] not in ("off", "log", "enforce"): HARDEN["LOSS_CHECK_MODE"] = "off"
-# Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: the file is the configuration.
+# Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: it is resolved once, next to the literal.
 # `os.getenv(X) or ADMIN_SECRET` resolves to "" when X is unset, which silently disabled
 # the admin panel on every deploy that did not export it.
 
