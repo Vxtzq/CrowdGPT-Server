@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS pools (
     target_steps INTEGER,
     target_lr REAL,
     target_warmup_steps INTEGER,
+    base_step INTEGER,
+    weight_step INTEGER,
     power INTEGER NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL
 );
@@ -63,6 +65,12 @@ CREATE TABLE IF NOT EXISTS pool_members (
     PRIMARY KEY (pool_id, client_key)
 );
 CREATE INDEX IF NOT EXISTS idx_pool_members_client ON pool_members(client_key);
+CREATE TABLE IF NOT EXISTS agg_queue (
+    queue_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    state TEXT NOT NULL DEFAULT 'queued',
+    entry TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tickets (
     client_key TEXT PRIMARY KEY,
     ticket_id TEXT NOT NULL UNIQUE,
@@ -208,7 +216,8 @@ class StateStore:
     def _migrate(self) -> None:
         """Add columns introduced after the first deployment."""
         wanted = {
-            "pools": {"target_lr": "REAL", "target_warmup_steps": "INTEGER"},
+            "pools": {"target_lr": "REAL", "target_warmup_steps": "INTEGER",
+                      "base_step": "INTEGER", "weight_step": "INTEGER"},
             "tickets": {"base_weights": "TEXT", "signature": "TEXT", "public_key": "TEXT"},
             "uploads": {"result": "TEXT"},
             "submissions": {"user_uuid": "TEXT"},

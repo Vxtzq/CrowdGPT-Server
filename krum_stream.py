@@ -8,6 +8,7 @@ depends on. Operators can replace this file with a faster implementation that
 returns the same values.
 """
 import json
+import math
 import struct
 import torch
 import numpy as np
@@ -57,19 +58,28 @@ def _unpack_2bit(raw, count):
     return codes[:count]
 
 
-def _parse_spk2(raw, model_size):
-    """Decode a chunk-wise-top-k / 2-bit block to (int64 indices, float32 values).
+def _unpack_2bit_2d(b_2d, count):
+    """Vectorized 2-bit unpack for a ``(B, code_bytes)`` uint8 matrix -> ``(B, count)`` uint8."""
+    n_rows, cb = b_2d.shape
+    codes = np.empty((n_rows, cb * 4), dtype=np.uint8)
+    codes[:, 0::4] = b_2d & 0b11
+    codes[:, 1::4] = (b_2d >> 2) & 0b11
+    codes[:, 2::4] = (b_2d >> 4) & 0b11
+    codes[:, 3::4] = (b_2d >> 6) & 0b11
+    return codes[:, :count]
 
-    Refuses anything that does not add up: a geometry that cannot describe `model_size`
-    parameters, offsets that leave their chunk, a truncated tail. A decoder that guesses
-    would hand the aggregation a delta nobody computed.
-    """
-    if raw[:4] != SPK2_MAGIC:
-        raise ValueError(f"not an SPK2 block: {raw[:4]!r}")
-    if len(raw) < SPK2_HEADER_BYTES:
+
+_SPK2_DECODE_BATCH = 512   # 512 chunks (~4.5 MB raw) keeps scratch RAM tiny while eliminating Python loops
+
+
+def _parse_spk2_header(hdr_bytes, model_size):
+    """Validate an SPK2 24-byte header and return its chunk layout geometry."""
+    if len(hdr_bytes) < SPK2_HEADER_BYTES:
         raise ValueError("short SPK2 header")
+    if hdr_bytes[:4] != SPK2_MAGIC:
+        raise ValueError(f"not an SPK2 block: {hdr_bytes[:4]!r}")
     chunk, n_chunks, total, m_full, m_last = struct.unpack(
-        "<IIIII", raw[4:SPK2_HEADER_BYTES])
+        "<IIIII", hdr_bytes[4:SPK2_HEADER_BYTES])
     if total != model_size:
         raise ValueError(f"SPK2 block covers {total} params, expected {model_size}")
     if chunk <= 0 or n_chunks == 0:
@@ -77,34 +87,354 @@ def _parse_spk2(raw, model_size):
     want = (total + chunk - 1) // chunk
     if n_chunks != want:
         raise ValueError(f"SPK2 declares {n_chunks} chunks, {total} params needs {want}")
-    pos = SPK2_HEADER_BYTES
-    cap = n_chunks * max(1, m_full)
-    idx_out = np.empty(cap, dtype=np.int64)
-    val_out = np.empty(cap, dtype=np.float32)
-    k = 0
-    for c in range(n_chunks):
-        start = c * chunk
-        clen = min(chunk, total - start)
-        m = m_last if c == n_chunks - 1 else m_full
-        if not (1 <= m <= clen):
-            raise ValueError(f"chunk {c}: m={m} does not fit {clen} coordinates")
-        off_bytes = m * 2
-        code_bytes = (m + 3) // 4
-        need = off_bytes + code_bytes + SPK2_LEVELS * 2
-        if len(raw) < pos + need:
-            raise ValueError(f"chunk {c}: short block, {len(raw) - pos} bytes left, need {need}")
-        offs = np.frombuffer(raw[pos:pos + off_bytes], dtype="<u2")
-        codes = _unpack_2bit(raw[pos + off_bytes:pos + off_bytes + code_bytes], m)
-        cents = np.frombuffer(raw[pos + off_bytes + code_bytes:pos + need], dtype="<f2")
-        pos += need
-        if offs.size > 1 and not bool(np.all(offs[1:] > offs[:-1])):
-            raise ValueError(f"chunk {c}: offsets are not ascending")
-        if offs.size and int(offs[-1]) >= clen:
-            raise ValueError(f"chunk {c}: offset {int(offs[-1])} outside {clen}")
-        idx_out[k:k + m] = start + offs.astype(np.int64)
-        val_out[k:k + m] = np.asarray(cents, dtype=np.float32)[codes.astype(np.int64)]
-        k += m
-    return torch.from_numpy(idx_out[:k].copy()), torch.from_numpy(val_out[:k].copy())
+    n_full = n_chunks - 1
+    if n_full > 0 and not (1 <= m_full <= chunk):
+        raise ValueError(f"chunk 0: m={m_full} does not fit {chunk} coordinates")
+    last_clen = total - n_full * chunk
+    if not (1 <= m_last <= last_clen):
+        raise ValueError(f"chunk {n_full}: m={m_last} does not fit {last_clen} coordinates")
+    full_off_b = m_full * 2
+    full_code_b = (m_full + 3) // 4
+    full_stride = full_off_b + full_code_b + SPK2_LEVELS * 2
+    last_off_b = m_last * 2
+    last_code_b = (m_last + 3) // 4
+    last_stride = last_off_b + last_code_b + SPK2_LEVELS * 2
+    need_total = SPK2_HEADER_BYTES + n_full * full_stride + last_stride
+    return (chunk, n_chunks, total, m_full, m_last, n_full, last_clen,
+            full_off_b, full_code_b, full_stride, last_off_b, last_code_b, last_stride, need_total)
+
+
+def _decode_spk2_batch(mat_u8, m, clen, off_b, code_b, start_chunk=0):
+    """Vectorized decode & validation of ``B`` same-stride SPK2 chunks."""
+    n_rows = mat_u8.shape[0]
+    offs = np.ascontiguousarray(mat_u8[:, :off_b]).view("<u2").reshape(n_rows, m)
+    if m > 1 and not bool(np.all(offs[:, 1:] > offs[:, :-1])):
+        bad_row = int(np.flatnonzero(~np.all(offs[:, 1:] > offs[:, :-1], axis=1))[0])
+        raise ValueError(f"chunk {start_chunk + bad_row}: offsets are not ascending")
+    if m > 0:
+        max_off = int(offs[:, -1].max())
+        if max_off >= clen:
+            bad_row = int(np.flatnonzero(offs[:, -1] >= clen)[0])
+            raise ValueError(f"chunk {start_chunk + bad_row}: offset {int(offs[bad_row, -1])} outside {clen}")
+    codes = _unpack_2bit_2d(mat_u8[:, off_b:off_b + code_b], m)
+    cents = np.ascontiguousarray(mat_u8[:, off_b + code_b:]).view("<f2").reshape(n_rows, SPK2_LEVELS)
+    return offs, codes, cents
+
+
+def _parse_spk2(raw, model_size):
+    """Decode a chunk-wise-top-k / 2-bit block to (int64 indices, float32 values).
+
+    Refuses anything that does not add up: a geometry that cannot describe `model_size`
+    parameters, offsets that leave their chunk, a truncated tail. A decoder that guesses
+    would hand the aggregation a delta nobody computed.
+    """
+    (chunk, n_chunks, total, m_full, m_last, n_full, last_clen,
+     full_off_b, full_code_b, full_stride, last_off_b, last_code_b, last_stride,
+     need_total) = _parse_spk2_header(raw, model_size)
+    if len(raw) < need_total:
+        raise ValueError(f"short SPK2 block: {len(raw)} bytes, need {need_total}")
+    total_k = n_full * m_full + m_last
+    idx_out = np.empty(total_k, dtype=np.int64)
+    val_out = np.empty(total_k, dtype=np.float32)
+    out_pos = 0
+    if n_full > 0:
+        full_mat = np.frombuffer(
+            raw, dtype=np.uint8, count=n_full * full_stride, offset=SPK2_HEADER_BYTES
+        ).reshape(n_full, full_stride)
+        for c0 in range(0, n_full, _SPK2_DECODE_BATCH):
+            c1 = min(n_full, c0 + _SPK2_DECODE_BATCH)
+            n_rows = c1 - c0
+            offs, codes, cents_f16 = _decode_spk2_batch(
+                full_mat[c0:c1], m_full, chunk, full_off_b, full_code_b, start_chunk=c0)
+            starts = (np.arange(c0, c1, dtype=np.int64) * chunk)[:, None]
+            cnt = n_rows * m_full
+            idx_out[out_pos:out_pos + cnt] = (starts + offs.astype(np.int64)).ravel()
+            cents_f32 = cents_f16.astype(np.float32)
+            val_out[out_pos:out_pos + cnt] = np.take_along_axis(cents_f32, codes.astype(np.intp), axis=1).ravel()
+            out_pos += cnt
+    last_off = SPK2_HEADER_BYTES + n_full * full_stride
+    last_mat = np.frombuffer(
+        raw, dtype=np.uint8, count=last_stride, offset=last_off
+    ).reshape(1, last_stride)
+    offs, codes, cents_f16 = _decode_spk2_batch(
+        last_mat, m_last, last_clen, last_off_b, last_code_b, start_chunk=n_full)
+    idx_out[out_pos:out_pos + m_last] = n_full * chunk + offs[0].astype(np.int64)
+    val_out[out_pos:out_pos + m_last] = cents_f16[0].astype(np.float32)[codes[0].astype(np.intp)]
+    return torch.from_numpy(idx_out), torch.from_numpy(val_out)
+
+
+def sparse_norm_and_validate(path, df, model_size):
+    """Streaming L2 norm + structural/finiteness validation of a sparse delta block.
+
+    For SPK2 blocks this streams 512 chunks (~4.5 MB) at a time directly from disk without
+    loading the full block or materialising the 500+ MB ``(idx, vals)`` arrays, cutting peak
+    RAM by ~100x while enforcing the exact same validation invariants as ``_parse_spk2``.
+    Returns ``0.0`` on any structural, bounds, or non-finite value failure.
+    """
+    try:
+        with open(path, "rb") as f:
+            f.seek(df.base_offset)
+            hdr = f.read(SPK2_HEADER_BYTES)
+            if len(hdr) < SPARSE_HEADER_BYTES:
+                return 0.0
+            magic = hdr[:4]
+            if magic == SPK2_MAGIC:
+                (chunk, n_chunks, total, m_full, m_last, n_full, last_clen,
+                 full_off_b, full_code_b, full_stride, last_off_b, last_code_b, last_stride,
+                 need_total) = _parse_spk2_header(hdr, model_size)
+                if df.base_bytes < need_total:
+                    return 0.0
+                total_sq = 0.0
+                if n_full > 0:
+                    for c0 in range(0, n_full, _SPK2_DECODE_BATCH):
+                        n_rows = min(_SPK2_DECODE_BATCH, n_full - c0)
+                        raw = f.read(n_rows * full_stride)
+                        if len(raw) < n_rows * full_stride:
+                            return 0.0
+                        mat = np.frombuffer(raw, dtype=np.uint8).reshape(n_rows, full_stride)
+                        _offs, codes, cents_f16 = _decode_spk2_batch(
+                            mat, m_full, chunk, full_off_b, full_code_b, start_chunk=c0)
+                        cents_f64 = cents_f16.astype(np.float32).astype(np.float64)
+                        c_sq = cents_f64 * cents_f64
+                        for k in range(SPK2_LEVELS):
+                            cnt_k = (codes == k).sum(axis=1)
+                            used = cnt_k > 0
+                            if bool(used.any()):
+                                if not bool(np.isfinite(cents_f64[used, k]).all()):
+                                    return 0.0
+                                total_sq += float(np.dot(cnt_k[used].astype(np.float64), c_sq[used, k]))
+                raw_last = f.read(last_stride)
+                if len(raw_last) < last_stride:
+                    return 0.0
+                mat_last = np.frombuffer(raw_last, dtype=np.uint8).reshape(1, last_stride)
+                _offs, codes, cents_f16 = _decode_spk2_batch(
+                    mat_last, m_last, last_clen, last_off_b, last_code_b, start_chunk=n_full)
+                cents_f64 = cents_f16[0].astype(np.float32).astype(np.float64)
+                for k in range(SPK2_LEVELS):
+                    cnt_k = int((codes[0] == k).sum())
+                    if cnt_k > 0:
+                        if not math.isfinite(float(cents_f64[k])):
+                            return 0.0
+                        total_sq += cnt_k * float(cents_f64[k] * cents_f64[k])
+                return math.sqrt(max(0.0, total_sq))
+
+            if magic == SPARSE_MAGIC:
+                count, total = struct.unpack("<II", hdr[4:SPARSE_HEADER_BYTES])
+                need = SPARSE_HEADER_BYTES + count * 6
+                if total != model_size or count == 0 or df.base_bytes < need:
+                    return 0.0
+                f.seek(df.base_offset + SPARSE_HEADER_BYTES)
+                idx_raw = f.read(count * 4)
+                if len(idx_raw) < count * 4:
+                    return 0.0
+                idx_u32 = np.frombuffer(idx_raw, dtype="<u4")
+                if int(idx_u32.max()) >= model_size:
+                    return 0.0
+                is_canonical = (count <= 1) or bool(np.all(idx_u32[1:] > idx_u32[:-1]))
+                if is_canonical:
+                    total_sq = 0.0
+                    rem = count
+                    chunk_n = 4_194_304
+                    while rem > 0:
+                        take = min(chunk_n, rem)
+                        vraw = f.read(take * 2)
+                        if len(vraw) < take * 2:
+                            return 0.0
+                        v = torch.frombuffer(bytearray(vraw), dtype=torch.uint16).view(torch.bfloat16).float()
+                        if not bool(torch.isfinite(v).all()):
+                            return 0.0
+                        total_sq += float(torch.sum(v.double() ** 2).item())
+                        rem -= take
+                    return math.sqrt(max(0.0, total_sq))
+                # Rare non-canonical SPK1: sum duplicate indices before norm
+                vraw = f.read(count * 2)
+                if len(vraw) < count * 2:
+                    return 0.0
+                idx_t = torch.from_numpy(idx_u32.astype(np.int64))
+                vals_t = torch.frombuffer(bytearray(vraw), dtype=torch.uint16).view(torch.bfloat16).float()
+                if not bool(torch.isfinite(vals_t).all()):
+                    return 0.0
+                order = torch.argsort(idx_t)
+                i_s = idx_t[order]; v_s = vals_t[order]
+                first = torch.ones(count, dtype=torch.bool); first[1:] = i_s[1:] != i_s[:-1]
+                seg = torch.cumsum(first.to(torch.int64), 0) - 1
+                v_u = torch.zeros(int(first.sum().item()), dtype=torch.float32).index_add_(0, seg, v_s)
+                return math.sqrt(max(0.0, float(torch.sum(v_u.double() ** 2).item())))
+            return 0.0
+    except Exception:
+        return 0.0
+
+
+class _Spk2BandReader:
+    """Sequential band reader for an SPK2 delta: reads only the chunks overlapping ``[b0, b1)``."""
+
+    def __init__(self, f, df, hdr):
+        (self.chunk, self.n_chunks, self.total, self.m_full, self.m_last,
+         self.n_full, self.last_clen, self.full_off_b, self.full_code_b, self.full_stride,
+         self.last_off_b, self.last_code_b, self.last_stride, need_total) = _parse_spk2_header(hdr, df.model_size)
+        if df.base_bytes < need_total:
+            raise ValueError(f"short SPK2 block: {df.base_bytes} < {need_total}")
+        self._f = f
+        self.data_off = df.base_offset + SPK2_HEADER_BYTES
+
+    def accumulate_band(self, b0, b1, acc, scale):
+        if scale == 0.0:
+            return
+        end = min(b1, self.total)
+        if b0 >= end:
+            return
+        c0 = b0 // self.chunk
+        c1 = (end - 1) // self.chunk
+        f_scale = np.float32(scale)
+        f_end = min(c1, self.n_full - 1)
+        if c0 <= f_end:
+            n_take = f_end - c0 + 1
+            self._f.seek(self.data_off + c0 * self.full_stride)
+            raw = self._f.read(n_take * self.full_stride)
+            if len(raw) < n_take * self.full_stride:
+                raise ValueError("short SPK2 band read")
+            mat = np.frombuffer(raw, dtype=np.uint8).reshape(n_take, self.full_stride)
+            offs, codes, cents_f16 = _decode_spk2_batch(
+                mat, self.m_full, self.chunk, self.full_off_b, self.full_code_b, start_chunk=c0)
+            cents_s = cents_f16.astype(np.float32) * f_scale
+            vals = np.take_along_axis(cents_s, codes.astype(np.intp), axis=1).ravel()
+            starts = (np.arange(c0, f_end + 1, dtype=np.int64) * self.chunk)[:, None]
+            idx = (starts + offs.astype(np.int64)).ravel()
+            if c0 * self.chunk >= b0 and (f_end + 1) * self.chunk <= end:
+                acc.index_add_(0, torch.from_numpy(idx - b0), torch.from_numpy(vals))
+            else:
+                mask = (idx >= b0) & (idx < end)
+                if bool(mask.any()):
+                    acc.index_add_(0, torch.from_numpy(idx[mask] - b0), torch.from_numpy(vals[mask]))
+        if c1 == self.n_chunks - 1:
+            self._f.seek(self.data_off + self.n_full * self.full_stride)
+            raw_last = self._f.read(self.last_stride)
+            if len(raw_last) < self.last_stride:
+                raise ValueError("short SPK2 last chunk read")
+            mat_last = np.frombuffer(raw_last, dtype=np.uint8).reshape(1, self.last_stride)
+            offs, codes, cents_f16 = _decode_spk2_batch(
+                mat_last, self.m_last, self.last_clen, self.last_off_b, self.last_code_b, start_chunk=self.n_full)
+            cents_s = cents_f16[0].astype(np.float32) * f_scale
+            vals = cents_s[codes[0].astype(np.intp)]
+            idx = self.n_full * self.chunk + offs[0].astype(np.int64)
+            if self.n_full * self.chunk >= b0 and self.total <= end:
+                acc.index_add_(0, torch.from_numpy(idx - b0), torch.from_numpy(vals))
+            else:
+                mask = (idx >= b0) & (idx < end)
+                if bool(mask.any()):
+                    acc.index_add_(0, torch.from_numpy(idx[mask] - b0), torch.from_numpy(vals[mask]))
+
+    def close(self):
+        if self._f is not None:
+            try: self._f.close()
+            finally: self._f = None
+
+
+class _Spk1BandReader:
+    """Sequential band reader for an SPK1 delta."""
+
+    def __init__(self, f, df, hdr):
+        count, total = struct.unpack("<II", hdr[4:SPARSE_HEADER_BYTES])
+        need = SPARSE_HEADER_BYTES + count * 6
+        if total != df.model_size:
+            raise ValueError(f"sparse block covers {total} params, expected {df.model_size}")
+        if df.base_bytes < need:
+            raise ValueError(f"short sparse block: {df.base_bytes} < {need}")
+        self._f = f
+        self.count = count
+        self.total = total
+        self.val_off = df.base_offset + SPARSE_HEADER_BYTES + count * 4
+        f.seek(df.base_offset + SPARSE_HEADER_BYTES)
+        idx_raw = f.read(count * 4)
+        if len(idx_raw) < count * 4:
+            raise ValueError("short SPK1 index block")
+        self.idx_u32 = np.frombuffer(idx_raw, dtype="<u4").copy()
+        self.is_sorted = (count <= 1) or bool(np.all(self.idx_u32[1:] >= self.idx_u32[:-1]))
+        self._unsorted_vals = None
+        if not self.is_sorted and count > 0:
+            vraw = f.read(count * 2)
+            if len(vraw) < count * 2:
+                raise ValueError("short SPK1 value block")
+            self._unsorted_vals = torch.frombuffer(bytearray(vraw), dtype=torch.uint16).view(torch.bfloat16).float()
+
+    def accumulate_band(self, b0, b1, acc, scale):
+        if scale == 0.0 or self.count == 0:
+            return
+        end = min(b1, self.total)
+        if b0 >= end:
+            return
+        if self.is_sorted:
+            lo = int(np.searchsorted(self.idx_u32, b0, side="left"))
+            hi = int(np.searchsorted(self.idx_u32, end, side="left"))
+            if hi <= lo:
+                return
+            self._f.seek(self.val_off + lo * 2)
+            vraw = self._f.read((hi - lo) * 2)
+            if len(vraw) < (hi - lo) * 2:
+                raise ValueError("short SPK1 band read")
+            vals = torch.frombuffer(bytearray(vraw), dtype=torch.uint16).view(torch.bfloat16).float()
+            vals.mul_(float(scale))
+            local = torch.from_numpy((self.idx_u32[lo:hi].astype(np.int64) - b0))
+            acc.index_add_(0, local, vals)
+        else:
+            mask = (self.idx_u32 >= b0) & (self.idx_u32 < end)
+            if bool(mask.any()):
+                local = torch.from_numpy(self.idx_u32[mask].astype(np.int64) - b0)
+                vals = self._unsorted_vals[torch.from_numpy(mask)] * float(scale)
+                acc.index_add_(0, local, vals)
+
+    def close(self):
+        self._unsorted_vals = None
+        if self._f is not None:
+            try: self._f.close()
+            finally: self._f = None
+
+
+class _DenseBandReader:
+    """Sequential band reader for a dense bf16 base delta."""
+
+    def __init__(self, f, df):
+        self._f = f
+        self.base_offset = df.base_offset
+        self.total = df.model_size
+
+    def accumulate_band(self, b0, b1, acc, scale):
+        if scale == 0.0:
+            return
+        end = min(b1, self.total)
+        cnt = end - b0
+        if cnt <= 0:
+            return
+        self._f.seek(self.base_offset + b0 * 2)
+        raw = self._f.read(cnt * 2)
+        if len(raw) < cnt * 2:
+            raise ValueError("short dense base delta")
+        arr = torch.frombuffer(bytearray(raw), dtype=torch.uint16).view(torch.bfloat16).float()
+        acc[:cnt].add_(arr, alpha=float(scale))
+
+    def close(self):
+        if self._f is not None:
+            try: self._f.close()
+            finally: self._f = None
+
+
+def open_base_delta_band_reader(df):
+    """Open a streaming sequential band reader for a validated dense, SPK1, or SPK2 delta."""
+    f = open(df.path, "rb")
+    try:
+        if getattr(df, "base_codec", "dense") == "sparse":
+            f.seek(df.base_offset)
+            hdr = f.read(SPK2_HEADER_BYTES)
+            if len(hdr) >= 4 and hdr[:4] == SPK2_MAGIC:
+                return _Spk2BandReader(f, df, hdr)
+            if len(hdr) >= SPARSE_HEADER_BYTES and hdr[:4] == SPARSE_MAGIC:
+                return _Spk1BandReader(f, df, hdr)
+            raise ValueError(f"not a sparse block: {hdr[:4]!r}")
+        return _DenseBandReader(f, df)
+    except Exception:
+        try: f.close()
+        except Exception: pass
+        raise
 
 
 def _read_block(df):

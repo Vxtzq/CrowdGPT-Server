@@ -105,17 +105,24 @@ class SchedulingService:
                       target_optimizer: Optional[str] = None,
                       target_steps: Optional[int] = None,
                       target_lr: Optional[float] = None,
-                      target_warmup_steps: Optional[int] = None) -> None:
+                      target_warmup_steps: Optional[int] = None,
+                      base_step: Optional[int] = None) -> None:
         now = time.time()
         with self.store.transaction() as conn:
             conn.execute(
                 "UPDATE pools SET status='training', activated_at=?, last_activity=?, "
                 "chunk_idx=?, task_id=?, target_seed=?, target_autocast=?, "
                 "target_optimizer=?, target_steps=?, target_lr=?, target_warmup_steps=?, "
-                "updated_at=? WHERE pool_id=?",
+                "base_step=?, updated_at=? WHERE pool_id=?",
                 (now, now, chunk_idx, task_id, target_seed, target_autocast,
-                 target_optimizer, target_steps, target_lr, target_warmup_steps, now, pool_id),
+                 target_optimizer, target_steps, target_lr, target_warmup_steps, base_step, now,
+                 pool_id),
             )
+
+    def set_pool_weight_step(self, pool_id: str, weight_step: int) -> None:
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE pools SET weight_step=?, updated_at=? WHERE pool_id=?",
+                         (int(weight_step), time.time(), pool_id))
 
     def set_pool_status(self, pool_id: str, status: str, *, power: Optional[bool] = None) -> None:
         with self.store.transaction() as conn:
@@ -131,6 +138,28 @@ class SchedulingService:
         with self.store.transaction() as conn:
             conn.execute("DELETE FROM pool_members WHERE pool_id=?", (pool_id,))
             conn.execute("DELETE FROM pools WHERE pool_id=?", (pool_id,))
+
+    # ---- online aggregation queue ---------------------------------------
+    def enqueue_aggregation(self, entry: dict) -> int:
+        with self.store.transaction() as conn:
+            cur = conn.execute("INSERT INTO agg_queue(entry,created_at) VALUES(?,?)",
+                               (json.dumps(entry), time.time()))
+            return int(cur.lastrowid)
+
+    def start_aggregation(self, queue_ids: Iterable[int]) -> None:
+        with self.store.transaction() as conn:
+            conn.executemany("UPDATE agg_queue SET state='applying' WHERE queue_id=?",
+                             [(int(q),) for q in queue_ids])
+
+    def finish_aggregation(self, queue_ids: Iterable[int]) -> None:
+        with self.store.transaction() as conn:
+            conn.executemany("DELETE FROM agg_queue WHERE queue_id=?",
+                             [(int(q),) for q in queue_ids])
+
+    def load_aggregation_queue(self, state: str = "queued") -> list[dict]:
+        rows = self.store.query("SELECT queue_id,entry FROM agg_queue WHERE state=? ORDER BY queue_id",
+                                (state,))
+        return [{**json.loads(r["entry"]), "queue_id": r["queue_id"]} for r in rows]
 
     def get_pool(self, pool_id: str) -> Optional[PoolView]:
         row = self.store.query_one("SELECT * FROM pools WHERE pool_id=?", (pool_id,))
@@ -184,6 +213,7 @@ class SchedulingService:
             target_optimizer=row["target_optimizer"], target_steps=row["target_steps"],
             target_lr=row["target_lr"],
             target_warmup_steps=row["target_warmup_steps"],
+            base_step=row["base_step"], weight_step=row["weight_step"],
             power=bool(row["power"]),
             deltas={s["client_key"]: s["delta_path"] for s in submissions},
         )

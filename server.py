@@ -160,6 +160,12 @@ def read_exact(file_obj, num_bytes):
 from krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
                           read_engram_tail, open_delta, streaming_pairwise_sq_l2,
                           Unmeasurable, _parse_sparse as _parse_sparse_block)
+try:
+    from krum_stream import (sparse_norm_and_validate as _sparse_norm_and_validate,
+                             open_base_delta_band_reader as _open_base_delta_band_reader)
+except ImportError:
+    _sparse_norm_and_validate = None
+    _open_base_delta_band_reader = None
 from anchor_step import (anchor_state as _anchor_state, resolve_every as _resolve_anchor_every,
                          should_anchor as _should_anchor)
 from outer_step import nesterov_update as _outer_nesterov_update, resolve_momentum as _resolve_outer_momentum, \
@@ -277,6 +283,9 @@ print(f"🌐 Listening on: 0.0.0.0:{PORT}")
 print("=" * 60)
 
 HF_TOKEN = ""
+# A token written above wins. Left empty, HF_TOKEN from the environment is used
+# (README, docker-compose.yml).
+HF_TOKEN = HF_TOKEN or os.getenv("HF_TOKEN", "")
 HF_REPO_ID = "Vxtzq/Crowd-v1.6"
 DATASET_REPO_ID = "Vxtzq/CrowdGPT"
 HF_UPLOAD_INTERVAL_HOURS = 2
@@ -284,6 +293,9 @@ HF_ENABLED = HF_AVAILABLE and bool(HF_TOKEN)
 # The literal is the source of truth: an unset CROWDGPT_ADMIN_SECRET used to resolve this to
 # "" through `os.getenv(...) or ADMIN_SECRET`, and every /admin call answered 403.
 ADMIN_SECRET = ""
+# So the environment is only read when the literal is empty: a secret written above always
+# wins, and the Docker and systemd deploys (CROWDGPT_ADMIN_SECRET) still get a panel.
+ADMIN_SECRET = ADMIN_SECRET or os.getenv("CROWDGPT_ADMIN_SECRET", "")
 os.environ.setdefault("CROWDGPT_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
 HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
 
@@ -303,9 +315,15 @@ CROWDGPT_AGG_MODE = "online"
 # With carry = -lr*beta^2, decay = beta, weight = lr*(1+beta), that matches PyTorch
 # SGD(lr, momentum=beta, nesterov=True) exactly.  Note: server.py and outer_step.py must be
 # deployed together (an outdated outer_step.py without `decay` previously raised KeyError).
-# 0.7 (~2.7x steady-state Nesterov gain, ~140M-token horizon at 50M/step) avoids the valley-wall
-# oscillation and logit-std inflation observed with 0.9 (~6.7x gain, ~475M horizon) on steps 379..598.
-CROWDGPT_OUTER_MOMENTUM = 0.7
+# 0.5 (~2.0x steady-state gain, lr_eff=1.40 at lr=0.7) delivers ~2x faster progress than 0.0
+# while avoiding delayed-gradient valley-wall overshoot when online pools arrive with HF lag.
+CROWDGPT_OUTER_MOMENTUM = 0.5
+# Keep outer_momentum.f32 warm in Linux page cache (~1.56 GiB trunk) while available RAM stays
+# above this threshold. Evicting + synchronously flushing 1.56 GiB on every single online step
+# throttled VPS disk IOPS to ~15 MB/s (~199 s/step). Set higher (e.g. 99) to force eviction.
+
+# Max queued online pools coalesced into a single apply_round_aggregation() call when busy.
+
 
 # Decoupled outer momentum for the leading tied embedding table (`wte`, first vocabSize*dim
 # params). With a 151k multilingual vocab, wte receives dense coherent softmax drift and ate
@@ -1284,6 +1302,59 @@ def _apply_engram_tails_streaming(delta_specs, dim: int, num_buckets: int, row_l
         del idx_parts
         log.info(f"🧠 Updating {len(union_idx)} engram buckets")
         eng_2d = target_engram.view(num_buckets, dim)
+        # Fast single-pass sequential path: client engram tails are ordered by row update
+        # magnitude (not bucket index), so the banded path below re-reads every unsorted
+        # delta tail once per 8,192-bucket band (~25x disk I/O amplification). Whenever
+        # ftw <= 0 or every source alone satisfies weight >= ftw (all 1-5 peer pools at the
+        # default ftw=0.2), trust[b] == 1.0 identically for every bucket with >=1 finite row,
+        # so each file can be streamed once sequentially in bounded _ENGRAM_IO_ROWS chunks.
+        if ftw <= 0.0 or all(w >= ftw for _, _, _, w, _ in sources):
+            row_bytes = dim * 2
+            for f, val_off, eng_idx, _weight, eff in sources:
+                scale = float(lr) * float(eff)
+                if scale == 0.0:
+                    continue
+                n_rows = int(eng_idx.size)
+                f.seek(val_off)
+                for r0 in range(0, n_rows, _ENGRAM_IO_ROWS):
+                    take = min(_ENGRAM_IO_ROWS, n_rows - r0)
+                    raw = f.read(take * row_bytes)
+                    if len(raw) < take * row_bytes:
+                        break
+                    sub_idx = eng_idx[r0:r0 + take]
+                    in_bounds = sub_idx < num_buckets
+                    if not bool(in_bounds.any()):
+                        continue
+                    vals = torch.frombuffer(bytearray(raw), dtype=torch.uint16).view(torch.bfloat16).reshape(take, dim).float()
+                    del raw
+                    if not bool(in_bounds.all()):
+                        vals = vals[torch.from_numpy(in_bounds)]
+                        sub_idx = sub_idx[in_bounds]
+                    if row_lim is not None:
+                        rn = vals.norm(dim=1)
+                        ok = torch.isfinite(rn)
+                        if not bool(ok.all()):
+                            ok_np = ok.numpy()
+                            vals = vals[ok]
+                            rn = rn[ok]
+                            sub_idx = sub_idx[ok_np]
+                        if vals.numel() == 0:
+                            continue
+                        rscale = torch.clamp(row_lim / rn.clamp_min(1e-12), max=1.0)
+                        vals.mul_(rscale.unsqueeze(1))
+                        del rn, rscale
+                    else:
+                        ok = torch.isfinite(vals).all(dim=1)
+                        if not bool(ok.all()):
+                            vals = vals[ok]
+                            sub_idx = sub_idx[ok.numpy()]
+                        if vals.numel() == 0:
+                            continue
+                    if scale != 1.0:
+                        vals.mul_(scale)
+                    eng_2d.index_add_(0, torch.from_numpy(sub_idx.astype(np.int64)), vals)
+                    del vals
+            return int(len(union_idx))
         for b0 in range(0, len(union_idx), _ENGRAM_BAND_BUCKETS):
             band = union_idx[b0:b0 + _ENGRAM_BAND_BUCKETS]
             vs = torch.zeros((len(band), dim), dtype=torch.float32)
@@ -1476,10 +1547,15 @@ def _persist_pool_activated(pool: dict):
             target_seed=pool.get("target_seed"), target_autocast=pool.get("target_autocast"),
             target_optimizer=pool.get("target_optimizer"), target_steps=pool.get("target_steps"),
             target_lr=pool.get("target_lr"),
-            target_warmup_steps=pool.get("target_warmup_steps"))
+            target_warmup_steps=pool.get("target_warmup_steps"), base_step=pool.get("base_step"))
         if pool.get("power"): ORCH.scheduling.set_pool_status(pool["pool_id"], pool["status"], power=True)
     except Exception as e:
         log.warning(f"⚠️ pool activation persist failed: {e}")
+
+def _persist_pool_weight_step(pool: dict):
+    if ORCH is None: return
+    try: ORCH.scheduling.set_pool_weight_step(pool["pool_id"], pool["weight_step"])
+    except Exception as e: log.warning(f"⚠️ pool weight step persist failed: {e}")
 
 def _persist_pool_status(pool: dict, status: Optional[str] = None):
     if ORCH is None: return
@@ -1492,6 +1568,55 @@ def _persist_pool_removed(pool_id: str):
     if ORCH is None: return
     try: ORCH.scheduling.remove_pool(pool_id)
     except Exception as e: log.warning(f"⚠️ pool removal persist failed: {e}")
+
+def _persist_agg_queued(entry: dict) -> None:
+    """Record a pool waiting for its online aggregation, so a restart does not lose it."""
+    if ORCH is None: return
+    try: entry["queue_id"] = ORCH.scheduling.enqueue_aggregation(entry)
+    except Exception as e: log.warning(f"⚠️ aggregation queue persist failed: {e}")
+
+def _persist_agg_started(batch: List[dict]) -> None:
+    if ORCH is None: return
+    try: ORCH.scheduling.start_aggregation([e["queue_id"] for e in batch if "queue_id" in e])
+    except Exception as e: log.warning(f"⚠️ aggregation start persist failed: {e}")
+
+def _persist_agg_finished(batch: List[dict]) -> None:
+    if ORCH is None: return
+    try: ORCH.scheduling.finish_aggregation([e["queue_id"] for e in batch if "queue_id" in e])
+    except Exception as e: log.warning(f"⚠️ aggregation finish persist failed: {e}")
+
+def _restore_agg_queue() -> int:
+    """Put the pools that were waiting for an online aggregation back in the queue.
+
+    A batch that was running is not repeated: emergency_save() writes the resident weights without
+    waiting for it, so the checkpoint may already hold part of it, and a batch that got the process
+    killed would do it again on every boot.
+    """
+    if ORCH is None: return 0
+    try:
+        interrupted = ORCH.scheduling.load_aggregation_queue("applying")
+        ready, dropped = [], []
+        for entry in ORCH.scheduling.load_aggregation_queue("queued"):
+            # A base step ahead of the model means the run was reset or an older checkpoint loaded.
+            usable = ((entry.get("weight_step") or 0) <= global_step
+                      and all(os.path.exists(path) for path, _w in entry["deltas"]))
+            (ready if usable else dropped).append(entry)
+        _persist_agg_finished(interrupted + dropped)
+        with pool_lock:
+            _protect_agg_deltas(ready)
+            _online_agg_queue.extend(ready)
+        if ready or interrupted or dropped:
+            log.info(f"🗄️ Aggregation queue: {len(ready)} pool(s) restored, {len(interrupted)} lost in "
+                     f"an interrupted batch, {len(dropped)} dropped (delta missing or other weights)")
+        return len(ready)
+    except Exception as e:
+        log.error(f"❌ Aggregation queue restore failed: {e}")
+        return 0
+
+def _clear_pending_deltas() -> None:
+    """Delete the stored deltas of a round that was not restored, except the queued ones."""
+    for f in DELTA_TEMP_DIR.glob("*.bin"):
+        if str(f) not in _inflight_agg_deltas: f.unlink()
 
 def _ticket_key(client_key: str, task_id: str) -> str:
     return f"{client_key}|{task_id}"
@@ -1661,9 +1786,12 @@ def _restore_orchestrator_state() -> bool:
         if rnd is None:
             return False
         # Rounds that end without an update advance the round number but not the
-        # step, so compare the step the round was opened at, not round == step + 1.
-        if rnd.state != "open" or rnd.global_step != global_step:
-            log.info(f"🗄️ Not restoring round {rnd.round} (state={rnd.state}, globalStep={global_step})")
+        # step, so compare the step saved with the round, not round == step + 1. Online mode
+        # advances the step with every batch of pools and the round stays open, so the saved step
+        # is usually behind. Ahead means the run was reset or an older checkpoint was put back.
+        if rnd.state != "open" or rnd.global_step > global_step:
+            log.info(f"🗄️ Not restoring round {rnd.round} (state={rnd.state}, "
+                     f"savedStep={rnd.global_step}, globalStep={global_step})")
             return False
         pools_view = ORCH.scheduling.load_pools(round_no=rnd.round,
                                                 statuses=("forming", "training"))
@@ -1687,12 +1815,17 @@ def _restore_orchestrator_state() -> bool:
                     "target_optimizer": pv.target_optimizer, "target_steps": pv.target_steps,
                     "target_lr": _restored_lr,
                     "target_warmup_steps": _restored_warmup,
+                    "base_step": pv.base_step, "weight_step": pv.weight_step,
                     "round": pv.round, "deltas": dict(by_pool.get(pv.pool_id, {})),
                     "power": pv.power,
                 }
                 if pv.activated_at: p["activated_at"] = pv.activated_at
                 pools[pv.pool_id] = p
-                for c in pv.clients: client_pool_map[c] = pv.pool_id
+                for c in pv.clients:
+                    # Nobody could poll while the server was down. Count the silence from now, or
+                    # the first cleanup pass evicts every member.
+                    active_clients[c] = time.time()
+                    if c not in p["deltas"]: client_pool_map[c] = pv.pool_id
                 if pv.task_id:
                     db["tasks"][pv.task_id] = {
                         "poolId": pv.pool_id, "shardId": pv.pool_id,
@@ -1706,6 +1839,7 @@ def _restore_orchestrator_state() -> bool:
                         "targetOptimizer": pv.target_optimizer or CROSS_CHECK["TARGET_OPTIMIZER"],
                         "targetLr": _restored_lr,
                         "targetWarmupSteps": _restored_warmup,
+                        "baseStep": pv.base_step,
                     }
         with shard_lock:
             task_tickets.clear()
@@ -1756,6 +1890,12 @@ def _env_int(name, default):
 def _env_float(name, default):
     try: return float(os.getenv(name, str(default)))
     except Exception: return default
+ONLINE_AGG_MAX_BATCH = max(1, _env_int("CROWDGPT_ONLINE_AGG_MAX_BATCH", 8))
+OUTER_MEMMAP_EVICT_BELOW_GB = _env_float("CROWDGPT_OUTER_EVICT_BELOW_GB", 3.5)
+# Smooth async staleness damping for online pools: scale = 1 / (1 + lag_steps / half_steps).
+# At 32, a fresh pool (lag 0..4) keeps 89-100% weight while a severely stale pool (lag 64..107)
+# is damped to 23-33% so stale gradients cannot compound into runaway overshoot. Set 0 to disable.
+STALE_DAMP_HALF_STEPS = _env_float("CROWDGPT_STALE_DAMP_HALF_STEPS", 32.0)
 # FL_CONFIG is built before _env_float exists; apply the env overrides here.
 FL_CONFIG["MAX_DELTA_APPLY_NORM"] = _env_float("CROWDGPT_MAX_DELTA_APPLY_NORM",
                                                FL_CONFIG["MAX_DELTA_APPLY_NORM"])
@@ -1809,9 +1949,8 @@ HARDEN = {
     "PUBLIC_URL": os.getenv("CROWDGPT_PUBLIC_URL", "https://server.crowdgpt.net").rstrip("/"),
 }
 if HARDEN["LOSS_CHECK_MODE"] not in ("off", "log", "enforce"): HARDEN["LOSS_CHECK_MODE"] = "off"
-# Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: the file is the configuration.
-# `os.getenv(X) or ADMIN_SECRET` resolves to "" when X is unset, which silently disabled
-# the admin panel on every deploy that did not export it.
+# Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: ADMIN_SECRET is resolved once,
+# next to its literal, and a literal that is filled in is never replaced by the environment.
 
 def _admin_ok(secret: str) -> bool:
     return bool(secret) and secrets.compare_digest(str(secret).encode(), str(ADMIN_SECRET).encode())
@@ -2085,6 +2224,9 @@ _apply_lock = threading.Lock()
 # `apply_round_aggregation()`. Protected by `pool_lock` so `_cleanup_tick()` (every 60s)
 # cannot unlink >30-min-old Peer-1 delta files while an online pool waits behind `_apply_lock`.
 _inflight_agg_deltas: Dict[str, int] = {}
+# Coalescing queue for online pools waiting behind `_apply_lock` (protected by `pool_lock`).
+# Drained in bounded batches of ONLINE_AGG_MAX_BATCH so bursts never build multi-hour backlogs.
+_online_agg_queue: List[dict] = []
 
 
 def _protect_agg_deltas(entries) -> None:
@@ -2258,10 +2400,11 @@ def _infer_compute_cap(gpu_name: str, backend: str) -> str:
     if not g: return ""
     if any(x in g for x in ("gb10","dgx spark")):                          return "sm_121"
     if any(x in g for x in ("gb200","b100","b200","grace blackwell")):     return "sm_100"
+    if "rtx pro" in g and "blackwell" in g:                                 return "sm_120"
     if any(x in g for x in ("5090","5080","5070","5060","5050","rtx 50")): return "sm_120"
     if any(x in g for x in ("h100","h200","gh200","hopper")):              return "sm_90"
     if any(x in g for x in ("4090","4080","4070","4060","4050","rtx 40",
-                            "l4 ","l40","rtx 6000 ada")):                  return "sm_89"
+                            "l4 ","l40","rtx 6000 ada")) or g.endswith(" l4"): return "sm_89"
     if "a100" in g:                                                         return "sm_80"
     if any(x in g for x in ("3090","3080","3070","3060","3050","rtx 30",
                             "a6000","a5000","a4000","a10g","a10","a30","a40")): return "sm_86"
@@ -3090,9 +3233,10 @@ def _gpu_arch_class(gpu_name: str) -> str:
     g = (gpu_name or "").lower().strip()
     if not g: return "unknown"
     if any(x in g for x in ("gb10","gb200","b100","b200","dgx spark","grace blackwell")): return "blackwell_dc"
+    if "rtx pro" in g and "blackwell" in g: return "blackwell_rtx"   # RTX PRO 4000-6000 Blackwell, sm_120
     if any(x in g for x in ("5090","5080","5070","5060","5050","rtx 50")): return "blackwell_rtx"
     if any(x in g for x in ("h100","h200","gh200","hopper")): return "hopper"
-    if any(x in g for x in ("4090","4080","4070","4060","4050","rtx 40","l4 ","l40","rtx 6000 ada")): return "ada"
+    if any(x in g for x in ("4090","4080","4070","4060","4050","rtx 40","l4 ","l40","rtx 6000 ada")) or g.endswith(" l4"): return "ada"
     if any(x in g for x in ("3090","3080","3070","3060","3050","rtx 30","a100","a6000","a5000","a4000","a10g","a10","a30","a40")): return "ampere"
     if any(x in g for x in ("2080","2070","2060","rtx 20","t4","titan rtx","quadro rtx")): return "turing"
     if any(x in g for x in ("1080","1070","1060","1050","titan x","titan v")): return "pascal"
@@ -3105,6 +3249,9 @@ def _gpu_card_class(gpu_name: str) -> str:
     g = (gpu_name or "").lower().strip()
     if not g: return "unknown"
     if any(x in g for x in ("gb10","dgx spark","grace blackwell")): return "gb10"
+    if "rtx pro" in g:   # RTX PRO Blackwell: 6000, 5000, 4500, 4000, 2000
+        for x in ("6000", "5000", "4500", "4000", "2000"):
+            if f"rtx pro {x}" in g: return f"rtx pro {x}"
     for x in ("5090","5080","5070","5060","5050","h100","h200","gh200",
               "4090","4080","4070","4060","4050","3090","3080","3070","3060","3050",
               "2080","2070","2060","1660","1650","1080","1070","1060","1050"):
@@ -3800,6 +3947,11 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
         _reported_step = int(_base_step)
     else:
         _reported_step = int(global_step)
+    # Record the actual weight step handed to pool members (may be older than pool['base_step']
+    # when served from HF) so online staleness damping sees the true gradient delay.
+    _prev_ws = pool.get("weight_step")
+    pool["weight_step"] = min(int(_prev_ws), _reported_step) if _prev_ws is not None else _reported_step
+    if pool["weight_step"] != _prev_ws: _persist_pool_weight_step(pool)
     metadata = {
         "taskId": pool["task_id"], "globalStep": _reported_step,
         "currentRound": round_state["current_round"],
@@ -4427,6 +4579,32 @@ def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int) -
     except Exception: pass
 
 
+def _drain_online_agg_queue() -> None:
+    """Apply the queued online pools in bounded batches (<= ONLINE_AGG_MAX_BATCH).
+
+    Pools that finished while _apply_lock was busy are coalesced instead of running N serial
+    single-pool aggregations back-to-back.
+    """
+    with _apply_lock:
+        while True:
+            with pool_lock:
+                if not _online_agg_queue:
+                    break
+                batch = _online_agg_queue[:ONLINE_AGG_MAX_BATCH]
+                del _online_agg_queue[:ONLINE_AGG_MAX_BATCH]
+            _persist_agg_started(batch)
+            try:
+                _wait_no_serving()
+                apply_round_aggregation(batch)
+            finally:
+                _persist_agg_finished(batch)
+                with pool_lock:
+                    _release_agg_deltas(batch)
+
+def _drain_restored_agg_queue() -> None:
+    try: _drain_online_agg_queue()
+    except Exception as e: log.exception(f"❌ Aggregation of restored pools failed: {e}")
+
 def _complete_pool_sync(pool: dict):
     pool_id = pool["pool_id"]
     out_entry = None
@@ -4457,12 +4635,13 @@ def _complete_pool_sync(pool: dict):
                 if isinstance(_sig, (tuple, list)) and len(_sig) > 1 and _sig[1]
                 else CROSS_CHECK["TARGET_BATCH_SIZE"]
             )
+            _pool_weight_step = pool.get("weight_step") if pool.get("weight_step") is not None else pool.get("base_step")
             if power_solo:
                 if online:
                     out_entry = {"pool_id": POWER_POOL_ID, "chunk_idx": pool.get("chunk_idx"),
                                  "deltas": [(p, POWER["SOLO_WEIGHT"]) for p, _w in survivors],
                                  "target_steps": pool.get("target_steps"),
-                                 "target_bs": _pool_bs, **stats}
+                                 "target_bs": _pool_bs, "weight_step": _pool_weight_step, **stats}
                 else:
                     _merge_power_solo(pool, survivors)
             elif survivors:
@@ -4470,7 +4649,7 @@ def _complete_pool_sync(pool: dict):
                     out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
                                  "deltas": survivors,
                                  "target_steps": pool.get("target_steps"),
-                                 "target_bs": _pool_bs, **stats}
+                                 "target_bs": _pool_bs, "weight_step": _pool_weight_step, **stats}
                 elif len(survivors) > 1:
                     if merged:
                         out_entry = {"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
@@ -4497,20 +4676,13 @@ def _complete_pool_sync(pool: dict):
                                  "target_bs": _pool_bs, **stats}
             if out_entry is not None and online:
                 _protect_agg_deltas([out_entry])
+                _persist_agg_queued(out_entry)
+                _online_agg_queue.append(out_entry)
             pools.pop(pool_id, None)
             _persist_pool_removed(pool_id)
         if out_entry is not None:
             if online:
-                # One update for this pool, now, instead of waiting for the round to end.
-                # _apply_lock serialises the whole call: the norm sanity check reads pre and post
-                # in two separate locked blocks and would otherwise straddle another aggregation.
-                try:
-                    with _apply_lock:
-                        _wait_no_serving()
-                        apply_round_aggregation([out_entry])
-                finally:
-                    with pool_lock:
-                        _release_agg_deltas([out_entry])
+                _drain_online_agg_queue()
             else:
                 with pool_lock:
                     ready_pools.append(out_entry)
@@ -4861,9 +5033,34 @@ HF_STALE_STEPS = max(0, _env_int("CROWDGPT_HF_STALE_STEPS", 128))
 # by default (0 = every upload, <0 = never).
 HF_FP32_UPLOAD_HOURS = _env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)
 WEIGHT_EMA_UPLOAD_HOURS = _env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)
+# Periodic lightweight bf16 HF sync in online mode so clients never train 60-107 steps behind
+# live weights between 3h round boundaries. Cooldown (default 25 min) caps commit rate.
+HF_UPLOAD_MAX_STEPS = max(0, _env_int("CROWDGPT_HF_UPLOAD_STEPS", 20))
+HF_UPLOAD_MIN_INTERVAL_S = max(60.0, _env_float("CROWDGPT_HF_UPLOAD_MIN_MINUTES", 25.0) * 60.0)
+_last_periodic_hf_attempt = 0.0
 BLOCK_COORDINATOR_WEIGHT_STREAMS = os.getenv("CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS", "0") == "1"
 _HF_UPLOAD_TIMESTAMPS = {"fp32": 0.0, "ema": 0.0}
 _TASK_FLOW = {"streams": 0, "metadata_only": 0}
+
+
+def _should_periodic_hf_upload(now_ts: Optional[float] = None) -> bool:
+    """Return True when online steps have drifted far enough behind HF to push a bf16 update."""
+    if not HF_ENABLED or round_state.get("is_aggregating") or hf_upload_lock.locked():
+        return False
+    if int(global_step) <= 0:
+        return False
+    steps_behind = int(global_step) - int(hf_revision_global_step)
+    if steps_behind <= 0:
+        return False
+    now = time.time() if now_ts is None else float(now_ts)
+    if _last_periodic_hf_attempt > 0.0 and (now - _last_periodic_hf_attempt) < 300.0:
+        return False
+    since_s = max(0.0, now - float(last_hf_upload_time))
+    if HF_UPLOAD_MAX_STEPS > 0 and steps_behind >= HF_UPLOAD_MAX_STEPS and since_s >= HF_UPLOAD_MIN_INTERVAL_S:
+        return True
+    if HF_UPLOAD_INTERVAL_HOURS > 0 and since_s >= float(HF_UPLOAD_INTERVAL_HOURS) * 3600.0:
+        return True
+    return False
 
 
 def _hf_metadata_from_entry(entry: dict) -> Optional[dict]:
@@ -5089,6 +5286,7 @@ def upload_to_huggingface(retries: int = 3) -> bool:
         return False
 
 def sync_huggingface_state():
+    global last_hf_upload_time
     if not HF_ENABLED: return
     try:
         api = HfApi(token=HF_TOKEN)
@@ -5101,7 +5299,9 @@ def sync_huggingface_state():
         if not rev: return
         cfg_step = _get_hf_config_step(rev)
         if cfg_step is None: return
-        if cfg_step == global_step: _set_hf_revision(rev, global_step)
+        if cfg_step == global_step:
+            if _set_hf_revision(rev, global_step) and last_hf_upload_time == 0:
+                last_hf_upload_time = time.time()
         elif cfg_step < global_step and LATEST_CHECKPOINT_FILE.exists(): upload_to_huggingface()
     except Exception as e: log.error(f"❌ HF sync failed: {e}")
 
@@ -5218,6 +5418,11 @@ def emergency_save():
     # Registered from startup() only: an import (tests, tools) must never overwrite real state with defaults.
     log.info("🛑 Shutting down, saving final state...")
     try:
+        _g = _OUTER.get("grad")
+        _mm = getattr(_g, "_outer_mm", _g) if _g is not None else None
+        if _mm is not None and hasattr(_mm, "flush"):
+            try: _mm.flush()
+            except Exception: pass
         save_global_state(); save_model_weights(); save_engram_weights()
         with users_lock:
             save_users_db()
@@ -5600,11 +5805,12 @@ def _cleanup_tick():
         for _e in ready_pools:
             for _it in _e.get("deltas", []):
                 _live.add(str(_it[0]))
-        _live.update(_inflight_agg_deltas.keys())
+        _queued = set(_inflight_agg_deltas)      # can wait longer than 5 h behind a backlog
     _tn = time.time()
     for f in DELTA_TEMP_DIR.glob("delta_*.bin"):
         try:
             _age = _tn - f.stat().st_mtime
+            if str(f) in _queued: continue
             if _age > 18000 or (_age > 1800 and str(f) not in _live): f.unlink()
         except FileNotFoundError:
             pass  # removed by aggregation between glob and stat
@@ -5764,6 +5970,10 @@ def round_watchdog():
                         round_state["round_start_time"] = time.time()
                         round_state["participating_clients"] = {}
                         _persist_round_state()
+            elif _should_periodic_hf_upload(time.time()):
+                globals()["_last_periodic_hf_attempt"] = time.time()
+                log.info(f"🤗 Triggering periodic HF bf16 sync (step={global_step}, hfStep={hf_revision_global_step}, lag={global_step - hf_revision_global_step})")
+                threading.Thread(target=_bg_hf_upload_and_status, daemon=True).start()
         except Exception as e:
             log.error(f"❌ round_watchdog error: {e}")
             import traceback; traceback.print_exc()
@@ -6670,6 +6880,157 @@ def _scatter_base_delta_decoupled(weights: torch.Tensor, grad_buf: torch.Tensor,
             off = end
 
 
+_AGG_BAND_PARAMS = 4_194_304   # 16 MB fp32 band = 64 x 65536 (exact SPK2 chunk multiple)
+
+
+def _apply_base_deltas_banded(weights: torch.Tensor, grad_buf: Optional[torch.Tensor],
+                              validated: list, model_size: int, lr: float, wd: float,
+                              applied_pw: float, mom: float, wte_mom: float, wte_end: int,
+                              oscale: Optional[dict], wte_oscale: Optional[dict],
+                              lock=None, band_params: int = _AGG_BAND_PARAMS):
+    """Fused single-pass sequential band aggregation of all validated base deltas.
+
+    Accumulates all deltas in a batch into one reusable 16 MB fp32 band buffer outside
+    ``weights_lock``, then touches ``global_weights[b0:b1]`` and disk-backed ``grad_buf[b0:b1]``
+    once sequentially (fusing pre-norm, momentum carry/decay, weight decay, update, and
+    post-norm). Eliminates N x 40M scattered ``index_add_`` writes directly into the 2.45 GiB
+    ``OUTER_MOMENTUM_FILE`` memmap and keeps peak temporary RAM under ~30 MB.
+    """
+    decoupled_wte = (grad_buf is not None and wte_end > 0 and abs(wte_mom - mom) > 1e-9)
+    wd_scale = (1.0 - lr * wd * applied_pw) if wd > 0.0 else 1.0
+    if grad_buf is not None:
+        if not decoupled_wte and "decay" not in oscale:
+            log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
+        elif decoupled_wte:
+            if mom > 0.0 and "decay" not in oscale:
+                log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
+            if wte_mom > 0.0 and "decay" not in wte_oscale:
+                log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
+
+    active_readers = []
+    engram_specs = []
+    total_applied = 0
+    total_tokens = 0
+    try:
+        for pool_id, path, weight, df, eff, _pw in validated:
+            try:
+                if weight > 0:
+                    reader = _open_base_delta_band_reader(df)
+                    active_readers.append((reader, eff, pool_id, path))
+                    engram_specs.append((path, df, weight, eff))
+                total_applied += 1
+                total_tokens += df.tokens
+            except Exception as e:
+                log.error(f"Failed to open band reader for {path} (pool {pool_id}): {e}")
+                import traceback; traceback.print_exc()
+
+        bands = []
+        step = max(1, int(band_params))
+        for b0 in range(0, model_size, step):
+            b1 = min(model_size, b0 + step)
+            if decoupled_wte and b0 < wte_end < b1:
+                bands.append((b0, wte_end))
+                bands.append((wte_end, b1))
+            else:
+                bands.append((b0, b1))
+
+        max_band = max((b1 - b0 for b0, b1 in bands), default=0)
+        acc_full = torch.empty(max_band, dtype=torch.float32) if max_band > 0 else torch.empty(0, dtype=torch.float32)
+        pre_norm_sq = 0.0
+        norm_sq = 0.0
+        wte_was_zeroed = bool(_OUTER.get("wte_zeroed"))
+
+        for b0, b1 in bands:
+            cnt = b1 - b0
+            acc = acc_full[:cnt]
+            acc.zero_()
+            if active_readers:
+                failed = None
+                for i_r, (reader, eff, pool_id, path) in enumerate(active_readers):
+                    try:
+                        reader.accumulate_band(b0, b1, acc, eff)
+                    except Exception as e:
+                        log.error(f"Failed to accumulate band [{b0}:{b1}] for {path} (pool {pool_id}): {e}")
+                        try:
+                            reader.close()
+                        except Exception:
+                            pass
+                        if failed is None:
+                            failed = set()
+                        failed.add(i_r)
+                if failed is not None:
+                    active_readers = [r for i_r, r in enumerate(active_readers) if i_r not in failed]
+
+            if grad_buf is None:
+                has_mom = False; carry = 0.0; decay = 0.0; w_scale = lr; b_scale = 0.0; zero_g = False
+            elif not decoupled_wte:
+                has_decay = ("decay" in oscale)
+                has_mom = True; carry = oscale["carry"]
+                decay = oscale["decay"] if has_decay else 0.0
+                w_scale = oscale["weight"]; b_scale = oscale["buffer"]; zero_g = not has_decay
+            elif b1 <= wte_end:
+                if wte_mom > 0.0:
+                    has_decay = ("decay" in wte_oscale)
+                    has_mom = True; carry = wte_oscale["carry"]
+                    decay = wte_oscale["decay"] if has_decay else 0.0
+                    w_scale = wte_oscale["weight"]
+                    b_scale = wte_oscale["buffer"] if (has_decay and decay > 0.0) else 0.0
+                    zero_g = not has_decay
+                else:
+                    has_mom = False; carry = 0.0; decay = 0.0
+                    w_scale = wte_oscale["weight"]; b_scale = 0.0
+                    zero_g = not wte_was_zeroed
+            else:
+                if mom > 0.0:
+                    has_decay = ("decay" in oscale)
+                    has_mom = True; carry = oscale["carry"]
+                    decay = oscale["decay"] if has_decay else 0.0
+                    w_scale = oscale["weight"]
+                    b_scale = oscale["buffer"] if (has_decay and decay > 0.0) else 0.0
+                    zero_g = not has_decay
+                else:
+                    has_mom = False; carry = 0.0; decay = 0.0
+                    w_scale = oscale["weight"]; b_scale = 0.0; zero_g = True
+
+            if lock is not None:
+                lock.acquire()
+            try:
+                w_slice = weights[b0:b1]
+                w_f = w_slice if w_slice.dtype == torch.float32 else w_slice.float()
+                pre_norm_sq += float(torch.dot(w_f, w_f).item())
+                if has_mom:
+                    g_slice = grad_buf[b0:b1]
+                    w_slice.add_(g_slice, alpha=carry)
+                    if zero_g:
+                        g_slice.zero_()
+                    else:
+                        g_slice.mul_(decay)
+                elif zero_g and grad_buf is not None:
+                    grad_buf[b0:b1].zero_()
+                if wd_scale != 1.0:
+                    w_slice.mul_(wd_scale)
+                if w_scale != 0.0:
+                    w_slice.add_(acc, alpha=w_scale)
+                if has_mom and b_scale != 0.0:
+                    grad_buf[b0:b1].add_(acc, alpha=b_scale)
+                w_f2 = w_slice if w_slice.dtype == torch.float32 else w_slice.float()
+                norm_sq += float(torch.dot(w_f2, w_f2).item())
+            finally:
+                if lock is not None:
+                    lock.release()
+
+        del acc_full
+        if decoupled_wte:
+            _OUTER["wte_zeroed"] = (wte_mom <= 0.0)
+        return math.sqrt(max(0.0, pre_norm_sq)), math.sqrt(max(0.0, norm_sq)), total_applied, total_tokens, engram_specs
+    finally:
+        for reader, _eff, _pid, _path in active_readers:
+            try:
+                reader.close()
+            except Exception:
+                pass
+
+
 OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
 EMA_WEIGHTS_FILE = CHECKPOINT_DIR / "ema_weights.f32"
 EMA_ENGRAM_FILE = CHECKPOINT_DIR / "ema_engram.f32"
@@ -6700,6 +7061,54 @@ def weight_ema_min_dt() -> float:
     if not math.isfinite(val) or val <= 0.0:
         return 0.0
     return min(4.0, val)
+
+
+def _load_weight_ema_meta() -> bool:
+    """Restore persisted EMA counters from disk at boot without touching/seeding weight files."""
+    if not EMA_WEIGHTS_FILE.exists():
+        return False
+    try:
+        if EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4:
+            return False
+        meta_path = EMA_WEIGHTS_FILE.with_suffix(".meta.json")
+        if meta_path.exists():
+            m = json.loads(meta_path.read_text(encoding="utf-8"))
+            _EMA["updates"] = int(m.get("updates") or 0)
+            _EMA["step"] = int(m.get("step") or 0)
+            _EMA["pending_dt"] = float(m.get("pending_dt") or 0.0)
+        eng_n = int(global_engram_weights.numel()) if global_engram_weights is not None else 0
+        _EMA["has_engram"] = bool(eng_n > 0 and EMA_ENGRAM_FILE.exists() and EMA_ENGRAM_FILE.stat().st_size == eng_n * 4)
+        _EMA["ready"] = True
+        return True
+    except Exception as e:
+        log.warning(f"⚠️ Could not read EMA metadata on startup: {e}")
+        return False
+
+
+def _load_f32_file_into_tensor(path: Path, dst: torch.Tensor, chunk: int = 4_000_000) -> bool:
+    """Stream a flat little-endian float32 file into ``dst`` in bounded ~16 MB chunks."""
+    flat = dst.detach().reshape(-1)
+    n = int(flat.numel())
+    if not path.exists() or path.stat().st_size != n * 4:
+        return False
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    with open(path, "rb") as f:
+        fd = f.fileno()
+        for i in range(0, n, chunk):
+            j = min(n, i + chunk)
+            nbytes = (j - i) * 4
+            raw = f.read(nbytes)
+            if len(raw) < nbytes:
+                return False
+            arr = torch.from_numpy(np.frombuffer(raw, dtype="<f4").copy())
+            flat[i:j].copy_(arr.to(dtype=flat.dtype))
+            del arr, raw
+            if fadvise is not None and dontneed is not None:
+                try: fadvise(fd, i * 4, nbytes, dontneed)
+                except Exception: pass
+        _drop_page_cache(fd)
+    return True
 
 
 def _reset_weight_ema() -> None:
@@ -7268,6 +7677,8 @@ def _compute_norm_server(path: str, model_size: int) -> float:
     try: df = open_delta(path, model_size)
     except Exception: return 0.0
     if getattr(df, "base_codec", "dense") == "sparse":
+        if _sparse_norm_and_validate is not None:
+            return float(_sparse_norm_and_validate(path, df, model_size))
         try:
             with open(path, 'rb') as f:
                 f.seek(df.base_offset)
@@ -7296,6 +7707,20 @@ def _compute_norm_server(path: str, model_size: int) -> float:
                 remaining -= read
     except Exception: return 0.0
     return math.sqrt(max(0.0, total_sq))
+
+def _stale_pool_scale(weight_step: Optional[int], cur_step: int) -> float:
+    """Smoothly damp online deltas trained from stale base weights: 1 / (1 + lag / half_steps)."""
+    half = float(globals().get("STALE_DAMP_HALF_STEPS", 32.0))
+    if half <= 0.0 or weight_step is None:
+        return 1.0
+    try:
+        lag = max(0, int(cur_step) - int(weight_step))
+    except (TypeError, ValueError):
+        return 1.0
+    if lag <= 0:
+        return 1.0
+    return 1.0 / (1.0 + lag / half)
+
 
 def apply_round_aggregation(ready_pool_list: List[dict]):
     global global_weights, global_step
@@ -7334,6 +7759,15 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
         pool_w = [1.0 / n_pools] * n_pools if n_pools else []
     if len(pool_w) != n_pools:            # never silently drop a pool
         pool_w = [1.0 / n_pools] * n_pools if n_pools else []
+    stale_scales = []
+    if CROWDGPT_AGG_MODE == "online":
+        _sfn = globals().get("_stale_pool_scale")
+        if callable(_sfn):
+            for idx_p, pr in enumerate(ready_pool_list):
+                sc = float(_sfn(pr.get("weight_step"), step_before))
+                stale_scales.append(round(sc, 4))
+                if sc < 0.9999:
+                    pool_w[idx_p] *= sc
     if CROWDGPT_AGG_MODE == "online" and ONLINE_STEP_TOKENS <= 0:
         # Legacy adaptive mode: cap the round's total weight against ROUND_WEIGHT_BUDGET.
         _want = float(sum(pool_w)) if pool_w else 0.0
@@ -7384,6 +7818,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     step_scaled = 0; legacy_steps = 0; step_scales = []; pool_n_refs = []
     # Validate deltas before mutating global_weights or outer momentum so an all-rejected
     # batch never shifts weights, decays velocity, or advances global_step.
+    t_agg0 = time.monotonic()
     validated = []
     for pool_result, pw in zip(ready_pool_list, pool_w):
         pool_id = pool_result["pool_id"]
@@ -7468,79 +7903,92 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             wte_oscale = _outer_scales(lr=lr, momentum=wte_mom)
     else:
         wte_oscale = None
-    with weights_lock:
-        # Measure pre_norm BEFORE momentum carry and weight decay so the sanity gate
-        # checks the true pre-update norm.
-        pre_norm_sq = 0.0; cs = 10_000_000
-        for i in range(0, MODEL_SIZE, cs):
-            chunk = global_weights[i:i + cs].float()
-            pre_norm_sq += torch.sum(chunk * chunk).item()
-            del chunk
-        pre_norm = math.sqrt(pre_norm_sq)
-        if grad_buf is not None:
-            # True DiLoCo Nesterov/heavy-ball velocity recurrence (outer_step.streaming_scales):
-            #   w += carry * v_{t-1}; v <- decay * v_{t-1}; then v += -sum(eff * d).
-            # Guard against a partial deploy where an older outer_step.py lacks "decay" so
-            # we log loudly instead of raising KeyError and freezing global_step.
-            if not decoupled_wte:
-                global_weights.add_(grad_buf, alpha=oscale["carry"])
-                if "decay" in oscale:
-                    grad_buf.mul_(oscale["decay"])
-                else:
-                    log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
-                    grad_buf.zero_()
-            else:
-                if mom > 0.0:
-                    global_weights[wte_end:].add_(grad_buf[wte_end:], alpha=oscale["carry"])
-                    if "decay" in oscale:
-                        grad_buf[wte_end:].mul_(oscale["decay"])
-                    else:
-                        log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
-                        grad_buf[wte_end:].zero_()
-                else:
-                    grad_buf[wte_end:].zero_()
-                if wte_mom > 0.0:
-                    global_weights[:wte_end].add_(grad_buf[:wte_end], alpha=wte_oscale["carry"])
-                    if "decay" in wte_oscale:
-                        grad_buf[:wte_end].mul_(wte_oscale["decay"])
-                    else:
-                        grad_buf[:wte_end].zero_()
-                    _OUTER["wte_zeroed"] = False
-                elif not _OUTER.get("wte_zeroed"):
-                    # Zero stale wte velocity once; avoid dirtying 889 MiB of sparse zero pages every step.
-                    grad_buf[:wte_end].zero_()
-                    _OUTER["wte_zeroed"] = True
-        if wd > 0.0:
-            global_weights.mul_(1.0 - lr * wd * applied_pw)
+    t_val = time.monotonic() - t_agg0
+    t_base0 = time.monotonic()
+    t_eng = 0.0
+    _use_banded = (_open_base_delta_band_reader is not None)
     try:
-        for pool_id, path, weight, df, eff, _pw in validated:
-            try:
-                if weight > 0:
-                    with weights_lock:
-                        if grad_buf is None:
-                            stream_add_base_delta(global_weights, df, lr * eff)
-                        elif decoupled_wte:
-                            _scatter_base_delta_decoupled(global_weights, grad_buf, df, eff,
-                                                          oscale, wte_oscale, wte_end, wte_mom)
+        if _use_banded:
+            pre_norm, norm, total_applied, total_tokens, engram_specs = _apply_base_deltas_banded(
+                global_weights, grad_buf, validated, MODEL_SIZE, lr, wd, applied_pw,
+                mom, wte_mom, wte_end, oscale, wte_oscale, lock=weights_lock,
+            )
+            t_base = time.monotonic() - t_base0
+        else:
+            with weights_lock:
+                # Measure pre_norm BEFORE momentum carry and weight decay so the sanity gate
+                # checks the true pre-update norm.
+                pre_norm_sq = 0.0; cs = 10_000_000
+                for i in range(0, MODEL_SIZE, cs):
+                    chunk = global_weights[i:i + cs].float()
+                    pre_norm_sq += torch.sum(chunk * chunk).item()
+                    del chunk
+                pre_norm = math.sqrt(pre_norm_sq)
+                if grad_buf is not None:
+                    # True DiLoCo Nesterov/heavy-ball velocity recurrence (outer_step.streaming_scales):
+                    #   w += carry * v_{t-1}; v <- decay * v_{t-1}; then v += -sum(eff * d).
+                    # Guard against a partial deploy where an older outer_step.py lacks "decay" so
+                    # we log loudly instead of raising KeyError and freezing global_step.
+                    if not decoupled_wte:
+                        global_weights.add_(grad_buf, alpha=oscale["carry"])
+                        if "decay" in oscale:
+                            grad_buf.mul_(oscale["decay"])
                         else:
-                            stream_add_base_delta_pair(global_weights,
-                                                       oscale["weight"] * eff,
-                                                       grad_buf, oscale["buffer"] * eff, df)
-                    engram_specs.append((path, df, weight, eff))
-                total_applied += 1
-                total_tokens += df.tokens
-            except Exception as e:
-                log.error(f"Failed to apply {path} (pool {pool_id}): {e}")
-                import traceback; traceback.print_exc()
-            finally:
-                gc.collect(); _trim_heap()
+                            log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
+                            grad_buf.zero_()
+                    else:
+                        if mom > 0.0:
+                            global_weights[wte_end:].add_(grad_buf[wte_end:], alpha=oscale["carry"])
+                            if "decay" in oscale:
+                                grad_buf[wte_end:].mul_(oscale["decay"])
+                            else:
+                                log.error("⚠️ outer_step.streaming_scales() missing 'decay' key — deploy the matching outer_step.py! Falling back to zeroing grad_buf.")
+                                grad_buf[wte_end:].zero_()
+                        else:
+                            grad_buf[wte_end:].zero_()
+                        if wte_mom > 0.0:
+                            global_weights[:wte_end].add_(grad_buf[:wte_end], alpha=wte_oscale["carry"])
+                            if "decay" in wte_oscale:
+                                grad_buf[:wte_end].mul_(wte_oscale["decay"])
+                            else:
+                                grad_buf[:wte_end].zero_()
+                            _OUTER["wte_zeroed"] = False
+                        elif not _OUTER.get("wte_zeroed"):
+                            # Zero stale wte velocity once; avoid dirtying 889 MiB of sparse zero pages every step.
+                            grad_buf[:wte_end].zero_()
+                            _OUTER["wte_zeroed"] = True
+                if wd > 0.0:
+                    global_weights.mul_(1.0 - lr * wd * applied_pw)
+            for pool_id, path, weight, df, eff, _pw in validated:
+                try:
+                    if weight > 0:
+                        with weights_lock:
+                            if grad_buf is None:
+                                stream_add_base_delta(global_weights, df, lr * eff)
+                            elif decoupled_wte:
+                                _scatter_base_delta_decoupled(global_weights, grad_buf, df, eff,
+                                                              oscale, wte_oscale, wte_end, wte_mom)
+                            else:
+                                stream_add_base_delta_pair(global_weights,
+                                                           oscale["weight"] * eff,
+                                                           grad_buf, oscale["buffer"] * eff, df)
+                        engram_specs.append((path, df, weight, eff))
+                    total_applied += 1
+                    total_tokens += df.tokens
+                except Exception as e:
+                    log.error(f"Failed to apply {path} (pool {pool_id}): {e}")
+                    import traceback; traceback.print_exc()
+                finally:
+                    gc.collect(); _trim_heap()
+            with weights_lock:
+                norm_sq = 0.0; cs = 10_000_000
+                for i in range(0, MODEL_SIZE, cs):
+                    chunk = global_weights[i:i + cs].float()
+                    norm_sq += torch.sum(chunk * chunk).item()
+                    del chunk
+                norm = math.sqrt(norm_sq)
+            t_base = time.monotonic() - t_base0
         with weights_lock:
-            norm_sq = 0.0; cs = 10_000_000
-            for i in range(0, MODEL_SIZE, cs):
-                chunk = global_weights[i:i + cs].float()
-                norm_sq += torch.sum(chunk * chunk).item()
-                del chunk
-            norm = math.sqrt(norm_sq)
             if pre_norm > 0 and norm > 0:
                 ratio = norm / pre_norm
                 if ratio < 0.70 or ratio > 1.50:
@@ -7581,10 +8029,12 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 global_weights.mul_(mxn / norm)
                 log.warning(f"⚠️ Weight norm {norm:.2f} clipped to {mxn}")
             if engram_specs and global_engram_weights is not None:
+                _t_eng0 = time.monotonic()
                 _apply_engram_tails_streaming(
                     engram_specs, MODEL_CONFIG["dim"], ENG_NUM_BUCKETS,
                     row_lim, lr, HARDEN["ENGRAM_FULL_TRUST_WEIGHT"], global_engram_weights,
                 )
+                t_eng = time.monotonic() - _t_eng0
                 gc.collect(); _trim_heap()
             every = anchor_every()
             if _ANCHOR["step"] is not None and _should_anchor(global_step + 1, every):
@@ -7615,7 +8065,9 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             try: os.remove(path)
             except Exception: pass
         if grad_buf is not None:
-            _evict_memmap(grad_buf, OUTER_MOMENTUM_FILE)
+            _evict_below = float(globals().get("OUTER_MEMMAP_EVICT_BELOW_GB", 3.5))
+            if CROWDGPT_AGG_MODE != "online" or _avail_mem_gb() < _evict_below:
+                _evict_memmap(grad_buf, OUTER_MOMENTUM_FILE)
         gc.collect(); _trim_heap()
     if anchored:
         PUB.event("anchor_step", step=global_step, loss=_ANCHOR["lastLoss"],
@@ -7635,7 +8087,8 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     log.info(f"✅ SGD step {global_step}: applied {total_applied}, rejected {rejected_count}, "
              f"tokens={total_tokens:,}, norm={norm:.2f}, moved={drel * 100:+.4f}% of ||W||, "
              f"lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
-             f"step_scaled={step_scaled}, legacy_steps={legacy_steps}"
+             f"step_scaled={step_scaled}, legacy_steps={legacy_steps}, "
+             f"elapsed={time.monotonic() - t_agg0:.1f}s (val={t_val:.1f}s base={t_base:.1f}s eng={t_eng:.1f}s)"
              + (f", outer_momentum={mom} (wte={wte_mom}, dt={step_fraction:.4f}, decay={oscale.get('decay', 0.0):.5f}, x{oscale.get('factor', 1.0):.3f} update)" if ((mom > 0 or decoupled_wte) and oscale) else ""))
     if HARDEN["LOSS_CHECK_MODE"] == "off":
         # A checkpoint is 2.6 GB of model + 1.4 GB of engram.  Writing it per update would be
@@ -7889,6 +8342,8 @@ def get_round_status(request: Request):
                       "minDt": weight_ema_min_dt(), "pendingDt": round(float(_EMA.get("pending_dt", 0.0)), 4),
                       "updates": int(_EMA.get("updates", 0)), "step": int(_EMA.get("step", 0))},
         "hfStaleSteps": HF_STALE_STEPS, "hfRevisionsCached": len(_HF_REVISIONS),
+        "hfUploadSteps": HF_UPLOAD_MAX_STEPS, "staleDampHalfSteps": STALE_DAMP_HALF_STEPS,
+        "onlineQueueDepth": len(_online_agg_queue),
         "taskFlow": {"streams": _TASK_FLOW["streams"], "metadataOnly": _TASK_FLOW["metadata_only"],
                      "bytesPerStream": (MODEL_SIZE + ENG_PARAMS) * 2,
                      "taskGB": round(_TASK_FLOW["streams"] * (MODEL_SIZE + ENG_PARAMS) * 2 / 1e9, 1),
@@ -9025,6 +9480,61 @@ def force_hf_push(request: Request = None, secret: str = ""):
     update_and_save_status(push_hf=True)
     return {"status": "uploaded" if ok else "failed"}
 
+@app.post("/api/admin/promote_ema")
+def admin_promote_ema(request: Request = None, secret: str = "", push: int = 1):
+    """Promote the smoothed disk EMA weights to live weights, reset outer momentum, and optionally push HF."""
+    global last_hf_upload_time
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if not EMA_WEIGHTS_FILE.exists() or EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4:
+        raise HTTPException(404, "EMA weights file missing or size mismatch")
+    if global_weights is None:
+        raise HTTPException(400, "Model weights not loaded")
+    with _apply_lock:
+        with shard_lock:
+            if round_state.get("is_aggregating"):
+                raise HTTPException(409, "Aggregation in progress, retry in a minute")
+            _wl = globals().get("weights_lock")
+            if _wl is not None: _wl.acquire()
+            try:
+                norm_before = flat_norm(global_weights)
+                if not _load_f32_file_into_tensor(EMA_WEIGHTS_FILE, global_weights):
+                    raise HTTPException(500, "Failed to read EMA base weights")
+                engram_promoted = False
+                if global_engram_weights is not None and EMA_ENGRAM_FILE.exists() and EMA_ENGRAM_FILE.stat().st_size == ENG_PARAMS * 4:
+                    engram_promoted = _load_f32_file_into_tensor(EMA_ENGRAM_FILE, global_engram_weights)
+                norm_after = flat_norm(global_weights)
+                _OUTER.update(grad=None, rounds=0)
+                _OUTER["wte_zeroed"] = False
+                if "OUTER_MOMENTUM_FILE" in globals():
+                    try:
+                        if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
+                        _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
+                        if _om_meta.exists(): _om_meta.unlink()
+                    except Exception as e:
+                        log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on promote_ema: {e}")
+                _EMA["pending_dt"] = 0.0
+                gc.collect(); _trim_heap()
+            finally:
+                if _wl is not None: _wl.release()
+            _release_weight_snapshot()
+            loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
+        save_latest_checkpoint()
+    pushed = False
+    if push:
+        last_hf_upload_time = 0
+        pushed = bool(upload_to_huggingface())
+        update_and_save_status(push_hf=True)
+    else:
+        update_and_save_status(push_hf=False)
+    log.warning(f"✨ Promoted disk EMA → live weights at step {global_step} (‖W‖ {norm_before:.2f} → {norm_after:.2f}, engram={engram_promoted}, pushed={pushed})")
+    return {
+        "status": "promoted_ema", "step": global_step,
+        "emaUpdates": int(_EMA.get("updates", 0)), "emaStep": int(_EMA.get("step", 0)),
+        "engramPromoted": engram_promoted,
+        "normBefore": round(norm_before, 3), "normAfter": round(norm_after, 3),
+        "pushedToHuggingFace": pushed,
+    }
+
 @app.get("/api/admin/candidate/{part}")
 def get_candidate(part: str, token: str = ""):
     if not _candidate_token or not token or not secrets.compare_digest(token, _candidate_token):
@@ -9459,6 +9969,27 @@ def admin_list_bans(request: Request = None, secret: str = ""):
         "is_aggregating": round_state.get("is_aggregating", False)}
 
 # ============ PUBLIC STATS ============
+_STARTED_AT = time.time()
+
+
+@app.get("/health")
+async def health():
+    """Liveness for uptime checks and the site status pill.
+
+    Deliberately cheap: no model work, no disk, no locks. A monitor has to be able
+    to tell "the process is up" apart from "the process is gone" without competing
+    with a round for the coordinator's memory, and a missing /health makes a
+    healthy server look offline to anything that probes it.
+    """
+    return {
+        "status": "ok",
+        "round": int(round_state.get("current_round", 0) or 0),
+        "aggregating": bool(round_state.get("is_aggregating", False)),
+        "uptimeSeconds": round(time.time() - _STARTED_AT, 1),
+        "modelSize": int(MODEL_SIZE),
+    }
+
+
 @app.get("/api/stats")
 def get_stats(request: Request):
     recent = global_stats["lossHistory"][-10:]
@@ -9766,9 +10297,10 @@ async def startup():
         # Never reuse a round number: records and receipts are keyed by round.
         round_state["current_round"] = max(global_step + 1, (last.round + 1) if last else 0)
         _persist_round_state()
+    requeued = _restore_agg_queue()
     try:
         if not restored:
-            for f in DELTA_TEMP_DIR.glob("*.bin"): f.unlink()
+            _clear_pending_deltas()
             log.info("🧹 Cleared old pending delta files")
         else:
             log.info("🧹 Kept pending delta files referenced by the restored round")
@@ -9790,6 +10322,7 @@ async def startup():
                 if f.is_file(): f.unlink(missing_ok=True)
             log.info("🧹 Cleared old bf16 snapshot files")
     except Exception: pass
+    _load_weight_ema_meta()
     sync_huggingface_state(); update_and_save_status(push_hf=True)
     log.info("=" * 60)
     log.info(f"🚀 CrowdGPT Coordinator on port {PORT} (v2.3 solo-rematch + optim-normalize)")
@@ -9818,8 +10351,11 @@ async def startup():
     log.info(f"🔄 Initialized round {round_state['current_round']}")
     _log_hardening_summary()
     _log_cross_check_summary()
-    PUB.event("server_start", step=global_step, round=round_state["current_round"], users=len(users_db["users"]))
+    PUB.event("server_start", step=global_step, round=round_state["current_round"], users=len(users_db["users"]),
+              requeuedPools=requeued)
     log.info("=" * 60)
+    if requeued:
+        threading.Thread(target=_drain_restored_agg_queue, daemon=True).start()
 
 
 @app.on_event("shutdown")

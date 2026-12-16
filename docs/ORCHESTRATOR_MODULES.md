@@ -42,23 +42,35 @@ after a restart:
 - round creation and close, force-end, participating-client set → `scheduling`
 - pool create/join/activate/status/remove → `scheduling`
 - accepted delta path + token/step/loss metadata → `submission`
+- pools waiting for an online aggregation (`agg_queue`) → `scheduling`
 - cross-check survivors/outliers → `verification`
 - round close → `publication` (record also mirrored to
   `data/public_rounds.jsonl`)
 
 On boot, `startup()` calls `_restore_orchestrator_state()`. A round is restored
-only when its persisted state is `open` and its number is `global_step + 1`;
-otherwise the server starts the next round as before. Restore rebuilds:
+only when its persisted state is `open` and the step saved with it is not ahead
+of `global_step`; otherwise the server starts the next round as before. The
+saved step is usually behind, because online mode advances `global_step` while
+the round stays open. Restore rebuilds:
 
 - `round_state` (number, start time, duration, last aggregation, participating
   clients)
-- `pools`, `client_pool_map`, and their member lists
+- `pools` with their member lists and the steps their weights came from
+  (`base_step`, `weight_step`), which the staleness damping needs
+- `client_pool_map` for the members that still owe a delta
+- `active_clients` for every member, so the first cleanup pass counts their
+  silence from the restart
 - `db["tasks"]` from each pool's task metadata
 - live `task_tickets` (unconsumed and unexpired)
 - each pool's `deltas` mapping for submissions whose delta file still exists
 
 The legacy sweeping of `checkpoints/pending_deltas` is skipped when a round was
 restored, so the reconstructed delta paths remain valid.
+
+`_restore_agg_queue()` runs on every boot, whether or not the round was restored. Pools in
+state `queued` go back to the aggregation queue and their deltas are kept. Pools in state
+`applying` belong to a batch the restart cut short and are not applied again: the saved
+weights may already hold part of it.
 
 ## Evidence
 
