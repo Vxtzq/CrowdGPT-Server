@@ -1,119 +1,51 @@
 # CrowdGPT-Server
 
-The coordinator for [CrowdGPT](https://github.com/Vxtzq/CrowdGPT). It hands out training tasks to volunteer clients, checks and aggregates the deltas they send back, and publishes the updated weights to Hugging Face ([Vxtzq/Crowd-v1](https://huggingface.co/Vxtzq/Crowd-v1)).
+The coordinator of [CrowdGPT](https://github.com/Vxtzq/CrowdGPT). It matches volunteer clients into pools, hands out training tasks, checks and applies the weight deltas they upload, and publishes the model to Hugging Face ([Vxtzq/Crowd-v1.6](https://huggingface.co/Vxtzq/Crowd-v1.6)).
 
-The client lives in the main repository. For the model and training setup, see [ARCHITECTURE.md](https://github.com/Vxtzq/CrowdGPT/blob/main/docs/ARCHITECTURE.md).
+## How it works
 
-## How a round works
+A client calls `GET /fl/task` and joins a pool of two (`CROWDGPT_POOL_SIZE`) with matching backend, precision and optimizer; after 90 seconds without a strict match, looser matches are allowed. Every member of a pool gets the same data slice, seed and step count, so honest members produce nearly the same delta. Clients upload their deltas in chunks. Once a pool has all its deltas, the server compares them and queues the pool; queued pools are applied to the global model one update per pool, and the new weights are published to Hugging Face, where clients download them for their next task. A pool has 75 minutes (`CROWDGPT_POOL_COMPLETE_S`) to finish: a member that stops responding is dropped, and at the deadline the pool completes with the deltas it has, or is dissolved if it has none.
 
-1. **Matchmaking.** Clients ask for a task and are grouped into pools of 3 (`CROWDGPT_POOL_SIZE`). Pools prefer clients with the same backend, precision and optimizer, and fall back to looser matches when no strict match is forming.
-2. **Task.** Every member of a pool gets the same shard, seed, batch size and step count, so honest members produce nearly identical deltas.
-3. **Upload.** Clients send their delta in chunks (`/fl/submit/init`, `/chunk`, `/finalize`).
-4. **Cross-check.** When the pool has all its deltas (or times out), the server compares them. Outliers are dropped and flagged; a client with 3 flags is banned (`CROWDGPT_BYZANTINE_BAN_THRESHOLD`).
-5. **Aggregation.** Surviving deltas from all pools are applied to the global model at the end of the round (4 h at most). Submissions outside a pool go through Krum instead.
-6. **Publish.** The new checkpoint is pushed to Hugging Face, where clients download it for the next round.
-
-### How the aggregate is applied
-
-A round must be a *descent step*, not a consensus of endpoints. Three rules produce that
-(see `approach-fix/PLAN.md` in the audit sidecar):
-
-- **Same batch as v1: `accum = 32`.** `CROWDGPT_TARGET_ACCUM_STEPS` is sent to clients and they
-  use it verbatim, so the inner batch is 32 micro-batches (131 072 tokens) on every card, exactly
-  as v1 did. Rounds are longer on bigger cards (`500 × VRAM/8` chunks, capped at 2500), so a
-  2000-chunk round simply contains 63 updates instead of 16. Measured alternative: pinning the
-  step count instead (e.g. 32 updates where the round allows 16) gave −0.038 BPB on an 8 GB card
-  but degrades once the round is long enough that the batch has to grow to reach the pin.
-- **Normalise a delta by the steps it took, against *its own pool's* round.** Clients report
-  `optimizerSteps` and `accum`; the server scales each delta by `clamp(n_ref / steps, 0.5, 2.0)`
-  with `n_ref = ceil(target_steps / accum)` for that pool (falling back to the count its survivors
-  agree on). One global reference would rescale an entire healthy pool on a big card — a 2000-chunk
-  round runs 63 steps, and `clamp(16/63) = 0.5` would halve its delta every round. Legacy deltas
-  without `optimizerSteps` are applied unscaled.
-
-`MAX_DELTA_APPLY_NORM` (default `12000`) is a tripwire: a delta above it is clipped and a
-warning is logged. It is not a routine nonlinearity.
+The model and the client are described in the [client repository](https://github.com/Vxtzq/CrowdGPT). The server side is explained on [Inside the server](https://crowdgpt.net/docs/inside-the-server/) and [Merging](https://crowdgpt.net/docs/merging/).
 
 ## Requirements
 
-- Python 3 and a machine with enough disk for checkpoints and pending deltas. The server refuses new tasks below 10 GB free and new uploads below 2 GB.
-- `fastapi`, `uvicorn`, `torch`, `numpy`, `requests`, `slowapi`, `huggingface_hub`, `safetensors`. `psutil` is optional.
+- Python 3.11 or 3.12 (the Docker image uses `python:3.12-slim`).
+- The packages in `requirements.txt`: FastAPI, Uvicorn, PyTorch, NumPy, slowapi, huggingface_hub, safetensors, cryptography, requests and psutil.
+- Free disk: the server refuses new tasks below 10 GB and new uploads below 4 GB.
 
-## Running
+## Run
 
 ```bash
+git clone https://github.com/Vxtzq/CrowdGPT-Server.git
+cd CrowdGPT-Server
 pip install -r requirements.txt
-
-export CROWDGPT_ADMIN_SECRET="$(openssl rand -hex 32)"
-export HF_TOKEN="hf_..."        # without it, Hugging Face uploads are disabled
-
-python server.py                 # listens on 0.0.0.0:5006
+export CROWDGPT_ADMIN_SECRET=$(openssl rand -hex 32)
+export HF_TOKEN=...               # Hugging Face write token, needed to publish the weights
+python server.py                  # listens on 0.0.0.0:5006
 ```
 
-Or run it in a container:
+Without `CROWDGPT_ADMIN_SECRET` the `/api/admin/*` routes refuse every call, and without `HF_TOKEN` the weights are not published. A value written into `ADMIN_SECRET` or `HF_TOKEN` near the top of `server.py` takes precedence over the environment.
+
+With Docker:
 
 ```bash
-cp .env.example .env            # set CROWDGPT_ADMIN_SECRET and CROWDGPT_PUBLIC_URL
+cp .env.example .env              # docker compose requires CROWDGPT_ADMIN_SECRET and CROWDGPT_PUBLIC_URL
 docker compose up -d --build
 ```
 
-See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for systemd, persistence and reverse-proxy notes.
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) covers systemd, reverse proxies, password recovery and backups; [Run your own server](https://crowdgpt.net/docs/run-a-server/) is a shorter guide for experiments or for training a different model with your own group.
 
-Logs go to stdout and to `server.log` (rotated at 50 MB, 5 files). Under Docker, configure rotation on the JSON log driver.
-
-If the server sits behind a reverse proxy or tunnel, set `CROWDGPT_TRUSTED_PROXIES` to the proxy's address range. Otherwise every client appears to come from the proxy, which breaks per-IP limits and bans.
-
-## Configuration
-
-All settings are environment variables. Defaults are the values used when the variable is unset.
-
-**Rounds and pools**
-
-| Variable | Default | Description |
+| Variable | Needed | Description |
 |---|---|---|
-| `CROWDGPT_POOL_SIZE` | `3` | Clients per pool |
-| `CROWDGPT_POOL_TIMEOUT_S` | `14400` | A training pool completes with whatever deltas it has after this |
-| `CROWDGPT_FORMING_TIMEOUT_S` | `1800` | How long a pool waits to fill |
-| `CROWDGPT_TIER0` / `TIER1` / `TIER2` | `1` | Matching levels: backend + precision + optimizer / backend + precision / backend only |
-| `CROWDGPT_TARGET_BATCH_SIZE` | `2` | Batch size given to pool members |
-| `CROWDGPT_TARGET_ACCUM_STEPS` | `32` | Gradient accumulation steps; sent to clients as `0` whenever a step or token budget is live, so the client derives it |
-| `CROWDGPT_TARGET_LOCAL_STEPS` | `500` | Micro-steps per task (base for the `VRAM/8` hardware factor) |
-| `CROWDGPT_TARGET_AUTOCAST` | `any` | Force a precision for pools (`bf16`, `fp32`, `any`) |
-| `CROWDGPT_INIT_MODE` | `ln_identity` | Fresh-run init: `ln_identity` = N(0,0.02) + LayerNorm 1/0 (`‖W‖ ≈ 581.7`), `flat` = N(0,0.02) for every parameter, LayerNorm included (`‖W‖ ≈ 512.9`, what v1 ran with) |
-| `CROWDGPT_MAX_DELTA_APPLY_NORM` | `12000` | Per-delta clip at aggregation time. A tripwire that logs a warning, not a normaliser |
-| `CROWDGPT_MAX_CHECKPOINTS` | `5` | Local checkpoints to keep |
+| `CROWDGPT_ADMIN_SECRET` | Yes | Secret for the `/api/admin/*` routes |
+| `HF_TOKEN` | To publish | Hugging Face write token for the weight uploads |
+| `CROWDGPT_PUBLIC_URL` | Public servers | URL the server gives to clients; default `https://server.crowdgpt.net` |
+| `CROWDGPT_TRUSTED_PROXIES` | Behind a proxy or tunnel | Address range of the proxy, so per-IP limits and bans see the real client |
+| `CROWDGPT_SMTP_HOST`, `_PORT`, `_FROM`, `_USERNAME`, `_PASSWORD` | For password recovery | Mail server, see [Password recovery](docs/DEPLOYMENT.md#password-recovery) |
+| `CROWDGPT_LOSS_CHECK_MODE`, `CROWDGPT_EVAL_URL` | No | External loss check and held-out evaluation; both off by default |
 
-**Verification**
-
-| Variable | Default | Description |
-|---|---|---|
-| `CROWDGPT_CROSS_CHECK_ENABLED` | `1` | Compare deltas within a pool |
-| `CROWDGPT_CROSS_CHECK_THRESHOLD` | `2.0` | Distance ratio above which a delta is an outlier |
-| `CROWDGPT_BYZANTINE_BAN_THRESHOLD` | `3` | Flags before a ban |
-| `CROWDGPT_KRUM_F` | `1` | Byzantine clients tolerated by Krum |
-| `CROWDGPT_LOSS_CHECK_MODE` | `off` | External loss check: `off`, `log` or `enforce` |
-| `CROWDGPT_LOSS_CHECK_URL` / `_TOKEN` | | Loss check service and its shared secret |
-| `CROWDGPT_LOSS_FAIL_OPEN` | `1` | Accept deltas when the loss check is unreachable |
-| `CROWDGPT_REQUIRE_TASK_TICKET` | `0` | Require a task ticket on submissions |
-
-**Limits**
-
-| Variable | Default | Description |
-|---|---|---|
-| `CROWDGPT_MIN_TRAIN_TIME_S` | `900` | Minimum time between task and submission |
-| `CROWDGPT_MAX_SUBMISSIONS_PER_SUBNET_ROUND` | `500` | Per-subnet cap per round |
-| `CROWDGPT_MAX_CONCURRENT_UPLOADS` | `2` | Uploads processed at once |
-| `CROWDGPT_BLOCK_UNVERSIONED` | `0` | Reject clients that don't send a version |
-
-**Admin and publishing**
-
-| Variable | Default | Description |
-|---|---|---|
-| `CROWDGPT_ADMIN_SECRET` | | Secret for `/api/admin/*`. Always set it |
-| `HF_TOKEN` | | Hugging Face write token |
-| `CROWDGPT_PUBLIC_URL` | `https://server.crowdgpt.net` | URL the server advertises to clients |
-
-A few more tuning variables are read in `server.py` (search for `_env_int` and `_env_float`).
+Pools, rounds, verification and limits are tuned with further variables read in `server.py` (`_env_int`, `_env_float`). Logs go to stdout and to `server.log`, rotated at 50 MB with 5 files kept.
 
 ## API
 
@@ -121,34 +53,58 @@ Routes used by the client:
 
 | Route | Purpose |
 |---|---|
-| `GET /fl/task` | Join matchmaking and get a task (weights inline, or metadata only) |
+| `GET /fl/task` | Join matchmaking and get a task |
 | `GET /fl/heartbeat` | Keep-alive; with `taskId`, reports whether the task still exists |
 | `GET /fl/round_status` | Current round, timing and pool counts |
-| `POST /fl/submit/init`, `/chunk`, `/finalize` | Chunked delta upload |
-| `POST /auth/register`, `/auth/login`, `GET /auth/me` | Accounts |
-| `GET /auth/reset-password`, `POST /auth/forgot-password`, `POST /auth/reset-password` | [Password recovery](docs/DEPLOYMENT.md#password-recovery) |
-| `GET /api/stats`, `/api/leaderboard`, `/api/model_info` | Public stats |
+| `POST /fl/submit/init`, `/fl/submit/chunk`, `/fl/submit/finalize` | Chunked delta upload |
+| `POST /auth/register`, `POST /auth/login`, `GET /auth/me` | Accounts |
+| `POST /auth/forgot-password`, `GET`/`POST /auth/reset-password` | Password recovery |
+| `GET /api/stats`, `/api/leaderboard`, `/api/leaderboard/daily`, `/api/model_info`, `/api/public_log` | Public statistics |
 
-Routes under `/api/admin/` require the admin secret.
+`GET /health` is there for uptime monitors. Routes under `/api/admin/` require the admin secret.
 
 ## Data on disk
 
 | Path | Contents |
 |---|---|
-| `checkpoints/` | Global model and engram, `global_state.json`, loss check state |
-| `checkpoints/pending_deltas/` | Deltas waiting for aggregation |
-| `pending_uploads/` | Chunked uploads in progress (expire after 6 h) |
-| `users.json` | Accounts, stats and flags |
+| `checkpoints/` | Global model, engram and `global_state.json` |
+| `checkpoints/pending_deltas/` | Deltas waiting to be applied |
+| `pending_uploads/` | Uploads in progress; dropped after 30 minutes without activity |
+| `users.json` | Accounts, statistics and flags |
+| `orchestrator_state.sqlite3` | Orchestrator state (`CROWDGPT_ORCHESTRATOR_DB`) |
+| `server.log` | Log |
 
-Tasks and pools are kept in memory only: a restart drops every task in progress, and clients get a fresh one on their next request. Pools that already passed the cross-check and are waiting for an online aggregation are kept in the orchestrator database and applied after the restart.
+The open round, its training pools and the pools waiting to be applied are kept in `orchestrator_state.sqlite3` and come back after a restart, so clients in training keep their tasks. A batch that was being applied when the server stopped is not run again.
+
+## Project structure
+
+| Path | Contents |
+|---|---|
+| `server.py` | The coordinator: HTTP API, matchmaking, verification, aggregation and publishing |
+| `orchestrator/` | Persistent state, admission, scheduling and audit records |
+| `pool_policy.py` | Pool size and matchmaking policy |
+| `solo_check.py` | Acceptance of a submission by its effect on the loss |
+| `krum_stream.py` | Streaming delta aggregation and Krum (reference implementation; a deployment can replace it) |
+| `outer_step.py`, `anchor_step.py`, `anchor_runtime.py` | Outer optimizer step and the optional server-side anchor step |
+| `public_log.py` | Public event log and loss history |
+| `password_recovery.py`, `password_recovery.html` | Password reset by e-mail |
+| `deploy/` | systemd unit |
+| `docs/` | Deployment guide and design notes |
+| `tools/` | Evaluation service and helper scripts |
+| `tests/` | Test suite |
+
+## Testing
+
+```bash
+pip install -r requirements.txt pytest httpx
+python -m pytest tests
+```
+
+CI compiles `server.py` and runs the tests on every push and pull request.
 
 ## Security
 
-Please don't report vulnerabilities in public issues. Use GitHub's private vulnerability reporting for this repository.
-
-## Vibe coding notice
-
-I know this code is vibe-coded slop. It is the only way to maintain a constantly changing project I'm sorry about that 😭
+Do not report vulnerabilities in public issues. Use GitHub's private vulnerability reporting for this repository.
 
 ## License
 
