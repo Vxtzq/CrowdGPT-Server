@@ -118,6 +118,7 @@ class ReloadCheckpointTest(unittest.TestCase):
             "round_state": {"is_aggregating": False},
             "shard_lock": __import__("threading").RLock(),
             "_OUTER": {"grad": None, "momentum": None, "rounds": 0},
+            "OUTER_MOMENTUM_FILE": self.dir / "outer_momentum.f32",
             # Admin auth is covered by tests/test_admin_secret_header.py; here the
             # header path is irrelevant, so resolve straight to the query value.
             "_admin_secret": lambda request, secret="": secret,

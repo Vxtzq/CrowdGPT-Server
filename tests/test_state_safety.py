@@ -134,6 +134,7 @@ class CleanupTest(unittest.TestCase):
             "FL_CONFIG": {"IP_TIMEOUT_S": 60, "SHARD_TIMEOUT_S": 60, "CLEANUP_INTERVAL_S": 0},
             "DELTA_TEMP_DIR": _DeltaDir(), "_cleanup_expired_uploads": noop,
             "_sweep_orphans": noop, "_pool_cleanup_tick": noop,
+            "pool_lock": threading.Lock(), "pools": {}, "ready_pools": [], "_inflight_agg_deltas": {},
         })
 
     def test_tick_survives_delta_file_vanishing_and_expires_bans(self):
