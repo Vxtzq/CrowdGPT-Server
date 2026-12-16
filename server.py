@@ -282,6 +282,9 @@ print(f"🌐 Listening on: 0.0.0.0:{PORT}")
 print("=" * 60)
 
 HF_TOKEN = ""
+# A token written above wins. Left empty, HF_TOKEN from the environment is used
+# (README, docker-compose.yml).
+HF_TOKEN = HF_TOKEN or os.getenv("HF_TOKEN", "")
 HF_REPO_ID = "Vxtzq/Crowd-v1.6"
 DATASET_REPO_ID = "Vxtzq/CrowdGPT"
 HF_UPLOAD_INTERVAL_HOURS = 2
@@ -289,6 +292,9 @@ HF_ENABLED = HF_AVAILABLE and bool(HF_TOKEN)
 # The literal is the source of truth: an unset CROWDGPT_ADMIN_SECRET used to resolve this to
 # "" through `os.getenv(...) or ADMIN_SECRET`, and every /admin call answered 403.
 ADMIN_SECRET = ""
+# So the environment is only read when the literal is empty: a secret written above always
+# wins, and the Docker and systemd deploys (CROWDGPT_ADMIN_SECRET) still get a panel.
+ADMIN_SECRET = ADMIN_SECRET or os.getenv("CROWDGPT_ADMIN_SECRET", "")
 os.environ.setdefault("CROWDGPT_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
 HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
 
@@ -1540,10 +1546,15 @@ def _persist_pool_activated(pool: dict):
             target_seed=pool.get("target_seed"), target_autocast=pool.get("target_autocast"),
             target_optimizer=pool.get("target_optimizer"), target_steps=pool.get("target_steps"),
             target_lr=pool.get("target_lr"),
-            target_warmup_steps=pool.get("target_warmup_steps"))
+            target_warmup_steps=pool.get("target_warmup_steps"), base_step=pool.get("base_step"))
         if pool.get("power"): ORCH.scheduling.set_pool_status(pool["pool_id"], pool["status"], power=True)
     except Exception as e:
         log.warning(f"⚠️ pool activation persist failed: {e}")
+
+def _persist_pool_weight_step(pool: dict):
+    if ORCH is None: return
+    try: ORCH.scheduling.set_pool_weight_step(pool["pool_id"], pool["weight_step"])
+    except Exception as e: log.warning(f"⚠️ pool weight step persist failed: {e}")
 
 def _persist_pool_status(pool: dict, status: Optional[str] = None):
     if ORCH is None: return
@@ -1556,6 +1567,55 @@ def _persist_pool_removed(pool_id: str):
     if ORCH is None: return
     try: ORCH.scheduling.remove_pool(pool_id)
     except Exception as e: log.warning(f"⚠️ pool removal persist failed: {e}")
+
+def _persist_agg_queued(entry: dict) -> None:
+    """Record a pool waiting for its online aggregation, so a restart does not lose it."""
+    if ORCH is None: return
+    try: entry["queue_id"] = ORCH.scheduling.enqueue_aggregation(entry)
+    except Exception as e: log.warning(f"⚠️ aggregation queue persist failed: {e}")
+
+def _persist_agg_started(batch: List[dict]) -> None:
+    if ORCH is None: return
+    try: ORCH.scheduling.start_aggregation([e["queue_id"] for e in batch if "queue_id" in e])
+    except Exception as e: log.warning(f"⚠️ aggregation start persist failed: {e}")
+
+def _persist_agg_finished(batch: List[dict]) -> None:
+    if ORCH is None: return
+    try: ORCH.scheduling.finish_aggregation([e["queue_id"] for e in batch if "queue_id" in e])
+    except Exception as e: log.warning(f"⚠️ aggregation finish persist failed: {e}")
+
+def _restore_agg_queue() -> int:
+    """Put the pools that were waiting for an online aggregation back in the queue.
+
+    A batch that was running is not repeated: emergency_save() writes the resident weights without
+    waiting for it, so the checkpoint may already hold part of it, and a batch that got the process
+    killed would do it again on every boot.
+    """
+    if ORCH is None: return 0
+    try:
+        interrupted = ORCH.scheduling.load_aggregation_queue("applying")
+        ready, dropped = [], []
+        for entry in ORCH.scheduling.load_aggregation_queue("queued"):
+            # A base step ahead of the model means the run was reset or an older checkpoint loaded.
+            usable = ((entry.get("weight_step") or 0) <= global_step
+                      and all(os.path.exists(path) for path, _w in entry["deltas"]))
+            (ready if usable else dropped).append(entry)
+        _persist_agg_finished(interrupted + dropped)
+        with pool_lock:
+            _protect_agg_deltas(ready)
+            _online_agg_queue.extend(ready)
+        if ready or interrupted or dropped:
+            log.info(f"🗄️ Aggregation queue: {len(ready)} pool(s) restored, {len(interrupted)} lost in "
+                     f"an interrupted batch, {len(dropped)} dropped (delta missing or other weights)")
+        return len(ready)
+    except Exception as e:
+        log.error(f"❌ Aggregation queue restore failed: {e}")
+        return 0
+
+def _clear_pending_deltas() -> None:
+    """Delete the stored deltas of a round that was not restored, except the queued ones."""
+    for f in DELTA_TEMP_DIR.glob("*.bin"):
+        if str(f) not in _inflight_agg_deltas: f.unlink()
 
 def _ticket_key(client_key: str, task_id: str) -> str:
     return f"{client_key}|{task_id}"
@@ -1725,9 +1785,12 @@ def _restore_orchestrator_state() -> bool:
         if rnd is None:
             return False
         # Rounds that end without an update advance the round number but not the
-        # step, so compare the step the round was opened at, not round == step + 1.
-        if rnd.state != "open" or rnd.global_step != global_step:
-            log.info(f"🗄️ Not restoring round {rnd.round} (state={rnd.state}, globalStep={global_step})")
+        # step, so compare the step saved with the round, not round == step + 1. Online mode
+        # advances the step with every batch of pools and the round stays open, so the saved step
+        # is usually behind. Ahead means the run was reset or an older checkpoint was put back.
+        if rnd.state != "open" or rnd.global_step > global_step:
+            log.info(f"🗄️ Not restoring round {rnd.round} (state={rnd.state}, "
+                     f"savedStep={rnd.global_step}, globalStep={global_step})")
             return False
         pools_view = ORCH.scheduling.load_pools(round_no=rnd.round,
                                                 statuses=("forming", "training"))
@@ -1751,12 +1814,17 @@ def _restore_orchestrator_state() -> bool:
                     "target_optimizer": pv.target_optimizer, "target_steps": pv.target_steps,
                     "target_lr": _restored_lr,
                     "target_warmup_steps": _restored_warmup,
+                    "base_step": pv.base_step, "weight_step": pv.weight_step,
                     "round": pv.round, "deltas": dict(by_pool.get(pv.pool_id, {})),
                     "power": pv.power,
                 }
                 if pv.activated_at: p["activated_at"] = pv.activated_at
                 pools[pv.pool_id] = p
-                for c in pv.clients: client_pool_map[c] = pv.pool_id
+                for c in pv.clients:
+                    # Nobody could poll while the server was down. Count the silence from now, or
+                    # the first cleanup pass evicts every member.
+                    active_clients[c] = time.time()
+                    if c not in p["deltas"]: client_pool_map[c] = pv.pool_id
                 if pv.task_id:
                     db["tasks"][pv.task_id] = {
                         "poolId": pv.pool_id, "shardId": pv.pool_id,
@@ -1770,6 +1838,7 @@ def _restore_orchestrator_state() -> bool:
                         "targetOptimizer": pv.target_optimizer or CROSS_CHECK["TARGET_OPTIMIZER"],
                         "targetLr": _restored_lr,
                         "targetWarmupSteps": _restored_warmup,
+                        "baseStep": pv.base_step,
                     }
         with shard_lock:
             task_tickets.clear()
@@ -1872,9 +1941,8 @@ HARDEN = {
     "PUBLIC_URL": os.getenv("CROWDGPT_PUBLIC_URL", "https://server.crowdgpt.net").rstrip("/"),
 }
 if HARDEN["LOSS_CHECK_MODE"] not in ("off", "log", "enforce"): HARDEN["LOSS_CHECK_MODE"] = "off"
-# Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: the file is the configuration.
-# `os.getenv(X) or ADMIN_SECRET` resolves to "" when X is unset, which silently disabled
-# the admin panel on every deploy that did not export it.
+# Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: ADMIN_SECRET is resolved once,
+# next to its literal, and a literal that is filled in is never replaced by the environment.
 
 def _admin_ok(secret: str) -> bool:
     return bool(secret) and secrets.compare_digest(str(secret).encode(), str(ADMIN_SECRET).encode())
@@ -2337,10 +2405,11 @@ def _infer_compute_cap(gpu_name: str, backend: str) -> str:
     if not g: return ""
     if any(x in g for x in ("gb10","dgx spark")):                          return "sm_121"
     if any(x in g for x in ("gb200","b100","b200","grace blackwell")):     return "sm_100"
+    if "rtx pro" in g and "blackwell" in g:                                 return "sm_120"
     if any(x in g for x in ("5090","5080","5070","5060","5050","rtx 50")): return "sm_120"
     if any(x in g for x in ("h100","h200","gh200","hopper")):              return "sm_90"
     if any(x in g for x in ("4090","4080","4070","4060","4050","rtx 40",
-                            "l4 ","l40","rtx 6000 ada")):                  return "sm_89"
+                            "l4 ","l40","rtx 6000 ada")) or g.endswith(" l4"): return "sm_89"
     if "a100" in g:                                                         return "sm_80"
     if any(x in g for x in ("3090","3080","3070","3060","3050","rtx 30",
                             "a6000","a5000","a4000","a10g","a10","a30","a40")): return "sm_86"
@@ -3169,9 +3238,10 @@ def _gpu_arch_class(gpu_name: str) -> str:
     g = (gpu_name or "").lower().strip()
     if not g: return "unknown"
     if any(x in g for x in ("gb10","gb200","b100","b200","dgx spark","grace blackwell")): return "blackwell_dc"
+    if "rtx pro" in g and "blackwell" in g: return "blackwell_rtx"   # RTX PRO 4000-6000 Blackwell, sm_120
     if any(x in g for x in ("5090","5080","5070","5060","5050","rtx 50")): return "blackwell_rtx"
     if any(x in g for x in ("h100","h200","gh200","hopper")): return "hopper"
-    if any(x in g for x in ("4090","4080","4070","4060","4050","rtx 40","l4 ","l40","rtx 6000 ada")): return "ada"
+    if any(x in g for x in ("4090","4080","4070","4060","4050","rtx 40","l4 ","l40","rtx 6000 ada")) or g.endswith(" l4"): return "ada"
     if any(x in g for x in ("3090","3080","3070","3060","3050","rtx 30","a100","a6000","a5000","a4000","a10g","a10","a30","a40")): return "ampere"
     if any(x in g for x in ("2080","2070","2060","rtx 20","t4","titan rtx","quadro rtx")): return "turing"
     if any(x in g for x in ("1080","1070","1060","1050","titan x","titan v")): return "pascal"
@@ -3184,6 +3254,9 @@ def _gpu_card_class(gpu_name: str) -> str:
     g = (gpu_name or "").lower().strip()
     if not g: return "unknown"
     if any(x in g for x in ("gb10","dgx spark","grace blackwell")): return "gb10"
+    if "rtx pro" in g:   # RTX PRO Blackwell: 6000, 5000, 4500, 4000, 2000
+        for x in ("6000", "5000", "4500", "4000", "2000"):
+            if f"rtx pro {x}" in g: return f"rtx pro {x}"
     for x in ("5090","5080","5070","5060","5050","h100","h200","gh200",
               "4090","4080","4070","4060","4050","3090","3080","3070","3060","3050",
               "2080","2070","2060","1660","1650","1080","1070","1060","1050"):
@@ -3909,6 +3982,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     # when served from HF) so online staleness damping sees the true gradient delay.
     _prev_ws = pool.get("weight_step")
     pool["weight_step"] = min(int(_prev_ws), _reported_step) if _prev_ws is not None else _reported_step
+    if pool["weight_step"] != _prev_ws: _persist_pool_weight_step(pool)
     metadata = {
         "taskId": pool["task_id"], "globalStep": _reported_step,
         "currentRound": round_state["current_round"],
@@ -4536,6 +4610,32 @@ def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int) -
     except Exception: pass
 
 
+def _drain_online_agg_queue() -> None:
+    """Apply the queued online pools in bounded batches (<= ONLINE_AGG_MAX_BATCH).
+
+    Pools that finished while _apply_lock was busy are coalesced instead of running N serial
+    single-pool aggregations back-to-back.
+    """
+    with _apply_lock:
+        while True:
+            with pool_lock:
+                if not _online_agg_queue:
+                    break
+                batch = _online_agg_queue[:ONLINE_AGG_MAX_BATCH]
+                del _online_agg_queue[:ONLINE_AGG_MAX_BATCH]
+            _persist_agg_started(batch)
+            try:
+                _wait_no_serving()
+                apply_round_aggregation(batch)
+            finally:
+                _persist_agg_finished(batch)
+                with pool_lock:
+                    _release_agg_deltas(batch)
+
+def _drain_restored_agg_queue() -> None:
+    try: _drain_online_agg_queue()
+    except Exception as e: log.exception(f"❌ Aggregation of restored pools failed: {e}")
+
 def _complete_pool_sync(pool: dict):
     pool_id = pool["pool_id"]
     out_entry = None
@@ -4605,41 +4705,15 @@ def _complete_pool_sync(pool: dict):
                                  "deltas": survivors,
                                  "target_steps": pool.get("target_steps"),
                                  "target_bs": _pool_bs, **stats}
-            _oq = globals().get("_online_agg_queue")
             if out_entry is not None and online:
                 _protect_agg_deltas([out_entry])
-                if _oq is not None:
-                    _oq.append(out_entry)
+                _persist_agg_queued(out_entry)
+                _online_agg_queue.append(out_entry)
             pools.pop(pool_id, None)
             _persist_pool_removed(pool_id)
         if out_entry is not None:
             if online:
-                # Coalesce any pools that finished while _apply_lock was busy into bounded
-                # batches (<= ONLINE_AGG_MAX_BATCH) instead of running N serial single-pool
-                # aggregations back-to-back.
-                if _oq is not None:
-                    _max_b = max(1, int(globals().get("ONLINE_AGG_MAX_BATCH", 8)))
-                    with _apply_lock:
-                        while True:
-                            with pool_lock:
-                                if not _oq:
-                                    break
-                                batch = _oq[:_max_b]
-                                del _oq[:_max_b]
-                            try:
-                                _wait_no_serving()
-                                apply_round_aggregation(batch)
-                            finally:
-                                with pool_lock:
-                                    _release_agg_deltas(batch)
-                else:
-                    try:
-                        with _apply_lock:
-                            _wait_no_serving()
-                            apply_round_aggregation([out_entry])
-                    finally:
-                        with pool_lock:
-                            _release_agg_deltas([out_entry])
+                _drain_online_agg_queue()
             else:
                 with pool_lock:
                     ready_pools.append(out_entry)
@@ -5762,11 +5836,12 @@ def _cleanup_tick():
         for _e in ready_pools:
             for _it in _e.get("deltas", []):
                 _live.add(str(_it[0]))
-        _live.update(_inflight_agg_deltas.keys())
+        _queued = set(_inflight_agg_deltas)      # can wait longer than 5 h behind a backlog
     _tn = time.time()
     for f in DELTA_TEMP_DIR.glob("delta_*.bin"):
         try:
             _age = _tn - f.stat().st_mtime
+            if str(f) in _queued: continue
             if _age > 18000 or (_age > 1800 and str(f) not in _live): f.unlink()
         except FileNotFoundError:
             pass  # removed by aggregation between glob and stat
@@ -9667,6 +9742,27 @@ def admin_list_bans(request: Request = None, secret: str = ""):
         "is_aggregating": round_state.get("is_aggregating", False)}
 
 # ============ PUBLIC STATS ============
+_STARTED_AT = time.time()
+
+
+@app.get("/health")
+async def health():
+    """Liveness for uptime checks and the site status pill.
+
+    Deliberately cheap: no model work, no disk, no locks. A monitor has to be able
+    to tell "the process is up" apart from "the process is gone" without competing
+    with a round for the coordinator's memory, and a missing /health makes a
+    healthy server look offline to anything that probes it.
+    """
+    return {
+        "status": "ok",
+        "round": int(round_state.get("current_round", 0) or 0),
+        "aggregating": bool(round_state.get("is_aggregating", False)),
+        "uptimeSeconds": round(time.time() - _STARTED_AT, 1),
+        "modelSize": int(MODEL_SIZE),
+    }
+
+
 @app.get("/api/stats")
 def get_stats(request: Request):
     recent = global_stats["lossHistory"][-10:]
@@ -9974,9 +10070,10 @@ async def startup():
         # Never reuse a round number: records and receipts are keyed by round.
         round_state["current_round"] = max(global_step + 1, (last.round + 1) if last else 0)
         _persist_round_state()
+    requeued = _restore_agg_queue()
     try:
         if not restored:
-            for f in DELTA_TEMP_DIR.glob("*.bin"): f.unlink()
+            _clear_pending_deltas()
             log.info("🧹 Cleared old pending delta files")
         else:
             log.info("🧹 Kept pending delta files referenced by the restored round")
@@ -10027,8 +10124,11 @@ async def startup():
     log.info(f"🔄 Initialized round {round_state['current_round']}")
     _log_hardening_summary()
     _log_cross_check_summary()
-    PUB.event("server_start", step=global_step, round=round_state["current_round"], users=len(users_db["users"]))
+    PUB.event("server_start", step=global_step, round=round_state["current_round"], users=len(users_db["users"]),
+              requeuedPools=requeued)
     log.info("=" * 60)
+    if requeued:
+        threading.Thread(target=_drain_restored_agg_queue, daemon=True).start()
 
 
 @app.on_event("shutdown")
