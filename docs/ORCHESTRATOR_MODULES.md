@@ -48,12 +48,18 @@ after a restart:
   `data/public_rounds.jsonl`)
 
 On boot, `startup()` calls `_restore_orchestrator_state()`. A round is restored
-only when its persisted state is `open` and its number is `global_step + 1`;
-otherwise the server starts the next round as before. Restore rebuilds:
+only when its persisted state is `open` and the step saved with it is not ahead
+of `global_step`; otherwise the server starts the next round as before. The
+saved step is usually behind, because online mode advances `global_step` while
+the round stays open. Restore rebuilds:
 
 - `round_state` (number, start time, duration, last aggregation, participating
   clients)
-- `pools`, `client_pool_map`, and their member lists
+- `pools` with their member lists and the steps their weights came from
+  (`base_step`, `weight_step`), which the staleness damping needs
+- `client_pool_map` for the members that still owe a delta
+- `active_clients` for every member, so the first cleanup pass counts their
+  silence from the restart
 - `db["tasks"]` from each pool's task metadata
 - live `task_tickets` (unconsumed and unexpired)
 - each pool's `deltas` mapping for submissions whose delta file still exists
