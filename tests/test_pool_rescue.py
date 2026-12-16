@@ -49,6 +49,7 @@ def _ns(**over):
         "global_step": 100,
         "_round_time_left_s": lambda: 7200.0,
         "PUB": _Pub(),
+        "_persist_pool_weight_step": lambda pool: None,
     }
     ns.update(over)
     return ns

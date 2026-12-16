@@ -1815,6 +1815,7 @@ def _restore_orchestrator_state() -> bool:
                     "target_lr": _restored_lr,
                     "target_warmup_steps": _restored_warmup,
                     "base_step": pv.base_step, "weight_step": pv.weight_step,
+                    "restored": True,
                     "round": pv.round, "deltas": dict(by_pool.get(pv.pool_id, {})),
                     "power": pv.power,
                 }
@@ -4324,9 +4325,9 @@ def _maybe_complete_pool(pool: dict) -> bool:
 def _rescue_deadline(pool: dict, now: float) -> Optional[float]:
     """When a rescue seat opened now would have to be done, or None if this pool can't have one."""
     if not MATCHMAKING.get("RESCUE_ENABLED", False): return None
-    if pool.get("power") or "rescue" in pool: return None
-    # Pools reloaded after a restart have no base_step (only _activate_pool sets it): they keep
-    # the old rule, so a pool that already had its rescue can't get a second one.
+    # The rescue seat is not saved, so a pool reloaded after a restart may already have had its
+    # one: those keep the old rule.
+    if pool.get("power") or pool.get("restored") or "rescue" in pool: return None
     base = pool.get("base_step")
     if base is None or global_step - int(base) > CROWDGPT_MAX_STALE_STEPS // 2: return None
     left = _round_time_left_s() - ROUND_END_MARGIN_S
