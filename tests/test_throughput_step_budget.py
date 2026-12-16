@@ -3,8 +3,9 @@
 The VRAM-based count gives a Radeon 890M iGPU (21.9 GB memory budget) ~1 368 micro-steps
 of 4 096 tokens; at ~450 tok/s that is ~3.5 h of training against a 75-min pool deadline,
 so its work is always discarded.  A member that reports its throughput must get a count
-it can finish inside STEP_BUDGET_FRACTION x POOL_COMPLETE_S; members that do not report
-one, and pools where nobody does, keep exactly the old count.
+it can finish inside STEP_BUDGET_FRACTION x POOL_COMPLETE_S.  A member that reports
+none (first task on the device, old client) BINDS at the assumed UNMEASURED_TOK_S
+instead of being ignored, until a measured task replaces the assumption.
 
 These run the real `_activate_pool` from server.py (extracted with ast, side effects stubbed).
 """
@@ -20,7 +21,7 @@ from typing import Dict, List, Optional, Tuple
 
 SERVER = Path(__file__).resolve().parents[1] / "server.py"
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-NAMES = ("_parse_tokens_per_sec", "_throughput_step_cap", "_round_time_left_s", "_round_step_cap", "_activate_pool",
+NAMES = ("_parse_tokens_per_sec", "_effective_tok_s", "_throughput_step_cap", "_round_time_left_s", "_round_step_cap", "_activate_pool",
          "_pool_target_warmup_steps", "_pool_target_lr")
 
 POOL_COMPLETE_S = 75 * 60
@@ -28,6 +29,14 @@ FRACTION = 0.6
 SEQ = 2048
 BS = 2
 ACCUM = 8
+UNMEASURED = 450.0
+UNMEASURED_CPU = 150.0
+
+
+def _assumed_fit(rate):
+    """Micro-steps the throughput cap allows at `rate` (accum-rounded, floored)."""
+    fit = int(FRACTION * POOL_COMPLETE_S * rate // (BS * SEQ))
+    return max(2 * ACCUM, fit // ACCUM * ACCUM)
 
 
 class _Pub:
@@ -43,7 +52,7 @@ def _vram_steps(vram_gb, base=500):
     return max(max(1, base // 5), min(base * 5, int(base * max(0.25, vram_gb / 8.0))))
 
 
-def _load(fraction=FRACTION):
+def _load(fraction=FRACTION, unmeasured=UNMEASURED, unmeasured_cpu=UNMEASURED_CPU):
     log = logging.getLogger("test_throughput_step_budget")
     log.addHandler(logging.NullHandler())
     ns = {
@@ -55,7 +64,8 @@ def _load(fraction=FRACTION):
         "save_dataset_state": lambda: None, "round_state": {"current_round": 7},
         "_cohort_seed": lambda pid: 1234, "client_hardware": {},
         "CROSS_CHECK": {"TARGET_LOCAL_STEPS": 500, "TARGET_BATCH_SIZE": BS, "TARGET_ACCUM_STEPS": ACCUM},
-        "MATCHMAKING": {"POOL_COMPLETE_S": POOL_COMPLETE_S, "STEP_BUDGET_FRACTION": fraction},
+        "MATCHMAKING": {"POOL_COMPLETE_S": POOL_COMPLETE_S, "STEP_BUDGET_FRACTION": fraction,
+                        "UNMEASURED_TOK_S": unmeasured, "UNMEASURED_CPU_TOK_S": unmeasured_cpu},
         "MODEL_CONFIG": {"maxSeqLen": SEQ},
         "ROUND_END_MARGIN_S": 300,
         "HARDEN": {"MAX_TOKENS_PER_SEC": 1_000_000.0},
@@ -85,12 +95,14 @@ class _Base(unittest.TestCase):
         return self.ns[name]
 
     def activate(self, *members, ns=None):
-        """members: (vram_gb, tok_s or None) as get_task stores them. Returns target_steps."""
+        """members: (vram_gb, tok_s or None[, backend]) as get_task stores them."""
         ns = ns or self.ns
         clients = []
-        for i, (vram, tok_s) in enumerate(members):
+        for i, member in enumerate(members):
+            vram, tok_s = member[0], member[1]
+            backend = member[2] if len(member) > 2 else "ROCM"
             key = f"ip:10.0.0.{i + 1}"
-            ns["client_hardware"][key] = {"vram_gb": vram, "bs": BS, "tok_s": tok_s}
+            ns["client_hardware"][key] = {"vram_gb": vram, "bs": BS, "tok_s": tok_s, "backend": backend}
             clients.append(key)
         pool = {"pool_id": "pool_t", "clients": clients}
         ns["_activate_pool"](pool)
@@ -131,15 +143,27 @@ class ThroughputCapTest(_Base):
         self.assertEqual(mixed, slow)
         self.assertLess(slow, fast)
 
-    def test_member_without_throughput_is_ignored(self):
+    def test_unmeasured_member_binds_at_the_assumed_rate(self):
         known_slow = self.activate((21.9, 450), (21.9, None), ns=_load())
         reversed_ = self.activate((21.9, None), (21.9, 450), ns=_load())
         both_slow = self.activate((21.9, 450), (21.9, 450), ns=_load())
         self.assertLess(both_slow, _vram_steps(21.9))
         self.assertEqual(known_slow, both_slow)
         self.assertEqual(reversed_, both_slow)
-        # Unknown (maybe slow) member + known fast member: the cap does not bind.
-        self.assertEqual(self.activate((21.9, 9000), (21.9, None), ns=_load()), _vram_steps(21.9))
+        # Unknown + known fast member: the unmeasured member binds at the assumed
+        # rate, so the pool is sized for it exactly as if it measured 450 tok/s.
+        self.assertEqual(self.activate((21.9, 9000), (21.9, None), ns=_load()), both_slow)
+        self.assertEqual(self.activate((21.9, 9000), (21.9, None), ns=_load()), _assumed_fit(UNMEASURED))
+
+    def test_unmeasured_cpu_binds_at_the_cpu_assumed_rate(self):
+        steps = self.activate((28.0, None, "CPU"), (28.0, None, "CPU"), ns=_load())
+        self.assertEqual(steps, _assumed_fit(UNMEASURED_CPU))
+        self.assertLess(steps, _assumed_fit(UNMEASURED))
+
+    def test_assumed_rate_zero_restores_ignore_unmeasured(self):
+        ns = _load(unmeasured=0.0, unmeasured_cpu=0.0)
+        self.assertEqual(self.activate((21.9, 9000), (21.9, None), ns=ns), _vram_steps(21.9))
+        self.assertEqual(self.activate((21.9, None), (21.9, None), ns=_load(unmeasured=0.0)), _vram_steps(21.9))
 
     def test_floor_is_two_optimizer_steps(self):
         with self.assertLogs("test_throughput_step_budget", level="WARNING") as cm:
@@ -169,23 +193,51 @@ class ThroughputCapTest(_Base):
 
 
 class NoThroughputTest(_Base):
-    """No member reports throughput: identical to origin/main (old clients)."""
+    """No member reports throughput: both bind at the assumed rate."""
 
-    def test_counts_match_the_vram_formula(self):
+    def test_counts_are_capped_at_the_assumed_fit(self):
         for vram in (0.5, 2.0, 4.0, 8.0, 9.07, 12.0, 16.0, 21.9, 24.0, 28.0, 80.0, 200.0):
-            self.assertEqual(self.activate((vram, None), (vram, None), ns=_load()), _vram_steps(vram), vram)
+            expected = min(_vram_steps(vram), _assumed_fit(UNMEASURED))
+            self.assertEqual(self.activate((vram, None), (vram, None), ns=_load()), expected, vram)
 
-    def test_slowest_vram_still_decides(self):
-        self.assertEqual(self.activate((24.0, None), (9.07, None)), _vram_steps(9.07))
+    def test_small_vram_pool_keeps_the_vram_count(self):
+        # Below the assumed fit the VRAM count still decides.
+        self.assertEqual(self.activate((24.0, None), (2.0, None)), _vram_steps(2.0))
 
-    def test_log_and_event_are_unchanged(self):
+    def test_log_and_event_mark_the_rate_assumed(self):
         with self.assertLogs("test_throughput_step_budget", level="INFO") as cm:
-            self.activate((9.07, None), (9.07, None))
+            steps = self.activate((9.07, None), (9.07, None))
         pacing = next(line for line in cm.output if "pacing:" in line)
-        self.assertIn("pacing: Slowest VRAM=9.1GB → targetLocalSteps=566;", pacing)
+        self.assertIn(f"slowest assumed {UNMEASURED:.0f} tok/s (unmeasured)", pacing)
+        self.assertIn(f"{_vram_steps(9.07)}→{steps}", pacing)
         _etype, fields = self.ns["PUB"].events[-1]
-        self.assertNotIn("tok_s", fields)
-        self.assertNotIn("vram_steps", fields)
+        self.assertEqual((fields["steps"], fields["tok_s"], fields["vram_steps"]),
+                         (steps, round(UNMEASURED), _vram_steps(9.07)))
+        self.assertIs(fields["tok_s_assumed"], True)
+
+
+class RoundCapUnmeasuredTest(_Base):
+    """The round-boundary cap also converts steps to seconds at the assumed rate."""
+
+    def _ns_with_round_left(self, left_s, **kw):
+        ns = _load(**kw)
+        ns["round_state"] = {"current_round": 7, "round_duration_hours": 3.0,
+                             "round_start_time": time.time() - (3.0 * 3600 - left_s)}
+        return ns
+
+    def test_unmeasured_member_is_capped_by_time_left(self):
+        ns = self._ns_with_round_left(left_s=3600.0)  # 3300 s usable after the 300 s margin
+        ns["client_hardware"] = {"c1": {"bs": BS, "tok_s": None, "backend": "ROCM"},
+                                 "c2": {"bs": BS, "tok_s": 9000.0, "backend": "CUDA"}}
+        steps, note = ns["_round_step_cap"]("pool_t", ["c1", "c2"], 5000)
+        fit = int(3300 * UNMEASURED // (BS * SEQ)) // ACCUM * ACCUM
+        self.assertEqual(steps, fit)
+        self.assertIn(f"(unmeasured assumed {UNMEASURED:.0f} tok/s)", note)
+
+    def test_assumed_rate_zero_leaves_the_count_alone(self):
+        ns = self._ns_with_round_left(left_s=3600.0, unmeasured=0.0)
+        ns["client_hardware"] = {"c1": {"bs": BS, "tok_s": None, "backend": "ROCM"}}
+        self.assertEqual(ns["_round_step_cap"]("pool_t", ["c1"], 5000), (5000, ""))
 
 
 class HostileHeaderTest(_Base):
@@ -209,7 +261,11 @@ class HostileHeaderTest(_Base):
             self.assertIsInstance(steps, int, raw)
             self.assertGreaterEqual(steps, 1, raw)
             self.assertLessEqual(steps, _vram_steps(21.9), raw)
-            if raw != "1e-300":     # a real (tiny) number may cap; junk must not
+            if tok_s is None:       # junk parses to "unmeasured": binds at the assumed rate
+                self.assertEqual(steps, _assumed_fit(UNMEASURED), raw)
+            elif raw == "1e-300":   # a real (tiny) number caps at the floor
+                self.assertEqual(steps, 2 * ACCUM, raw)
+            else:
                 self.assertEqual(steps, _vram_steps(21.9), raw)
 
     def test_task_endpoint_reads_the_header(self):
