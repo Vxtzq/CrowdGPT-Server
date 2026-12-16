@@ -23,7 +23,7 @@ TREE = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
 FUNCS = ("_persist_round_state", "_persist_pool_created", "_persist_pool_join", "_persist_pool_activated",
          "_persist_pool_weight_step", "_persist_pool_removed", "_persist_submission",
          "_restore_orchestrator_state", "_build_task_payload", "_maybe_complete_pool", "_pool_cleanup_tick",
-         "_task_alive_for", "_stale_pool_scale")
+         "_task_alive_for", "_stale_pool_scale", "_after_member_left", "_open_rescue_seat", "_rescue_deadline")
 A, B, C = "user:a:dev:1", "user:b:dev:1", "user:c:dev:1"
 
 
@@ -47,8 +47,11 @@ class Server:
                             "round_duration_hours": 3.0, "participating_clients": {}},
             "CROSS_CHECK": {"TARGET_LOCAL_STEPS": 500, "TARGET_BATCH_SIZE": 2, "TARGET_ACCUM_STEPS": 8,
                             "TARGET_AUTOCAST": "bf16", "TARGET_OPTIMIZER": "adamw8bit"},
-            "MATCHMAKING": {"POOL_COMPLETE_S": 4500, "FORMING_TIMEOUT_S": 60,
-                            "BF16_SOLO_DISSOLVE_S": 600, "FP32_SOLO_DISSOLVE_S": 600},
+            "MATCHMAKING": {"POOL_SIZE": 2, "POOL_COMPLETE_S": 4500, "FORMING_TIMEOUT_S": 60,
+                            "BF16_SOLO_DISSOLVE_S": 600, "FP32_SOLO_DISSOLVE_S": 600,
+                            "RESCUE_ENABLED": True, "RESCUE_MIN_LEFT_S": 900},
+            "CROWDGPT_MAX_STALE_STEPS": 64, "ROUND_END_MARGIN_S": 300, "_round_time_left_s": lambda: 7200.0,
+            "PUB": type("Pub", (), {"event": lambda *a, **k: None})(),
             "FL_CONFIG": {"IP_TIMEOUT_S": 900}, "STALE_DAMP_HALF_STEPS": 32.0,
             "_spawn_pool_completion": self.completed.append,
         }
@@ -144,6 +147,21 @@ def test_member_that_never_comes_back_is_still_evicted(tmp_path):
     new.active_clients[B] -= 901
     new._pool_cleanup_tick()
 
+    assert [p["pool_id"] for p in new.completed] == ["p1"]
+
+
+def test_restored_pool_gets_no_rescue_seat(tmp_path):
+    """The rescue seat is not saved, so after a restart the pool may already have had its one."""
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    old.deliver(old.train("p1", A, B, base_step=100), A)
+
+    new = restart(old, step=100)
+    assert new.pools["p1"]["base_step"] == 100
+    new.active_clients[B] -= 901
+    new._pool_cleanup_tick()
+
+    assert "rescue" not in new.pools["p1"]
     assert [p["pool_id"] for p in new.completed] == ["p1"]
 
 
