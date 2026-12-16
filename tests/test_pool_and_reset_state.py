@@ -1,6 +1,7 @@
 """Pool matching and reset state: who may share a pool, and what a reset must clear."""
 
 import ast
+import os
 import threading
 import time
 import unittest
@@ -83,9 +84,15 @@ class ResetClearsMomentumTest(unittest.TestCase):
         outer = {"grad": object(), "momentum": None, "rounds": 3}
         ns = _load(("_reset_weights_to_init",), {
             "build_init_weights": lambda: "init",
-            "torch": SimpleNamespace(randn=lambda n: _Scalable()),
+            "torch": SimpleNamespace(randn=lambda n: _Scalable(), manual_seed=lambda *a, **k: None),
             "ENG_PARAMS": 4, "loss_ratchet_state": {}, "_save_loss_state": lambda: None,
             "_WN_CACHE": {}, "_OUTER": outer,
+            # _reset_weights_to_init also re-seeds the round-token EMA and weight budget
+            "os": os, "_ROUND_TOKENS": {"est": 0.0, "seen": 0}, "_ROUND_WEIGHT": {"applied": 1.0},
+            "TARGET_TOKENS_PER_ROUND": 200_000_000,
+            "_ROUND_TOKENS_FILE": os.path.join(os.path.dirname(__file__), "no-such-round-tokens.json"),
+            "OUTER_MOMENTUM_FILE": Path(os.path.dirname(__file__)) / "no-such-outer-momentum.f32",
+            "log": SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None),
         })
         ns["_reset_weights_to_init"]()
         self.assertIsNone(outer["grad"])

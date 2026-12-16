@@ -9124,7 +9124,8 @@ def _round_ref_steps(local_steps=None) -> int:
     """Optimizer steps a round of `local_steps` chunks contains (A3's `n_ref`).
 
     Derived from mainline's own accumulation target: `ceil(chunks / TARGET_ACCUM_STEPS)`,
-    i.e. 16 steps for a 500-chunk round and 63 for a 2000-chunk round.  0 when unknown.
+    i.e. with the shipped default accum of 8: 63 steps for a 500-chunk round and 250 for
+    a 2000-chunk round (at accum=32 those are 16 and 63). 0 when unknown.
     """
     try: local = int(local_steps or 0)
     except (TypeError, ValueError): local = 0

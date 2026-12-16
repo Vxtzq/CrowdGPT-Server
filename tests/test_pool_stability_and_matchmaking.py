@@ -131,8 +131,11 @@ class TaskPayloadAndHfStalenessTests(unittest.TestCase):
                 "engram_bf16.safetensors": {"size": 50, "sha256": "b" * 64},
             },
             "_hf_resolve_url": lambda rev, fn: f"https://hf/{rev}/{fn}",
+            # _build_hf_weights_metadata reads the cached-revision list + snapshot registry;
+            # empty list keeps the current_hf_revision fallback this test exercises.
+            "_HF_REVISIONS": [], "_WEIGHT_SNAPSHOTS": {},
         }
-        _load(("_build_hf_weights_metadata",), ns)
+        _load(("_build_hf_weights_metadata", "_hf_metadata_from_entry"), ns)
         # Default HF_STALE_STEPS=0 requires exact step match
         self.assertIsNone(ns["_build_hf_weights_metadata"]("bf16"))
         self.assertIsNotNone(ns["_build_hf_weights_metadata"]("bf16", target_step=100))

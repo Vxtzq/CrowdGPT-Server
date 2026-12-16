@@ -335,6 +335,7 @@ class StreamingEngramSubmitTests(unittest.TestCase):
             "Optional": Optional, "Dict": Dict, "Request": object,
             "HTTPException": _DummyHTTPException,
             "MODEL_SIZE": model_size,
+            "MAX_SUBMIT_HEADER_BYTES": 4 * 1024 * 1024,   # process_decompressed_payload refuses oversized headers before reading
             "MODEL_CONFIG": {"dim": dim},
             "ENG_NUM_BUCKETS": 1000,
             "_ENGRAM_IO_ROWS": 8,

@@ -82,7 +82,9 @@ class UploadToAggregationTest(unittest.TestCase):
             "MODEL_SIZE", "ENG_NUM_BUCKETS", "global_weights", "global_engram_weights",
             "global_step", "get_current_user", "handle_checkpoints", "load_model_weights",
             "load_engram_weights", "round_state", "db", "pools", "task_tickets",
-            "client_hardware", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC")}
+            "client_hardware", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
+            "_EMB_SHARED_AT", "DENSE_DELTA_POLICY", "CROWDGPT_AGG_MODE")}
+        self._saved_env_mom = os.environ.get("CROWDGPT_OUTER_MOMENTUM")
         self._cfg = dict(server.MODEL_CONFIG)
         self._cc = dict(server.CROSS_CHECK)
         self._fl = dict(server.FL_CONFIG)
@@ -92,6 +94,14 @@ class UploadToAggregationTest(unittest.TestCase):
         # These cases exercise the *dense* path, so the deployment accepts dense here. The
         # refusal itself is covered by the two tests below.
         server.CLIENT_CODEC = "off"
+        # Dense test payloads carry no embproj1 schema and predate the projection anchor;
+        # the sparse-gate tests below opt into refusal via CLIENT_CODEC="sparse".
+        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"
+        server.DENSE_DELTA_POLICY = "reject"
+        # Round-mode aggregation (pool weights sum to 1) with outer momentum off: the
+        # values these tests assert are round-mode arithmetic, not online-mode.
+        server.CROWDGPT_AGG_MODE = "round"
+        os.environ["CROWDGPT_OUTER_MOMENTUM"] = "0"
         server.MODEL_CONFIG["dim"] = ENG_DIM
         server.ENG_NUM_BUCKETS = ENG_BUCKETS
         server.global_weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
@@ -131,6 +141,10 @@ class UploadToAggregationTest(unittest.TestCase):
     def tearDown(self):
         for k, v in self._saved.items():
             setattr(server, k, v)
+        if self._saved_env_mom is None:
+            os.environ.pop("CROWDGPT_OUTER_MOMENTUM", None)
+        else:
+            os.environ["CROWDGPT_OUTER_MOMENTUM"] = self._saved_env_mom
         server.MODEL_CONFIG = self._cfg
         server.CROSS_CHECK = self._cc
         server.FL_CONFIG = self._fl

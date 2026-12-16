@@ -77,7 +77,10 @@ class AggregationV2Test(unittest.TestCase):
             load_engram_weights=server.load_engram_weights,
             events=[],
             anchor=dict(server._ANCHOR),
+            agg_mode=server.CROWDGPT_AGG_MODE,
+            outer_momentum_file=server.OUTER_MOMENTUM_FILE,
         )
+        self._saved_env_mom = os.environ.get("CROWDGPT_OUTER_MOMENTUM")
         server.MODEL_SIZE = MODEL_SIZE
         server.MODEL_CONFIG["dim"] = ENG_DIM
         server.ENG_NUM_BUCKETS = ENG_BUCKETS
@@ -91,6 +94,15 @@ class AggregationV2Test(unittest.TestCase):
         server.FL_CONFIG["MIN_LR_MULT"] = 1.0
         server.FL_CONFIG["MAX_WEIGHT_NORM"] = 1e10
         server.FL_CONFIG["MAX_DELTA_APPLY_NORM"] = 12000.0
+        # These tests pin the round-mode arithmetic they were written against; the shipped
+        # defaults are now online agg mode, DiLoCo outer momentum 0.7, and accum 8 (which
+        # scales every round-reference step count by 4 vs the accum-32 mapping below).
+        server.CROWDGPT_AGG_MODE = "round"
+        os.environ["CROWDGPT_OUTER_MOMENTUM"] = "0"
+        server.CROSS_CHECK["TARGET_ACCUM_STEPS"] = 32
+        # The momentum velocity is a disk memmap that survives _OUTER["grad"]=None; give
+        # each test a fresh (zeroed) buffer file so no stale velocity leaks between tests.
+        server.OUTER_MOMENTUM_FILE = Path(self.tmp) / "outer_momentum.f32"
         server.HARDEN["LOSS_CHECK_MODE"] = "on"      # skip handle_checkpoints()
         server.handle_checkpoints = lambda: None
         server.load_model_weights = lambda: None
@@ -114,6 +126,12 @@ class AggregationV2Test(unittest.TestCase):
         server.load_model_weights = self._saved["load_model_weights"]
         server.load_engram_weights = self._saved["load_engram_weights"]
         server._ANCHOR = self._saved["anchor"]
+        server.CROWDGPT_AGG_MODE = self._saved["agg_mode"]
+        server.OUTER_MOMENTUM_FILE = self._saved["outer_momentum_file"]
+        if self._saved_env_mom is None:
+            os.environ.pop("CROWDGPT_OUTER_MOMENTUM", None)
+        else:
+            os.environ["CROWDGPT_OUTER_MOMENTUM"] = self._saved_env_mom
 
     # ------------------------------------------------------------------ aggregator anchoring
     def test_anchor_step_is_off_by_default(self):
@@ -302,14 +320,22 @@ class AggregationV2Test(unittest.TestCase):
                 return kw
         return None
 
-    def test_outer_momentum_is_off_by_default(self):
-        """No CROWDGPT_OUTER_MOMENTUM means weighted-mean SGD, exactly as shipped."""
-        p = write_delta(self.delta_path("plain"), [0.1 * (i + 1) for i in range(MODEL_SIZE)])
-        server.apply_round_aggregation([self.pool("a", [(p, 1.0)])])
-        ev = self._last_event("aggregation")
-        self.assertEqual(ev["outerMomentum"], 0.0)
-        # 0.1*(1..8) = 3.6 in decimal; the wire is bf16, so compare loosely.
-        self.assertAlmostEqual(float(server.global_weights.sum()), 3.6, places=2)
+    def test_outer_momentum_defaults_to_di_loc_beta(self):
+        """No CROWDGPT_OUTER_MOMENTUM: shipped default is the DiLoCo beta (0.7, server.py).
+
+        First step from v=0 is lr*(1+beta)*S, so the plain 3.6-sum delta lands at 3.6*1.7.
+        """
+        os.environ.pop("CROWDGPT_OUTER_MOMENTUM", None)
+        server._OUTER["grad"] = None
+        try:
+            p = write_delta(self.delta_path("plain"), [0.1 * (i + 1) for i in range(MODEL_SIZE)])
+            server.apply_round_aggregation([self.pool("a", [(p, 1.0)])])
+            ev = self._last_event("aggregation")
+            self.assertEqual(ev["outerMomentum"], 0.7)
+            # 0.1*(1..8) = 3.6 in decimal; the wire is bf16, so compare loosely.
+            self.assertAlmostEqual(float(server.global_weights.sum()), 3.6 * 1.7, places=1)
+        finally:
+            server._OUTER["grad"] = None
 
     def test_outer_momentum_carries_the_previous_gradient(self):
         """DiLoCo's Nesterov step: v_t = beta*v_{t-1} - S_t, w_t = w_{t-1} + lr*(1+beta)*S_t - lr*beta^2*v_{t-1}.
@@ -324,11 +350,8 @@ class AggregationV2Test(unittest.TestCase):
         saved_mom = os.environ.pop("CROWDGPT_OUTER_MOMENTUM", None)
         try:
             runs = {}
-            for label, mom in (("plain", None), ("mom", "0.9")):
-                if mom is None:
-                    os.environ.pop("CROWDGPT_OUTER_MOMENTUM", None)
-                else:
-                    os.environ["CROWDGPT_OUTER_MOMENTUM"] = mom
+            for label, mom in (("plain", "0"), ("mom", "0.9")):
+                os.environ["CROWDGPT_OUTER_MOMENTUM"] = mom
                 server._OUTER["grad"] = None
                 server.global_weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
                 server.global_step = 0
@@ -654,12 +677,10 @@ class AggregationV2Test(unittest.TestCase):
     def test_expected_init_norm_matches_the_documented_init(self):
         server.INIT_MODE = "ln_identity"
         real = self._saved["MODEL_CONFIG"]
-        n_ln_w = sum(n for _o, n, f in server.flat_ln_slices(real) if f == 1.0)
-        total = server.calculate_model_size(real)
-        self.assertAlmostEqual(server.expected_init_norm(real),
-                               math.sqrt(4e-4 * (total - 2 * n_ln_w) + n_ln_w), places=3)
-        # 581.7 with ln=1, 512.9 with the v1 flat draw (the number PLAN.md §4 quotes)
-        self.assertAlmostEqual(server.expected_init_norm(real), 581.66, places=1)
+        # 528.4 with ln=1: the residual out-projections are scaled by 1/sqrt(2*n_layers),
+        # which lowers the naive ln-only formula (581.7) — see expected_init_norm.
+        # 512.9 with the v1 flat draw (the number PLAN.md §4 quotes)
+        self.assertAlmostEqual(server.expected_init_norm(real), 528.37, places=1)
         server.INIT_MODE = "flat"
         self.assertAlmostEqual(server.expected_init_norm(real), 512.95, places=1)
 
@@ -675,12 +696,19 @@ class RoundRefStepsTest(unittest.TestCase):
     own accumulation target (TARGET_ACCUM_STEPS=32)."""
 
     def test_steps_follow_the_round_length(self):
-        self.assertEqual(server._round_ref_steps(500), 16)    # 8 GB card
-        self.assertEqual(server._round_ref_steps(250), 8)     # 4 GB card
-        self.assertEqual(server._round_ref_steps(2000), 63)   # 32 GB card
-        self.assertEqual(server._round_ref_steps(2500), 79)   # 80 GB card
-        self.assertEqual(server._round_ref_steps(0), 0)
-        self.assertEqual(server._round_ref_steps(None), 0)
+        old = dict(server.CROSS_CHECK)
+        try:
+            # The mapping below is at accum=32 (this test's documented reference); the
+            # shipped default accum is 8, which scales every entry by 4.
+            server.CROSS_CHECK["TARGET_ACCUM_STEPS"] = 32
+            self.assertEqual(server._round_ref_steps(500), 16)    # 8 GB card
+            self.assertEqual(server._round_ref_steps(250), 8)     # 4 GB card
+            self.assertEqual(server._round_ref_steps(2000), 63)   # 32 GB card
+            self.assertEqual(server._round_ref_steps(2500), 79)   # 80 GB card
+            self.assertEqual(server._round_ref_steps(0), 0)
+            self.assertEqual(server._round_ref_steps(None), 0)
+        finally:
+            server.CROSS_CHECK.clear(); server.CROSS_CHECK.update(old)
 
     def test_reference_honours_a_custom_accum(self):
         old = dict(server.CROSS_CHECK)
