@@ -13,7 +13,6 @@ The model and the client are described in the [client repository](https://github
 - Python 3.11 or 3.12 (the Docker image uses `python:3.12-slim`).
 - The packages in `requirements.txt`: FastAPI, Uvicorn, PyTorch, NumPy, slowapi, huggingface_hub, safetensors, cryptography, requests and psutil.
 - Free disk: the server refuses new tasks below 10 GB and new uploads below 4 GB.
-- Publishing to Hugging Face uses the `HF_TOKEN` constant near the top of `server.py`. It is empty in this repository and is not read from the environment, so publishing is off.
 
 ## Run
 
@@ -21,23 +20,24 @@ The model and the client are described in the [client repository](https://github
 git clone https://github.com/Vxtzq/CrowdGPT-Server.git
 cd CrowdGPT-Server
 pip install -r requirements.txt
-
-export CROWDGPT_ADMIN_SECRET="$(openssl rand -hex 32)"
 python server.py                  # listens on 0.0.0.0:5006
 ```
+
+Two values are set near the top of `server.py`, and both are empty in this repository. `ADMIN_SECRET` protects the `/api/admin/*` routes; while it is empty they refuse every call. `HF_TOKEN` is a Hugging Face write token; while it is empty the weights are not published. Generate a secret with `openssl rand -hex 32`.
 
 With Docker:
 
 ```bash
-cp .env.example .env              # set CROWDGPT_ADMIN_SECRET and CROWDGPT_PUBLIC_URL
+cp .env.example .env              # docker compose requires CROWDGPT_ADMIN_SECRET and CROWDGPT_PUBLIC_URL
 docker compose up -d --build
 ```
+
+`server.py` does not read `CROWDGPT_ADMIN_SECRET` or `HF_TOKEN` from the environment, so set `ADMIN_SECRET` (and `HF_TOKEN` to publish) in `server.py` before building the image.
 
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) covers systemd, reverse proxies, password recovery and backups; [Run your own server](https://crowdgpt.net/docs/run-a-server/) is a shorter guide for experiments or for training a different model with your own group.
 
 | Variable | Needed | Description |
 |---|---|---|
-| `CROWDGPT_ADMIN_SECRET` | Always | Secret for the `/api/admin/*` routes |
 | `CROWDGPT_PUBLIC_URL` | Public servers | URL the server gives to clients; default `https://server.crowdgpt.net` |
 | `CROWDGPT_TRUSTED_PROXIES` | Behind a proxy or tunnel | Address range of the proxy, so per-IP limits and bans see the real client |
 | `CROWDGPT_SMTP_HOST`, `_PORT`, `_FROM`, `_USERNAME`, `_PASSWORD` | For password recovery | Mail server, see [Password recovery](docs/DEPLOYMENT.md#password-recovery) |
