@@ -680,6 +680,13 @@ class AggregationV2Test(unittest.TestCase):
         # 528.4 with ln=1: the residual out-projections are scaled by 1/sqrt(2*n_layers),
         # which lowers the naive ln-only formula (581.7) — see expected_init_norm.
         # 512.9 with the v1 flat draw (the number PLAN.md §4 quotes)
+        n_ln_w = sum(n for _o, n, f in server.flat_ln_slices(real) if f == 1.0)
+        total = server.calculate_model_size(real)
+        _g = server.residual_init_gain(real)
+        _scaled = sum(n for _o, n in server.flat_residual_out_slices(real))
+        self.assertAlmostEqual(server.expected_init_norm(real),
+                               math.sqrt(4e-4 * (total - 2 * n_ln_w) + 4e-4 * (_g * _g - 1.0) * _scaled + n_ln_w),
+                               places=3)
         self.assertAlmostEqual(server.expected_init_norm(real), 528.37, places=1)
         server.INIT_MODE = "flat"
         self.assertAlmostEqual(server.expected_init_norm(real), 512.95, places=1)
