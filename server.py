@@ -267,6 +267,7 @@ _open_orchestrator()
 
 MAX_CHUNK_BYTES = 80 * 1024 * 1024
 MAX_DIRECT_BODY_BYTES = 90 * 1024 * 1024
+MAX_SUBMIT_HEADER_BYTES = 4 * 1024 * 1024   # a submit header is metadata JSON, never delta bytes
 MAX_TOTAL_UPLOAD_BYTES = 3 * 1024 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
 MAX_CHUNKS = 512
@@ -1997,7 +1998,14 @@ HARDEN = {
     "MIN_FREE_DISK_UPLOAD_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_UPLOAD_BYTES", 4 * 1024**3),
     "MAX_OPEN_UPLOADS": _env_int("CROWDGPT_MAX_OPEN_UPLOADS", 0),   # 0 = no cap, everyone can upload
     "MAX_CONCURRENT_UPLOADS": _env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6),
-    "UPLOAD_SLOT_WAIT_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 800),
+    "UPLOAD_SLOT_WAIT_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 60),
+    # The async finalize runs on a background thread with no proxy in front of it, so it
+    # waits for a slot instead of failing fast: the client polls /fl/submit/status until
+    # its 900 s deadline (SUBMIT_TRANSIENT_BUDGET_S, client.py `_await_async_finalize`)
+    # and treats a stored 503 as a lost round. That budget must also cover assembly
+    # (which precedes the wait) and processing after the slot is acquired, so the wait
+    # defaults to 480 s, leaving ~420 s of headroom.
+    "UPLOAD_SLOT_WAIT_ASYNC_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_ASYNC_S", 480),
     "MAX_PENDING_DELTAS": _env_int("CROWDGPT_MAX_PENDING_DELTAS", 0),
     "LOSS_CHECK_MODE": os.getenv("CROWDGPT_LOSS_CHECK_MODE", "off").strip().lower(),
     "LOSS_CHECK_URL": os.getenv("CROWDGPT_LOSS_CHECK_URL", "").strip(),
@@ -6337,12 +6345,40 @@ threading.Thread(target=hf_status_loop, daemon=True).start()
 threading.Thread(target=status_writer_loop, daemon=True).start()
 
 # ============ SUBMISSION PROCESSING ============
+def _read_submit_header_task_id(dec_path: str) -> Optional[str]:
+    """taskId from a payload header, or None when it cannot be read safely.
+
+    The 4-byte length is client-controlled: a forged one would make the server read a whole
+    delta into memory just to look for a taskId, so anything above MAX_SUBMIT_HEADER_BYTES is
+    refused without reading.
+    """
+    try:
+        with open(dec_path, 'rb') as f:
+            raw = f.read(4)
+            if len(raw) < 4: return None
+            n = int.from_bytes(raw, "little")
+            if n == 0 or n > MAX_SUBMIT_HEADER_BYTES:
+                log.warning(f"⚠️ submit header length {n:,} refused (cap {MAX_SUBMIT_HEADER_BYTES:,} B)")
+                return None
+            body = json.loads(f.read(n).decode("utf-8"))
+        tid = body.get("taskId") if isinstance(body, dict) else None
+        return str(tid) if tid else None
+    except Exception:
+        return None
+
 def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
     _ticket_reason = _ticket_rejection(client_key,
         task_id=((init_meta or {}).get("taskId")),
         ticket_id=((init_meta or {}).get("ticketId")))
     if _ticket_reason in ("ticket_expired", "ticket_mismatch", "ticket_task_mismatch",
                           "ticket_consumed", "base_weights_changed"):
+        _fb_tid = (init_meta or {}).get("taskId") or _read_submit_header_task_id(dec_path)
+        # base_weights_changed is checked before `consumed` in _ticket_rejection, so a
+        # landed delta retried late (online mode advances global_step per pool) must
+        # still replay when _already_submitted proves the delta landed.
+        if _ticket_reason in ("ticket_consumed", "ticket_expired", "base_weights_changed") and _already_submitted(client_key, _fb_tid):
+            log.info(f"♻️ {client_key}: retry after a lost response; delta already stored, replaying success")
+            return _duplicate_response("already_submitted", client_key)
         log.warning(f"🚫 {client_key}: ticket rejected ({_ticket_reason})")
         raise HTTPException(status_code=403, detail={"reason": _ticket_reason})
     _receipt_reason = _check_receipt(client_key, init_meta)
@@ -6355,6 +6391,8 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             payload_len_bytes = dec_f.read(4)
             if len(payload_len_bytes) < 4: raise HTTPException(status_code=400, detail="Invalid payload")
             payload_len = struct.unpack('<I', payload_len_bytes)[0]
+            if payload_len > MAX_SUBMIT_HEADER_BYTES:
+                raise HTTPException(status_code=400, detail="Header too large")
             payload_bytes = dec_f.read(payload_len)
             if len(payload_bytes) < payload_len: raise HTTPException(status_code=400, detail="Incomplete JSON")
             body = json.loads(payload_bytes.decode('utf-8'))
@@ -6920,6 +6958,34 @@ def _duplicate_response(reason: str, client_key: str = "") -> dict:
             pass
     return {"status": "success", "duplicate": True, "reason": reason, "globalStep": global_step,
             "normalized": False, "round": round_state["current_round"], "loss": None, "savedPath": None}
+def _already_submitted(client_key: str, task_id: Optional[str]) -> bool:
+    """True when this client's delta for the task is already stored in its pool.
+
+    A submit whose response was lost (proxy 524/502 after the coordinator had
+    accepted the delta) is retried with the same, now-consumed ticket. Answering
+    from the pool turns that retry into a replay of the landed outcome instead
+    of a ticket_consumed 403 the client reports as a lost round.
+    """
+    if not client_key or not task_id: return False
+    _tm = db["tasks"].get(task_id) if isinstance(db, dict) else None
+    _pool_id = _tm.get("poolId") if _tm else None
+    _pool = pools.get(_pool_id) if _pool_id else None
+    if _pool and client_key in _pool.get("deltas", {}): return True
+    # The pool row is popped as soon as the pool completes — often before a
+    # lost-response retry arrives (and the retrying client is usually the last
+    # member, whose submit completed the pool). The participating-clients
+    # record and the ORCH submission log survive the pop within the round.
+    _pc = round_state.get("participating_clients") if isinstance(round_state, dict) else None
+    _entry = _pc.get(client_key) if isinstance(_pc, dict) else None
+    if _entry and _entry.get("submitted") and (not _pool_id or _entry.get("poolId") == _pool_id): return True
+    if ORCH is not None and _pool_id:
+        try:
+            return any(s.client_key == client_key
+                       for s in ORCH.submission.load_submissions(pool_id=_pool_id))
+        except Exception:
+            return False
+    return False
+
 def _issue_ticket(client_key: str, task_id: str):
     with shard_lock:
         t = task_tickets.get(client_key)
@@ -6944,8 +7010,17 @@ def _bounded_tokens(body: dict, client_key: str, local_steps: int) -> int:
         log.warning(f"⚠️ {client_key}: tokens {claimed:,} clamped to {cap:,}")
         claimed = cap
     return claimed
-def _guarded_process(path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict]):
-    if not upload_slots.acquire(timeout=HARDEN["UPLOAD_SLOT_WAIT_S"]):
+def _guarded_process(path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict],
+                     slot_wait_s: Optional[float] = None):
+    # Fail fast when no slot is free instead of queueing inside the request: a
+    # proxied submit is cut by the proxy timeout (~100s, HTTP 524) long before
+    # the old 800s wait expired, while the queued work then ran anyway and
+    # consumed the ticket the client had written off. A 503 + Retry-After lets
+    # the client wait outside the request (chunked finalize is resumable).
+    wait_s = HARDEN["UPLOAD_SLOT_WAIT_S"] if slot_wait_s is None else slot_wait_s
+    try: wait_s = max(1.0, float(wait_s))
+    except Exception: wait_s = float(HARDEN["UPLOAD_SLOT_WAIT_S"])
+    if not upload_slots.acquire(timeout=wait_s):
         raise HTTPException(status_code=503, detail="Server busy", headers={"Retry-After": "120"})
     try: return process_compressed_payload(path, client_ip, client_key, request, init_meta)
     finally: upload_slots.release()
@@ -8986,12 +9061,7 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
         if not up: raise HTTPException(404, "Unknown uploadId")
         if up.get("status") != "open": raise HTTPException(409, "Upload not open")
         if index < 0 or index >= up["chunks"]: raise HTTPException(400, "Chunk out of range")
-        cur_user = get_current_user(request)
-        if up.get("user_uuid") is not None:
-            if not cur_user or cur_user["uuid"] != up["user_uuid"]: raise HTTPException(403, "Owner mismatch")
-        else:
-            if up.get("client_key") and get_client_key(request) != up["client_key"]:
-                raise HTTPException(403, "Owner mismatch")
+        _assert_upload_owner(up, request)
         up_dir = up["dir"]; up["last_activity"] = time.time()
         chunk_limit = up["chunk_size"]
     part_tmp = up_dir / f"part_{index:06d}.tmp"
@@ -9049,6 +9119,187 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
             if part_tmp.exists(): part_tmp.unlink()
         except Exception: pass
 
+# Async finalize registry: uploadId -> {"done": bool, "result": dict|None,
+#   "error_status": int, "error_detail": object, "finished_at": float,
+#   "owner_uuid": str|None, "owner_key": str|None}
+# Success stores a terminal (done) entry. Failures store NON-terminal error
+# entries (done=False + error fields): the failed upload reverts to "open" with
+# its chunks intact, so a later async finalize clears the entry and respawns.
+# A proxied finalize is cut by the proxy timeout (~100s, HTTP 524) while the
+# coordinator keeps working. Answering 202 and letting the client poll the
+# stored outcome keeps the heavy processing but moves the wait off the
+# proxied request; the synchronous path below is unchanged for older clients.
+_FINALIZE_RESULTS: Dict[str, dict] = {}
+_FINALIZE_RESULT_TTL_S = 1800
+# Bounds background finalizes (one assembled multi-GB file each, held across the
+# async slot wait) at the same concurrency the sync upload lane allows.
+_ASYNC_FINALIZE_SLOTS = threading.BoundedSemaphore(max(1, HARDEN["MAX_CONCURRENT_UPLOADS"]))
+
+def _purge_finalize_results():
+    """Drop finished entries past TTL. Runs under uploads_lock: callers invoke it
+    outside the lock while finalize threads insert under it."""
+    now = time.time()
+    with uploads_lock:
+        for _id in [k for k, v in _FINALIZE_RESULTS.items()
+                    if (v.get("done") or v.get("error_status") is not None)
+                    and now - v.get("finished_at", now) > _FINALIZE_RESULT_TTL_S]:
+            _FINALIZE_RESULTS.pop(_id, None)
+
+def _finalize_entry_response(entry):
+    if entry.get("result") is not None: return JSONResponse(entry["result"])
+    return JSONResponse({"detail": entry.get("error_detail")}, status_code=entry.get("error_status", 500))
+
+def _upload_owner(up: Optional[dict]):
+    """(user_uuid, client_key) recorded for an upload row — the ownership _finalize_upload enforces."""
+    if not up: return None, None
+    return up.get("user_uuid"), up.get("client_key")
+
+def _caller_owns_upload(request: Request, owner_uuid: Optional[str], owner_key: Optional[str]) -> bool:
+    """Same precedence as _finalize_upload: user_uuid wins over client_key; no owner recorded -> open."""
+    if owner_uuid is not None:
+        cu = get_current_user(request)
+        return bool(cu) and cu.get("uuid") == owner_uuid
+    if owner_key:
+        return get_client_key(request) == owner_key
+    return True
+
+def _assert_upload_owner(up: dict, request: Request) -> None:
+    if up.get("user_uuid") is not None:
+        cur_user = get_current_user(request)
+        if not cur_user or cur_user["uuid"] != up["user_uuid"]: raise HTTPException(403, "Owner mismatch")
+    elif up.get("client_key") and get_client_key(request) != up["client_key"]:
+        raise HTTPException(403, "Owner mismatch")
+
+def _run_async_finalize(request: Request, data: dict, upload_id: str):
+    # Errors are stored NON-terminal (done=False + error fields): _finalize_upload's
+    # finally reverts the upload to "open" with its chunks intact, so the upload is
+    # retryable — a later async finalize clears the errored entry and respawns, and
+    # the poll surfaces the error immediately instead of a stale terminal replay.
+    try:
+        try:
+            result = _finalize_upload(request, data, upload_id, slot_wait_s=HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"],
+                                      claimed=True)
+            if isinstance(result, JSONResponse):  # ORCH replay path inside _finalize_upload
+                try: payload = json.loads(bytes(result.body))
+                except Exception: payload = {"status": "success"}
+            else:
+                payload = result
+            if isinstance(payload, dict) and payload.get("duplicate") and \
+                    payload.get("reason") in ("round_ended_during_upload", "stale_round"):
+                # The async slot wait outlasts the round: surface a retryable
+                # 503 (retry next round) instead of a success-shaped duplicate the
+                # client cannot act on.
+                raise HTTPException(status_code=503,
+                                    detail={"reason": payload["reason"],
+                                            "message": "Round ended during upload; retry next round"},
+                                    headers={"Retry-After": "120"})
+            entry = {"done": True, "result": payload, "finished_at": time.time()}
+        except HTTPException as e:
+            entry = {"done": False, "result": None, "error_status": e.status_code,
+                     "error_detail": e.detail, "finished_at": time.time()}
+        except Exception as e:
+            log.error(f"❌ Async finalize failed for {upload_id}: {e}")
+            entry = {"done": False, "result": None, "error_status": 500,
+                     "error_detail": f"Finalize failed: {e}", "finished_at": time.time()}
+        with uploads_lock:
+            _prev = _FINALIZE_RESULTS.get(upload_id) or {}
+            entry.setdefault("owner_uuid", _prev.get("owner_uuid"))
+            entry.setdefault("owner_key", _prev.get("owner_key"))
+            _FINALIZE_RESULTS[upload_id] = entry
+    finally:
+        _ASYNC_FINALIZE_SLOTS.release()
+
+def _start_async_finalize(request: Request, data: dict, upload_id: str):
+    """Register + spawn finalize processing. Returns 202 while it runs, or the
+    terminal replay when this upload already finished."""
+    _purge_finalize_results()
+    client_key = get_client_key(request)
+    with uploads_lock:
+        entry = _FINALIZE_RESULTS.get(upload_id)
+        up = _active_uploads.get(upload_id)
+    if entry is not None:
+        # The registry is not a capability: only the upload's owner may read or
+        # respawn its entry (404 for anyone else — no existence oracle).
+        _ou, _ok = entry.get("owner_uuid"), entry.get("owner_key")
+        if _ou is None and _ok is None and up is not None:
+            _ou, _ok = _upload_owner(up)
+        if not _caller_owns_upload(request, _ou, _ok):
+            return JSONResponse({"detail": "Unknown uploadId"}, status_code=404)
+        if entry.get("done"): return _finalize_entry_response(entry)
+        if entry.get("error_status") is None:
+            return JSONResponse({"status": "finalizing"}, status_code=202)
+        with uploads_lock:  # errored entries are non-terminal: clear and respawn below
+            _FINALIZE_RESULTS.pop(upload_id, None)
+    if up is None:
+        # ORCH lookup outside uploads_lock: it runs SQLite I/O under the store lock.
+        if ORCH is not None:
+            _replay = ORCH.submission.get_upload_result(upload_id, client_key=client_key)
+            if _replay is not None: return JSONResponse(_replay)
+        if data.get("taskId") and _already_submitted(client_key, str(data["taskId"])):
+            return JSONResponse(_duplicate_response("already_submitted", client_key))
+        raise HTTPException(404, "Unknown uploadId")
+    # Ownership is validated BEFORE registering/spawning: a third party who knows
+    # the uploadId must not be able to poison the victim's entry (the spawn thread
+    # would store its own 403 as the upload's outcome).
+    _assert_upload_owner(up, request)
+    with uploads_lock:
+        if _FINALIZE_RESULTS.get(upload_id) is not None:
+            return JSONResponse({"status": "finalizing"}, status_code=202)
+        up = _active_uploads.get(upload_id)
+        if up is None: raise HTTPException(404, "Unknown uploadId")
+        if up.get("status") == "finalizing":
+            return JSONResponse({"status": "finalizing"}, status_code=202)
+        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
+        # Bound background finalizes BEFORE assembly (each holds an assembled
+        # multi-GB file): beyond the budget, fail fast instead of spawning.
+        if not _ASYNC_FINALIZE_SLOTS.acquire(blocking=False):
+            raise HTTPException(503, "Server busy", headers={"Retry-After": "30"})
+        # Register pending and flip the status under the same lock so a racing
+        # sync finalize or chunk upload cannot process the upload twice.
+        _FINALIZE_RESULTS[upload_id] = {"done": False, "owner_uuid": up.get("user_uuid"),
+                                        "owner_key": up.get("client_key")}
+        up["status"] = "finalizing"; up["last_activity"] = time.time()
+    try:
+        threading.Thread(target=_run_async_finalize, args=(request, data, upload_id),
+                         daemon=True, name=f"crowd-finalize-{upload_id[:8]}").start()
+    except Exception:
+        _ASYNC_FINALIZE_SLOTS.release()
+        with uploads_lock:
+            _FINALIZE_RESULTS.pop(upload_id, None)
+            _cur = _active_uploads.get(upload_id)
+            if _cur is not None and _cur.get("status") == "finalizing": _cur["status"] = "open"
+        raise HTTPException(503, "Server busy", headers={"Retry-After": "30"})
+    return JSONResponse({"status": "finalizing"}, status_code=202)
+
+def _finalize_status(upload_id: str, request: Request, task_id: Optional[str] = None):
+    """Poll outcome for an async finalize: stored result/error, 202 while running, else 404/replay."""
+    _purge_finalize_results()
+    client_key = get_client_key(request)
+    with uploads_lock:
+        entry = _FINALIZE_RESULTS.get(upload_id)
+        up = _active_uploads.get(upload_id)
+    if entry is not None:
+        # Only the upload's owner may read its entry — 404 for anyone else, so the
+        # poll cannot be used as a cross-client read or existence oracle.
+        _ou, _ok = entry.get("owner_uuid"), entry.get("owner_key")
+        if _ou is None and _ok is None and up is not None:
+            _ou, _ok = _upload_owner(up)
+        if not _caller_owns_upload(request, _ou, _ok):
+            return JSONResponse({"detail": "Unknown uploadId"}, status_code=404)
+        if entry.get("done") or entry.get("error_status") is not None:
+            return _finalize_entry_response(entry)
+        return JSONResponse({"status": "finalizing"}, status_code=202)
+    if ORCH is not None:
+        _replay = ORCH.submission.get_upload_result(upload_id, client_key=client_key)
+        if _replay is not None: return JSONResponse(_replay)
+    if up is not None:
+        if not _caller_owns_upload(request, *_upload_owner(up)):
+            return JSONResponse({"detail": "Unknown uploadId"}, status_code=404)
+        return JSONResponse({"status": "finalizing"}, status_code=202)
+    if task_id and _already_submitted(client_key, str(task_id)):
+        return JSONResponse(_duplicate_response("already_submitted", client_key))
+    return JSONResponse({"detail": "Unknown uploadId"}, status_code=404)
+
 @app.post("/fl/submit/finalize")
 async def submit_finalize(request: Request):
     _reason = _banned_reason(request)
@@ -9060,10 +9311,27 @@ async def submit_finalize(request: Request):
     except Exception: raise HTTPException(400, "Invalid JSON")
     upload_id = data.get("uploadId")
     if not _valid_upload_id(upload_id): raise HTTPException(400, "Invalid uploadId")
+    if data.get("async"):
+        # Registering/spawning is a dict write + thread start — keep it off the bounded
+        # upload executor so a burst of heavy submits cannot delay the 202.
+        return await run_in_threadpool(_start_async_finalize, request, data, upload_id)
     # Assembling and hashing the upload reads up to several GB; do it in a worker thread.
     return await _run_upload(_finalize_upload, request, data, upload_id)
 
-def _finalize_upload(request: Request, data: dict, upload_id: str):
+@app.get("/fl/submit/status")
+async def submit_status(request: Request, uploadId: str, taskId: Optional[str] = None):
+    _reason = _banned_reason(request)
+    if _reason: raise HTTPException(status_code=403, detail=_reason)
+    if not _valid_upload_id(uploadId): raise HTTPException(400, "Invalid uploadId")
+    # The poll must answer while the coordinator is busy: never queue it behind
+    # whole-delta processing on the bounded upload executor.
+    return await run_in_threadpool(_finalize_status, uploadId, request, taskId)
+
+def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: Optional[float] = None,
+                     claimed: bool = False):
+    # claimed=True: the async starter already flipped the upload to "finalizing"
+    # under uploads_lock when it registered the pending entry, so the open-check
+    # below must not re-refuse the starter's own thread.
     if ORCH is not None:
         _replay = ORCH.submission.get_upload_result(upload_id, client_key=get_client_key(request))
         if _replay is not None:
@@ -9073,13 +9341,8 @@ def _finalize_upload(request: Request, data: dict, upload_id: str):
         with uploads_lock:
             up = _active_uploads.get(upload_id)
         if not up: raise HTTPException(404, "Unknown uploadId")
-        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
-        cur_user = get_current_user(request)
-        if up.get("user_uuid") is not None:
-            if not cur_user or cur_user["uuid"] != up["user_uuid"]: raise HTTPException(403, "Owner mismatch")
-        else:
-            if up.get("client_key") and get_client_key(request) != up["client_key"]:
-                raise HTTPException(403, "Owner mismatch")
+        if up.get("status") != "open" and not claimed: raise HTTPException(409, "Upload not open")
+        _assert_upload_owner(up, request)
         object_key = up.get("object_key")
         if not object_key or data["objectKey"] != object_key:
             raise HTTPException(400, {"reason": "object_key_mismatch"})
@@ -9093,7 +9356,7 @@ def _finalize_upload(request: Request, data: dict, upload_id: str):
         up["status"] = "finalizing"; up["last_activity"] = time.time()
         try:
             result = _guarded_process(str(OBJECT_STORE.path_for(str(object_key))),
-                                             client_ip, client_key, request, up["meta"])
+                                             client_ip, client_key, request, up["meta"], slot_wait_s=slot_wait_s)
             if ORCH is not None:
                 try: ORCH.submission.complete_upload(upload_id, result)
                 except Exception as e: log.warning(f"⚠️ finalize result persist failed: {e}")
@@ -9110,14 +9373,16 @@ def _finalize_upload(request: Request, data: dict, upload_id: str):
                     current["status"] = "open"
     with uploads_lock:
         up = _active_uploads.get(upload_id)
-        if not up: raise HTTPException(404, "Unknown uploadId")
-        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
-        cur_user = get_current_user(request)
-        if up.get("user_uuid") is not None:
-            if not cur_user or cur_user["uuid"] != up["user_uuid"]: raise HTTPException(403, "Owner mismatch")
-        else:
-            if up.get("client_key") and get_client_key(request) != up["client_key"]:
-                raise HTTPException(403, "Owner mismatch")
+        if not up:
+            # A retried finalize after a lost response: the upload is gone once
+            # completed, so replay from the pool when the client names its task.
+            _fb_task = data.get("taskId")
+            if _fb_task and _already_submitted(get_client_key(request), str(_fb_task)):
+                log.info(f"♻️ finalize retry for completed upload {upload_id}; replaying already_submitted")
+                return _duplicate_response("already_submitted", get_client_key(request))
+            raise HTTPException(404, "Unknown uploadId")
+        if up.get("status") != "open" and not claimed: raise HTTPException(409, "Upload not open")
+        _assert_upload_owner(up, request)
         if len(up["received"]) != up["chunks"]: raise HTTPException(400, "Missing chunks")
         up["status"] = "finalizing"; up["last_activity"] = time.time()
     client_ip = get_client_ip(request)
@@ -9139,7 +9404,7 @@ def _finalize_upload(request: Request, data: dict, upload_id: str):
                         out.write(b); h.update(b)
         if total != up["total_bytes"]: raise HTTPException(400, "Size mismatch")
         if h.hexdigest() != up["checksum"]: raise HTTPException(400, "Checksum mismatch")
-        result = _guarded_process(str(compressed_path), client_ip, client_key, request, up["meta"])
+        result = _guarded_process(str(compressed_path), client_ip, client_key, request, up["meta"], slot_wait_s=slot_wait_s)
         completed = True
         if ORCH is not None:
             try: ORCH.submission.complete_upload(upload_id, result)
@@ -9868,7 +10133,8 @@ def _round_ref_steps(local_steps=None) -> int:
     """Optimizer steps a round of `local_steps` chunks contains (A3's `n_ref`).
 
     Derived from mainline's own accumulation target: `ceil(chunks / TARGET_ACCUM_STEPS)`,
-    i.e. 16 steps for a 500-chunk round and 63 for a 2000-chunk round.  0 when unknown.
+    i.e. with the shipped default accum of 8: 63 steps for a 500-chunk round and 250 for
+    a 2000-chunk round (at accum=32 those are 16 and 63). 0 when unknown.
     """
     try: local = int(local_steps or 0)
     except (TypeError, ValueError): local = 0

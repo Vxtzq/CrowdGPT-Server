@@ -10,12 +10,15 @@ and that the applied update is exactly `lr * pool_w * step_scale * delta`.
 Run:  python3 -m unittest discover -s tests -v
 """
 import gzip
+import hashlib
 import json
 import math
 import os
 import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -178,6 +181,349 @@ class UploadToAggregationTest(unittest.TestCase):
         self.assertEqual(idx.tolist(), [1])
         self.assertTrue(torch.allclose(vals.float(), torch.tensor([[3.0, 4.0]]), atol=1e-2))
         os.remove(path)
+
+    def test_consumed_ticket_retry_replays_already_submitted(self):
+        """A retry whose first response was lost (proxy 524) must not 403 ticket_consumed."""
+        vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
+        saved_anchor = server._EMB_SHARED_AT
+        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
+        saved = server._ticket_rejection
+        try:
+            self._submit(vec)
+            dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
+            server._ticket_rejection = lambda *a, **k: "ticket_consumed"
+            resp = self._submit(vec)
+        finally:
+            server._ticket_rejection = saved
+            server._EMB_SHARED_AT = saved_anchor
+        self.assertTrue(resp.get("duplicate"), resp)
+        self.assertEqual(resp.get("reason"), "already_submitted")
+        os.remove(dpath)
+
+    def test_finalize_retry_for_completed_upload_replays(self):
+        """Finalize retried after the upload row is gone replays from the pool by taskId."""
+        vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
+        saved_anchor = server._EMB_SHARED_AT
+        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
+        saved_key = server.get_client_key
+        server.get_client_key = lambda req: CLIENT_KEY  # _Req carries no auth/IP key material
+        try:
+            self._submit(vec)
+            dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
+            resp = server._finalize_upload(_Req(), {"uploadId": "0" * 32, "taskId": "task-1"}, "0" * 32)
+        finally:
+            server._EMB_SHARED_AT = saved_anchor
+            server.get_client_key = saved_key
+        self.assertTrue(resp.get("duplicate"), resp)
+        self.assertEqual(resp.get("reason"), "already_submitted")
+        os.remove(dpath)
+
+    def test_async_finalize_completes_and_polls_result(self):
+        """async finalize answers 202, finishes in the background, and the poll replays its result."""
+        vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
+        payload_gz = client_payload(vec)
+        upload_id = "a" * 32
+        up_dir = Path(self.tmp) / upload_id
+        up_dir.mkdir()
+        (up_dir / "part_000000.bin").write_bytes(payload_gz)
+        server._active_uploads[upload_id] = {
+            "dir": up_dir, "created": time.time(), "last_activity": time.time(),
+            "status": "open", "client_key": CLIENT_KEY, "client_ip": "127.0.0.1",
+            "user_uuid": None, "chunks": 1, "chunk_size": len(payload_gz),
+            "total_bytes": len(payload_gz),
+            "checksum": hashlib.sha256(payload_gz).hexdigest(),
+            "meta": {"taskId": "task-1", "weightFormat": "bf16", "hasEngram": False,
+                     "engramSparseCount": 0},
+            "received": {0}, "chunk_sizes": {0: len(payload_gz)},
+            "bytes_received": len(payload_gz)}
+        server._FINALIZE_RESULTS.pop(upload_id, None)
+        saved = (server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR)
+        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
+        server.get_client_key = lambda req: CLIENT_KEY  # _Req carries no auth/IP key material
+        server.UPLOAD_DIR = Path(self.tmp)
+        try:
+            resp = server._start_async_finalize(
+                _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
+            self.assertEqual(resp.status_code, 202)
+            deadline = time.time() + 15
+            while True:
+                polled = server._finalize_status(upload_id, _Req(), "task-1")
+                if polled.status_code != 202 or time.time() > deadline: break
+                time.sleep(0.05)
+            self.assertEqual(polled.status_code, 200)
+            self.assertEqual(json.loads(bytes(polled.body))["status"], "success")
+            self.assertIn(CLIENT_KEY, server.pools["p1"]["deltas"])
+            again = server._start_async_finalize(
+                _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
+            self.assertEqual(again.status_code, 200)  # replayed, not respawned
+            os.remove(server.pools["p1"]["deltas"][CLIENT_KEY])
+        finally:
+            server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR = saved
+            server._active_uploads.pop(upload_id, None)
+            server._FINALIZE_RESULTS.pop(upload_id, None)
+
+    def _seed_upload(self, upload_id, payload_gz):
+        """An open chunked upload whose single chunk is already on disk."""
+        up_dir = Path(self.tmp) / upload_id
+        up_dir.mkdir()
+        (up_dir / "part_000000.bin").write_bytes(payload_gz)
+        server._active_uploads[upload_id] = {
+            "dir": up_dir, "created": time.time(), "last_activity": time.time(),
+            "status": "open", "client_key": CLIENT_KEY, "client_ip": "127.0.0.1",
+            "user_uuid": None, "chunks": 1, "chunk_size": len(payload_gz),
+            "total_bytes": len(payload_gz),
+            "checksum": hashlib.sha256(payload_gz).hexdigest(),
+            "meta": {"taskId": "task-1", "weightFormat": "bf16", "hasEngram": False,
+                     "engramSparseCount": 0},
+            "received": {0}, "chunk_sizes": {0: len(payload_gz)},
+            "bytes_received": len(payload_gz)}
+
+    def _raw_dec_path(self, header, *, declared=None):
+        """A decompressed payload file; `declared` forges the 4-byte header length."""
+        hdr = json.dumps(header).encode()
+        path = os.path.join(self.tmp, "dec.bin")
+        with open(path, "wb") as f:
+            f.write(struct.pack("<I", len(hdr) if declared is None else declared) + hdr)
+        return path
+
+    def test_async_finalize_waits_for_a_busy_slot_instead_of_storing_503(self):
+        """Async finalize must wait out busy slots: a stored 503 reads as a lost round to the client."""
+        vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
+        upload_id = "b" * 32
+        self._seed_upload(upload_id, client_payload(vec))
+        server._FINALIZE_RESULTS.pop(upload_id, None)
+        saved = (server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR,
+                 server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"],
+                 server.HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"])
+        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
+        server.get_client_key = lambda req: CLIENT_KEY
+        server.UPLOAD_DIR = Path(self.tmp)
+        server.HARDEN["UPLOAD_SLOT_WAIT_S"] = 1  # a wrongly-used sync budget would 503 within a second
+        server.HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"] = 30
+        server.upload_slots = threading.Semaphore(0)  # every slot busy
+        dpath = None
+        try:
+            resp = server._start_async_finalize(
+                _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
+            self.assertEqual(resp.status_code, 202)
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                polled = server._finalize_status(upload_id, _Req(), "task-1")
+                self.assertEqual(polled.status_code, 202)
+                self.assertFalse(server._FINALIZE_RESULTS[upload_id].get("done"))
+                time.sleep(0.05)
+            server.upload_slots.release()
+            deadline = time.time() + 15
+            while True:
+                polled = server._finalize_status(upload_id, _Req(), "task-1")
+                if polled.status_code != 202 or time.time() > deadline: break
+                time.sleep(0.05)
+            self.assertEqual(polled.status_code, 200)
+            self.assertEqual(json.loads(bytes(polled.body))["status"], "success")
+            self.assertIn(CLIENT_KEY, server.pools["p1"]["deltas"])
+            dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
+        finally:
+            (server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR,
+             server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"],
+             server.HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"]) = saved
+            server._active_uploads.pop(upload_id, None)
+            server._FINALIZE_RESULTS.pop(upload_id, None)
+            if dpath is not None and os.path.exists(dpath): os.remove(dpath)
+
+    def _poll_async_done(self, upload_id, timeout=15):
+        deadline = time.time() + timeout
+        while True:
+            polled = server._finalize_status(upload_id, _Req(), "task-1")
+            if polled.status_code != 202 or time.time() > deadline: return polled
+            time.sleep(0.05)
+
+    def test_finalize_status_and_start_hide_other_clients_entry(self):
+        """The registry is not a capability: a non-owner naming the uploadId gets 404,
+        not the stored result (which carries savedPath/loss) or an existence oracle."""
+        vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
+        upload_id = "c" * 32
+        self._seed_upload(upload_id, client_payload(vec))
+        server._FINALIZE_RESULTS.pop(upload_id, None)
+        saved = (server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR)
+        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"
+        server.get_client_key = lambda req: CLIENT_KEY
+        server.UPLOAD_DIR = Path(self.tmp)
+        dpath = None
+        try:
+            resp = server._start_async_finalize(
+                _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
+            self.assertEqual(resp.status_code, 202)
+            self.assertEqual(self._poll_async_done(upload_id).status_code, 200)
+            dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
+            server.get_client_key = lambda req: "ck-other"
+            self.assertEqual(server._finalize_status(upload_id, _Req(), "task-1").status_code, 404)
+            again = server._start_async_finalize(
+                _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
+            self.assertEqual(again.status_code, 404)
+        finally:
+            server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR = saved
+            server._active_uploads.pop(upload_id, None)
+            server._FINALIZE_RESULTS.pop(upload_id, None)
+            if dpath is not None and os.path.exists(dpath): os.remove(dpath)
+
+    def test_async_finalize_non_owner_cannot_poison_entry(self):
+        """A third party naming the uploadId must not register/spawn: ownership is
+        validated first, so no entry is created and the upload stays open."""
+        vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
+        upload_id = "d" * 32
+        self._seed_upload(upload_id, client_payload(vec))
+        server._FINALIZE_RESULTS.pop(upload_id, None)
+        saved = (server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR)
+        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"
+        server.UPLOAD_DIR = Path(self.tmp)
+        dpath = None
+        try:
+            server.get_client_key = lambda req: "ck-attacker"
+            with self.assertRaises(server.HTTPException) as cm:
+                server._start_async_finalize(
+                    _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
+            self.assertEqual(cm.exception.status_code, 403)
+            self.assertNotIn(upload_id, server._FINALIZE_RESULTS)
+            self.assertEqual(server._active_uploads[upload_id]["status"], "open")
+            server.get_client_key = lambda req: CLIENT_KEY
+            resp = server._start_async_finalize(
+                _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
+            self.assertEqual(resp.status_code, 202)
+            self.assertEqual(self._poll_async_done(upload_id).status_code, 200)
+            dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
+        finally:
+            server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR = saved
+            server._active_uploads.pop(upload_id, None)
+            server._FINALIZE_RESULTS.pop(upload_id, None)
+            if dpath is not None and os.path.exists(dpath): os.remove(dpath)
+
+    def test_async_finalize_error_is_not_terminal_and_respawns(self):
+        """A failed async finalize (e.g. 503 slot timeout) surfaces on the poll but
+        does not cache terminally: the next async finalize respawns the work."""
+        upload_id = "e" * 32
+        self._seed_upload(upload_id, client_payload([0.05] * MODEL_SIZE))
+        server._FINALIZE_RESULTS.pop(upload_id, None)
+        calls = {"n": 0}
+        def fake_finalize(request, data, uid, slot_wait_s=None, claimed=False):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                server._active_uploads[uid]["status"] = "open"  # _finalize_upload's finally does this
+                raise server.HTTPException(status_code=503, detail="Server busy")
+            return {"status": "success", "fake": True}
+        saved = (server.get_client_key, server._finalize_upload)
+        server.get_client_key = lambda req: CLIENT_KEY
+        server._finalize_upload = fake_finalize
+        try:
+            resp = server._start_async_finalize(
+                _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
+            self.assertEqual(resp.status_code, 202)
+            self.assertEqual(self._poll_async_done(upload_id).status_code, 503)  # error surfaced
+            self.assertFalse(server._FINALIZE_RESULTS[upload_id].get("done"))
+            resp = server._start_async_finalize(
+                _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
+            self.assertEqual(resp.status_code, 202)  # respawned, not replayed
+            polled = self._poll_async_done(upload_id)
+            self.assertEqual(polled.status_code, 200)
+            self.assertTrue(json.loads(bytes(polled.body)).get("fake"))
+            self.assertEqual(calls["n"], 2)
+        finally:
+            server.get_client_key, server._finalize_upload = saved
+            server._active_uploads.pop(upload_id, None)
+            server._FINALIZE_RESULTS.pop(upload_id, None)
+
+    def test_async_finalize_slots_exhausted_fails_fast(self):
+        """Beyond the bounded background-finalize budget: 503, no entry, upload stays open."""
+        upload_id = "f" * 32
+        self._seed_upload(upload_id, client_payload([0.05] * MODEL_SIZE))
+        server._FINALIZE_RESULTS.pop(upload_id, None)
+        saved = server.get_client_key
+        server.get_client_key = lambda req: CLIENT_KEY
+        acquired = 0
+        try:
+            while server._ASYNC_FINALIZE_SLOTS.acquire(blocking=False):
+                acquired += 1
+            self.assertGreater(acquired, 0)
+            with self.assertRaises(server.HTTPException) as cm:
+                server._start_async_finalize(
+                    _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
+            self.assertEqual(cm.exception.status_code, 503)
+            self.assertNotIn(upload_id, server._FINALIZE_RESULTS)
+            self.assertEqual(server._active_uploads[upload_id]["status"], "open")
+        finally:
+            for _ in range(acquired):
+                server._ASYNC_FINALIZE_SLOTS.release()
+            server.get_client_key = saved
+            server._active_uploads.pop(upload_id, None)
+            server._FINALIZE_RESULTS.pop(upload_id, None)
+
+    def test_replay_after_pool_popped_uses_participating_clients(self):
+        """Pool popped at completion must not turn a lost-response retry into a 403:
+        the durable submitted record replays, for consumed and base_weights_changed."""
+        vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
+        saved_anchor = server._EMB_SHARED_AT
+        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"
+        saved = server._ticket_rejection
+        try:
+            self._submit(vec)
+            dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
+            server.pools.pop("p1", None)  # pool completed and was popped before the retry
+            for reason in ("ticket_consumed", "base_weights_changed"):
+                server._ticket_rejection = lambda *a, _r=reason, **k: _r
+                resp = self._submit(vec)
+                self.assertTrue(resp.get("duplicate"), resp)
+                self.assertEqual(resp.get("reason"), "already_submitted")
+            os.remove(dpath)
+        finally:
+            server._ticket_rejection = saved
+            server._EMB_SHARED_AT = saved_anchor
+
+    def test_sync_submit_still_fails_fast_when_no_slot(self):
+        """The default (sync) budget is unchanged: no free slot -> 503 after the short wait."""
+        path = os.path.join(self.tmp, "payload.bin")
+        with open(path, "wb") as f:
+            f.write(client_payload([0.05] * MODEL_SIZE))
+        saved = (server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"])
+        server.upload_slots = threading.Semaphore(0)
+        server.HARDEN["UPLOAD_SLOT_WAIT_S"] = 1
+        try:
+            with self.assertRaises(server.HTTPException) as cm:
+                server._guarded_process(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
+            self.assertEqual(cm.exception.status_code, 503)
+        finally:
+            server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"] = saved
+
+    def test_oversized_header_length_is_refused_before_the_read(self):
+        """A forged 4-byte length above the cap is refused, not read into memory."""
+        path = self._raw_dec_path({"taskId": "task-1", "weightFormat": "bf16"},
+                                   declared=server.MAX_SUBMIT_HEADER_BYTES + 1)
+        with self.assertRaises(server.HTTPException) as cm:
+            server.process_decompressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
+        self.assertEqual(cm.exception.status_code, 400)
+        self.assertEqual(cm.exception.detail, "Header too large")
+
+    def test_forged_header_length_does_not_replay_a_consumed_ticket(self):
+        """Ticket-consumed replay keys on the header taskId; a forged length must not reach it."""
+        vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
+        saved_anchor = server._EMB_SHARED_AT
+        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
+        saved = server._ticket_rejection
+        dpath = None
+        try:
+            self._submit(vec)
+            dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
+            server._ticket_rejection = lambda *a, **k: "ticket_consumed"
+            honest = self._raw_dec_path({"taskId": "task-1"})
+            resp = server.process_decompressed_payload(honest, "127.0.0.1", CLIENT_KEY, _Req(), None)
+            self.assertEqual(resp.get("reason"), "already_submitted")
+            forged = self._raw_dec_path({"taskId": "task-1"},
+                                         declared=server.MAX_SUBMIT_HEADER_BYTES + 1)
+            with self.assertRaises(server.HTTPException) as cm:
+                server.process_decompressed_payload(forged, "127.0.0.1", CLIENT_KEY, _Req(), None)
+            self.assertEqual(cm.exception.status_code, 403)
+        finally:
+            server._ticket_rejection = saved
+            server._EMB_SHARED_AT = saved_anchor
+            if dpath is not None and os.path.exists(dpath): os.remove(dpath)
 
     def test_legacy_client_without_optimizer_steps(self):
         vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
