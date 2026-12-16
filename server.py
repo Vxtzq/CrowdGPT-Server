@@ -261,6 +261,7 @@ _open_orchestrator()
 
 MAX_CHUNK_BYTES = 80 * 1024 * 1024
 MAX_DIRECT_BODY_BYTES = 90 * 1024 * 1024
+MAX_SUBMIT_HEADER_BYTES = 4 * 1024 * 1024   # a submit header is metadata JSON, never delta bytes
 MAX_TOTAL_UPLOAD_BYTES = 3 * 1024 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
 MAX_CHUNKS = 512
@@ -1791,6 +1792,11 @@ HARDEN = {
     "MAX_OPEN_UPLOADS": _env_int("CROWDGPT_MAX_OPEN_UPLOADS", 0),   # 0 = no cap, everyone can upload
     "MAX_CONCURRENT_UPLOADS": _env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6),
     "UPLOAD_SLOT_WAIT_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 60),
+    # The async finalize runs on a background thread with no proxy in front of it, so it
+    # waits for a slot instead of failing fast: the client polls /fl/submit/status and treats
+    # a stored 503 as a lost round. Keep this below the client's poll budget
+    # (SUBMIT_TRANSIENT_BUDGET_S = 900 s in client.py) minus the delta's own processing time.
+    "UPLOAD_SLOT_WAIT_ASYNC_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_ASYNC_S", 600),
     "MAX_PENDING_DELTAS": _env_int("CROWDGPT_MAX_PENDING_DELTAS", 0),
     "LOSS_CHECK_MODE": os.getenv("CROWDGPT_LOSS_CHECK_MODE", "off").strip().lower(),
     "LOSS_CHECK_URL": os.getenv("CROWDGPT_LOSS_CHECK_URL", "").strip(),
@@ -5767,20 +5773,34 @@ threading.Thread(target=hf_status_loop, daemon=True).start()
 threading.Thread(target=status_writer_loop, daemon=True).start()
 
 # ============ SUBMISSION PROCESSING ============
+def _read_submit_header_task_id(dec_path: str) -> Optional[str]:
+    """taskId from a payload header, or None when it cannot be read safely.
+
+    The 4-byte length is client-controlled: a forged one would make the server read a whole
+    delta into memory just to look for a taskId, so anything above MAX_SUBMIT_HEADER_BYTES is
+    refused without reading.
+    """
+    try:
+        with open(dec_path, 'rb') as f:
+            raw = f.read(4)
+            if len(raw) < 4: return None
+            n = int.from_bytes(raw, "little")
+            if n == 0 or n > MAX_SUBMIT_HEADER_BYTES:
+                log.warning(f"⚠️ submit header length {n:,} refused (cap {MAX_SUBMIT_HEADER_BYTES:,} B)")
+                return None
+            body = json.loads(f.read(n).decode("utf-8"))
+        tid = body.get("taskId") if isinstance(body, dict) else None
+        return str(tid) if tid else None
+    except Exception:
+        return None
+
 def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
     _ticket_reason = _ticket_rejection(client_key,
         task_id=((init_meta or {}).get("taskId")),
         ticket_id=((init_meta or {}).get("ticketId")))
     if _ticket_reason in ("ticket_expired", "ticket_mismatch", "ticket_task_mismatch",
                           "ticket_consumed", "base_weights_changed"):
-        _fb_tid = (init_meta or {}).get("taskId")
-        if not _fb_tid:
-            try:  # direct /fl/submit carries no init_meta; the taskId is in the payload header
-                with open(dec_path, 'rb') as _f:
-                    _hl = int.from_bytes(_f.read(4), "little")
-                    _fb_tid = json.loads(_f.read(_hl).decode("utf-8")).get("taskId")
-            except Exception:
-                _fb_tid = None
+        _fb_tid = (init_meta or {}).get("taskId") or _read_submit_header_task_id(dec_path)
         if _ticket_reason in ("ticket_consumed", "ticket_expired") and _already_submitted(client_key, _fb_tid):
             log.info(f"♻️ {client_key}: retry after a lost response; delta already stored, replaying success")
             return _duplicate_response("already_submitted", client_key)
@@ -5796,6 +5816,8 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             payload_len_bytes = dec_f.read(4)
             if len(payload_len_bytes) < 4: raise HTTPException(status_code=400, detail="Invalid payload")
             payload_len = struct.unpack('<I', payload_len_bytes)[0]
+            if payload_len > MAX_SUBMIT_HEADER_BYTES:
+                raise HTTPException(status_code=400, detail="Header too large")
             payload_bytes = dec_f.read(payload_len)
             if len(payload_bytes) < payload_len: raise HTTPException(status_code=400, detail="Incomplete JSON")
             body = json.loads(payload_bytes.decode('utf-8'))
@@ -6397,13 +6419,17 @@ def _bounded_tokens(body: dict, client_key: str, local_steps: int) -> int:
         log.warning(f"⚠️ {client_key}: tokens {claimed:,} clamped to {cap:,}")
         claimed = cap
     return claimed
-def _guarded_process(path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict]):
+def _guarded_process(path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict],
+                     slot_wait_s: Optional[float] = None):
     # Fail fast when no slot is free instead of queueing inside the request: a
     # proxied submit is cut by the proxy timeout (~100s, HTTP 524) long before
     # the old 800s wait expired, while the queued work then ran anyway and
     # consumed the ticket the client had written off. A 503 + Retry-After lets
     # the client wait outside the request (chunked finalize is resumable).
-    if not upload_slots.acquire(timeout=HARDEN["UPLOAD_SLOT_WAIT_S"]):
+    wait_s = HARDEN["UPLOAD_SLOT_WAIT_S"] if slot_wait_s is None else slot_wait_s
+    try: wait_s = max(1.0, float(wait_s))
+    except Exception: wait_s = float(HARDEN["UPLOAD_SLOT_WAIT_S"])
+    if not upload_slots.acquire(timeout=wait_s):
         raise HTTPException(status_code=503, detail="Server busy", headers={"Retry-After": "120"})
     try: return process_compressed_payload(path, client_ip, client_key, request, init_meta)
     finally: upload_slots.release()
@@ -8258,7 +8284,7 @@ def _finalize_entry_response(entry):
 
 def _run_async_finalize(request: Request, data: dict, upload_id: str):
     try:
-        result = _finalize_upload(request, data, upload_id)
+        result = _finalize_upload(request, data, upload_id, slot_wait_s=HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"])
         if isinstance(result, JSONResponse):  # ORCH replay path inside _finalize_upload
             try: payload = json.loads(bytes(result.body))
             except Exception: payload = {"status": "success"}
@@ -8341,7 +8367,7 @@ async def submit_status(request: Request, uploadId: str, taskId: Optional[str] =
     if not _valid_upload_id(uploadId): raise HTTPException(400, "Invalid uploadId")
     return await _run_upload(_finalize_status, uploadId, request, taskId)
 
-def _finalize_upload(request: Request, data: dict, upload_id: str):
+def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: Optional[float] = None):
     if ORCH is not None:
         _replay = ORCH.submission.get_upload_result(upload_id, client_key=get_client_key(request))
         if _replay is not None:
@@ -8371,7 +8397,7 @@ def _finalize_upload(request: Request, data: dict, upload_id: str):
         up["status"] = "finalizing"; up["last_activity"] = time.time()
         try:
             result = _guarded_process(str(OBJECT_STORE.path_for(str(object_key))),
-                                             client_ip, client_key, request, up["meta"])
+                                             client_ip, client_key, request, up["meta"], slot_wait_s=slot_wait_s)
             if ORCH is not None:
                 try: ORCH.submission.complete_upload(upload_id, result)
                 except Exception as e: log.warning(f"⚠️ finalize result persist failed: {e}")
@@ -8424,7 +8450,7 @@ def _finalize_upload(request: Request, data: dict, upload_id: str):
                         out.write(b); h.update(b)
         if total != up["total_bytes"]: raise HTTPException(400, "Size mismatch")
         if h.hexdigest() != up["checksum"]: raise HTTPException(400, "Checksum mismatch")
-        result = _guarded_process(str(compressed_path), client_ip, client_key, request, up["meta"])
+        result = _guarded_process(str(compressed_path), client_ip, client_key, request, up["meta"], slot_wait_s=slot_wait_s)
         completed = True
         if ORCH is not None:
             try: ORCH.submission.complete_upload(upload_id, result)

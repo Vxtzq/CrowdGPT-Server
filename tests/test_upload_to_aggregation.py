@@ -17,6 +17,7 @@ import os
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -240,6 +241,122 @@ class UploadToAggregationTest(unittest.TestCase):
             server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR = saved
             server._active_uploads.pop(upload_id, None)
             server._FINALIZE_RESULTS.pop(upload_id, None)
+
+    def _seed_upload(self, upload_id, payload_gz):
+        """An open chunked upload whose single chunk is already on disk."""
+        up_dir = Path(self.tmp) / upload_id
+        up_dir.mkdir()
+        (up_dir / "part_000000.bin").write_bytes(payload_gz)
+        server._active_uploads[upload_id] = {
+            "dir": up_dir, "created": time.time(), "last_activity": time.time(),
+            "status": "open", "client_key": CLIENT_KEY, "client_ip": "127.0.0.1",
+            "user_uuid": None, "chunks": 1, "chunk_size": len(payload_gz),
+            "total_bytes": len(payload_gz),
+            "checksum": hashlib.sha256(payload_gz).hexdigest(),
+            "meta": {"taskId": "task-1", "weightFormat": "bf16", "hasEngram": False,
+                     "engramSparseCount": 0},
+            "received": {0}, "chunk_sizes": {0: len(payload_gz)},
+            "bytes_received": len(payload_gz)}
+
+    def _raw_dec_path(self, header, *, declared=None):
+        """A decompressed payload file; `declared` forges the 4-byte header length."""
+        hdr = json.dumps(header).encode()
+        path = os.path.join(self.tmp, "dec.bin")
+        with open(path, "wb") as f:
+            f.write(struct.pack("<I", len(hdr) if declared is None else declared) + hdr)
+        return path
+
+    def test_async_finalize_waits_for_a_busy_slot_instead_of_storing_503(self):
+        """Async finalize must wait out busy slots: a stored 503 reads as a lost round to the client."""
+        vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
+        upload_id = "b" * 32
+        self._seed_upload(upload_id, client_payload(vec))
+        server._FINALIZE_RESULTS.pop(upload_id, None)
+        saved = (server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR,
+                 server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"],
+                 server.HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"])
+        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
+        server.get_client_key = lambda req: CLIENT_KEY
+        server.UPLOAD_DIR = Path(self.tmp)
+        server.HARDEN["UPLOAD_SLOT_WAIT_S"] = 1  # a wrongly-used sync budget would 503 within a second
+        server.HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"] = 30
+        server.upload_slots = threading.Semaphore(0)  # every slot busy
+        dpath = None
+        try:
+            resp = server._start_async_finalize(
+                _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
+            self.assertEqual(resp.status_code, 202)
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                polled = server._finalize_status(upload_id, _Req(), "task-1")
+                self.assertEqual(polled.status_code, 202)
+                self.assertFalse(server._FINALIZE_RESULTS[upload_id].get("done"))
+                time.sleep(0.05)
+            server.upload_slots.release()
+            deadline = time.time() + 15
+            while True:
+                polled = server._finalize_status(upload_id, _Req(), "task-1")
+                if polled.status_code != 202 or time.time() > deadline: break
+                time.sleep(0.05)
+            self.assertEqual(polled.status_code, 200)
+            self.assertEqual(json.loads(bytes(polled.body))["status"], "success")
+            self.assertIn(CLIENT_KEY, server.pools["p1"]["deltas"])
+            dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
+        finally:
+            (server._EMB_SHARED_AT, server.get_client_key, server.UPLOAD_DIR,
+             server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"],
+             server.HARDEN["UPLOAD_SLOT_WAIT_ASYNC_S"]) = saved
+            server._active_uploads.pop(upload_id, None)
+            server._FINALIZE_RESULTS.pop(upload_id, None)
+            if dpath is not None and os.path.exists(dpath): os.remove(dpath)
+
+    def test_sync_submit_still_fails_fast_when_no_slot(self):
+        """The default (sync) budget is unchanged: no free slot -> 503 after the short wait."""
+        path = os.path.join(self.tmp, "payload.bin")
+        with open(path, "wb") as f:
+            f.write(client_payload([0.05] * MODEL_SIZE))
+        saved = (server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"])
+        server.upload_slots = threading.Semaphore(0)
+        server.HARDEN["UPLOAD_SLOT_WAIT_S"] = 1
+        try:
+            with self.assertRaises(server.HTTPException) as cm:
+                server._guarded_process(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
+            self.assertEqual(cm.exception.status_code, 503)
+        finally:
+            server.upload_slots, server.HARDEN["UPLOAD_SLOT_WAIT_S"] = saved
+
+    def test_oversized_header_length_is_refused_before_the_read(self):
+        """A forged 4-byte length above the cap is refused, not read into memory."""
+        path = self._raw_dec_path({"taskId": "task-1", "weightFormat": "bf16"},
+                                   declared=server.MAX_SUBMIT_HEADER_BYTES + 1)
+        with self.assertRaises(server.HTTPException) as cm:
+            server.process_decompressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
+        self.assertEqual(cm.exception.status_code, 400)
+        self.assertEqual(cm.exception.detail, "Header too large")
+
+    def test_forged_header_length_does_not_replay_a_consumed_ticket(self):
+        """Ticket-consumed replay keys on the header taskId; a forged length must not reach it."""
+        vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
+        saved_anchor = server._EMB_SHARED_AT
+        server._EMB_SHARED_AT = "2999-01-01T00:00:00Z"  # dense test payloads predate the projection gate
+        saved = server._ticket_rejection
+        dpath = None
+        try:
+            self._submit(vec)
+            dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
+            server._ticket_rejection = lambda *a, **k: "ticket_consumed"
+            honest = self._raw_dec_path({"taskId": "task-1"})
+            resp = server.process_decompressed_payload(honest, "127.0.0.1", CLIENT_KEY, _Req(), None)
+            self.assertEqual(resp.get("reason"), "already_submitted")
+            forged = self._raw_dec_path({"taskId": "task-1"},
+                                         declared=server.MAX_SUBMIT_HEADER_BYTES + 1)
+            with self.assertRaises(server.HTTPException) as cm:
+                server.process_decompressed_payload(forged, "127.0.0.1", CLIENT_KEY, _Req(), None)
+            self.assertEqual(cm.exception.status_code, 403)
+        finally:
+            server._ticket_rejection = saved
+            server._EMB_SHARED_AT = saved_anchor
+            if dpath is not None and os.path.exists(dpath): os.remove(dpath)
 
     def test_legacy_client_without_optimizer_steps(self):
         vec = [0.05 * (i + 1) for i in range(MODEL_SIZE)]
