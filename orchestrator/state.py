@@ -63,6 +63,12 @@ CREATE TABLE IF NOT EXISTS pool_members (
     PRIMARY KEY (pool_id, client_key)
 );
 CREATE INDEX IF NOT EXISTS idx_pool_members_client ON pool_members(client_key);
+CREATE TABLE IF NOT EXISTS agg_queue (
+    queue_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    state TEXT NOT NULL DEFAULT 'queued',
+    entry TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tickets (
     client_key TEXT PRIMARY KEY,
     ticket_id TEXT NOT NULL UNIQUE,

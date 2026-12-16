@@ -1557,6 +1557,55 @@ def _persist_pool_removed(pool_id: str):
     try: ORCH.scheduling.remove_pool(pool_id)
     except Exception as e: log.warning(f"⚠️ pool removal persist failed: {e}")
 
+def _persist_agg_queued(entry: dict) -> None:
+    """Record a pool waiting for its online aggregation, so a restart does not lose it."""
+    if ORCH is None: return
+    try: entry["queue_id"] = ORCH.scheduling.enqueue_aggregation(entry)
+    except Exception as e: log.warning(f"⚠️ aggregation queue persist failed: {e}")
+
+def _persist_agg_started(batch: List[dict]) -> None:
+    if ORCH is None: return
+    try: ORCH.scheduling.start_aggregation([e["queue_id"] for e in batch if "queue_id" in e])
+    except Exception as e: log.warning(f"⚠️ aggregation start persist failed: {e}")
+
+def _persist_agg_finished(batch: List[dict]) -> None:
+    if ORCH is None: return
+    try: ORCH.scheduling.finish_aggregation([e["queue_id"] for e in batch if "queue_id" in e])
+    except Exception as e: log.warning(f"⚠️ aggregation finish persist failed: {e}")
+
+def _restore_agg_queue() -> int:
+    """Put the pools that were waiting for an online aggregation back in the queue.
+
+    A batch that was running is not repeated: emergency_save() writes the resident weights without
+    waiting for it, so the checkpoint may already hold part of it, and a batch that got the process
+    killed would do it again on every boot.
+    """
+    if ORCH is None: return 0
+    try:
+        interrupted = ORCH.scheduling.load_aggregation_queue("applying")
+        ready, dropped = [], []
+        for entry in ORCH.scheduling.load_aggregation_queue("queued"):
+            # A base step ahead of the model means the run was reset or an older checkpoint loaded.
+            usable = ((entry.get("weight_step") or 0) <= global_step
+                      and all(os.path.exists(path) for path, _w in entry["deltas"]))
+            (ready if usable else dropped).append(entry)
+        _persist_agg_finished(interrupted + dropped)
+        with pool_lock:
+            _protect_agg_deltas(ready)
+            _online_agg_queue.extend(ready)
+        if ready or interrupted or dropped:
+            log.info(f"🗄️ Aggregation queue: {len(ready)} pool(s) restored, {len(interrupted)} lost in "
+                     f"an interrupted batch, {len(dropped)} dropped (delta missing or other weights)")
+        return len(ready)
+    except Exception as e:
+        log.error(f"❌ Aggregation queue restore failed: {e}")
+        return 0
+
+def _clear_pending_deltas() -> None:
+    """Delete the stored deltas of a round that was not restored, except the queued ones."""
+    for f in DELTA_TEMP_DIR.glob("*.bin"):
+        if str(f) not in _inflight_agg_deltas: f.unlink()
+
 def _ticket_key(client_key: str, task_id: str) -> str:
     return f"{client_key}|{task_id}"
 
@@ -4497,6 +4546,32 @@ def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int) -
     except Exception: pass
 
 
+def _drain_online_agg_queue() -> None:
+    """Apply the queued online pools in bounded batches (<= ONLINE_AGG_MAX_BATCH).
+
+    Pools that finished while _apply_lock was busy are coalesced instead of running N serial
+    single-pool aggregations back-to-back.
+    """
+    with _apply_lock:
+        while True:
+            with pool_lock:
+                if not _online_agg_queue:
+                    break
+                batch = _online_agg_queue[:ONLINE_AGG_MAX_BATCH]
+                del _online_agg_queue[:ONLINE_AGG_MAX_BATCH]
+            _persist_agg_started(batch)
+            try:
+                _wait_no_serving()
+                apply_round_aggregation(batch)
+            finally:
+                _persist_agg_finished(batch)
+                with pool_lock:
+                    _release_agg_deltas(batch)
+
+def _drain_restored_agg_queue() -> None:
+    try: _drain_online_agg_queue()
+    except Exception as e: log.exception(f"❌ Aggregation of restored pools failed: {e}")
+
 def _complete_pool_sync(pool: dict):
     pool_id = pool["pool_id"]
     out_entry = None
@@ -4566,41 +4641,15 @@ def _complete_pool_sync(pool: dict):
                                  "deltas": survivors,
                                  "target_steps": pool.get("target_steps"),
                                  "target_bs": _pool_bs, **stats}
-            _oq = globals().get("_online_agg_queue")
             if out_entry is not None and online:
                 _protect_agg_deltas([out_entry])
-                if _oq is not None:
-                    _oq.append(out_entry)
+                _persist_agg_queued(out_entry)
+                _online_agg_queue.append(out_entry)
             pools.pop(pool_id, None)
             _persist_pool_removed(pool_id)
         if out_entry is not None:
             if online:
-                # Coalesce any pools that finished while _apply_lock was busy into bounded
-                # batches (<= ONLINE_AGG_MAX_BATCH) instead of running N serial single-pool
-                # aggregations back-to-back.
-                if _oq is not None:
-                    _max_b = max(1, int(globals().get("ONLINE_AGG_MAX_BATCH", 8)))
-                    with _apply_lock:
-                        while True:
-                            with pool_lock:
-                                if not _oq:
-                                    break
-                                batch = _oq[:_max_b]
-                                del _oq[:_max_b]
-                            try:
-                                _wait_no_serving()
-                                apply_round_aggregation(batch)
-                            finally:
-                                with pool_lock:
-                                    _release_agg_deltas(batch)
-                else:
-                    try:
-                        with _apply_lock:
-                            _wait_no_serving()
-                            apply_round_aggregation([out_entry])
-                    finally:
-                        with pool_lock:
-                            _release_agg_deltas([out_entry])
+                _drain_online_agg_queue()
             else:
                 with pool_lock:
                     ready_pools.append(out_entry)
@@ -5723,11 +5772,12 @@ def _cleanup_tick():
         for _e in ready_pools:
             for _it in _e.get("deltas", []):
                 _live.add(str(_it[0]))
-        _live.update(_inflight_agg_deltas.keys())
+        _queued = set(_inflight_agg_deltas)      # can wait longer than 5 h behind a backlog
     _tn = time.time()
     for f in DELTA_TEMP_DIR.glob("delta_*.bin"):
         try:
             _age = _tn - f.stat().st_mtime
+            if str(f) in _queued: continue
             if _age > 18000 or (_age > 1800 and str(f) not in _live): f.unlink()
         except FileNotFoundError:
             pass  # removed by aggregation between glob and stat
@@ -9935,9 +9985,10 @@ async def startup():
         # Never reuse a round number: records and receipts are keyed by round.
         round_state["current_round"] = max(global_step + 1, (last.round + 1) if last else 0)
         _persist_round_state()
+    requeued = _restore_agg_queue()
     try:
         if not restored:
-            for f in DELTA_TEMP_DIR.glob("*.bin"): f.unlink()
+            _clear_pending_deltas()
             log.info("🧹 Cleared old pending delta files")
         else:
             log.info("🧹 Kept pending delta files referenced by the restored round")
@@ -9988,8 +10039,11 @@ async def startup():
     log.info(f"🔄 Initialized round {round_state['current_round']}")
     _log_hardening_summary()
     _log_cross_check_summary()
-    PUB.event("server_start", step=global_step, round=round_state["current_round"], users=len(users_db["users"]))
+    PUB.event("server_start", step=global_step, round=round_state["current_round"], users=len(users_db["users"]),
+              requeuedPools=requeued)
     log.info("=" * 60)
+    if requeued:
+        threading.Thread(target=_drain_restored_agg_queue, daemon=True).start()
 
 
 @app.on_event("shutdown")

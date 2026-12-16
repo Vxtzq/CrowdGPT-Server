@@ -156,6 +156,20 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             ns["_cleanup_tick"]()
             self.assertFalse(pinned.exists(), "released >30m delta should be cleaned up")
 
+    def test_cleanup_tick_keeps_a_queued_delta_past_the_five_hour_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_cleanup_ns(Path(tmp))
+            queued = ns["DELTA_TEMP_DIR"] / "delta_queued.bin"
+            orphan = ns["DELTA_TEMP_DIR"] / "delta_orphan.bin"
+            six_hours_ago = time.time() - 6 * 3600
+            for f in (queued, orphan):
+                f.write_bytes(b"x")
+                os.utime(f, (six_hours_ago, six_hours_ago))
+            ns["_protect_agg_deltas"]([{"deltas": [(str(queued), 1.0)]}])
+            ns["_cleanup_tick"]()
+            self.assertTrue(queued.exists())
+            self.assertFalse(orphan.exists())
+
     def test_protect_release_refcounts_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:
             ns = self._make_cleanup_ns(Path(tmp))
@@ -225,7 +239,9 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
                 raise RuntimeError("simulated agg failure")
 
             ns["apply_round_aggregation"] = _fake_apply
-            _load_server_funcs(("_complete_pool_sync",), ns)
+            ns.update(List=List, ORCH=None, _online_agg_queue=[], ONLINE_AGG_MAX_BATCH=8)
+            _load_server_funcs(("_persist_agg_queued", "_persist_agg_started", "_persist_agg_finished",
+                                "_drain_online_agg_queue", "_complete_pool_sync"), ns)
             ns["_complete_pool_sync"](pool)
 
             self.assertEqual(seen_p1_alive, [True], "Peer 1 >30m delta must not be deleted while queued")
@@ -658,9 +674,10 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
             applied_batches.append([e["pool_id"] for e in batch])
 
         ns = _load_server_funcs(
-            ("_protect_agg_deltas", "_release_agg_deltas", "_complete_pool_sync"),
+            ("_protect_agg_deltas", "_release_agg_deltas", "_persist_agg_queued", "_persist_agg_started",
+             "_persist_agg_finished", "_drain_online_agg_queue", "_complete_pool_sync"),
             {
-                "os": os, "time": time, "log": log,
+                "List": List, "ORCH": None, "os": os, "time": time, "log": log,
                 "pool_lock": pool_lock, "_apply_lock": apply_lock,
                 "pools": {}, "ready_pools": [], "client_pool_map": {},
                 "_inflight_agg_deltas": inflight,

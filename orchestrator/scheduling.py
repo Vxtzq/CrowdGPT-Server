@@ -132,6 +132,28 @@ class SchedulingService:
             conn.execute("DELETE FROM pool_members WHERE pool_id=?", (pool_id,))
             conn.execute("DELETE FROM pools WHERE pool_id=?", (pool_id,))
 
+    # ---- online aggregation queue ---------------------------------------
+    def enqueue_aggregation(self, entry: dict) -> int:
+        with self.store.transaction() as conn:
+            cur = conn.execute("INSERT INTO agg_queue(entry,created_at) VALUES(?,?)",
+                               (json.dumps(entry), time.time()))
+            return int(cur.lastrowid)
+
+    def start_aggregation(self, queue_ids: Iterable[int]) -> None:
+        with self.store.transaction() as conn:
+            conn.executemany("UPDATE agg_queue SET state='applying' WHERE queue_id=?",
+                             [(int(q),) for q in queue_ids])
+
+    def finish_aggregation(self, queue_ids: Iterable[int]) -> None:
+        with self.store.transaction() as conn:
+            conn.executemany("DELETE FROM agg_queue WHERE queue_id=?",
+                             [(int(q),) for q in queue_ids])
+
+    def load_aggregation_queue(self, state: str = "queued") -> list[dict]:
+        rows = self.store.query("SELECT queue_id,entry FROM agg_queue WHERE state=? ORDER BY queue_id",
+                                (state,))
+        return [{**json.loads(r["entry"]), "queue_id": r["queue_id"]} for r in rows]
+
     def get_pool(self, pool_id: str) -> Optional[PoolView]:
         row = self.store.query_one("SELECT * FROM pools WHERE pool_id=?", (pool_id,))
         return self._pool(row) if row else None
