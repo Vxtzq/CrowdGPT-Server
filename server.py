@@ -282,6 +282,8 @@ print(f"🌐 Listening on: 0.0.0.0:{PORT}")
 print("=" * 60)
 
 HF_TOKEN = ""
+# A token written above wins; when it is empty, the HF_TOKEN environment variable is used.
+HF_TOKEN = HF_TOKEN or os.getenv("HF_TOKEN", "").strip()
 HF_REPO_ID = "Vxtzq/Crowd-v1.6"
 DATASET_REPO_ID = "Vxtzq/CrowdGPT"
 HF_UPLOAD_INTERVAL_HOURS = 2

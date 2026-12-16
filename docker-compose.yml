@@ -17,6 +17,7 @@ services:
       CROWDGPT_SMTP_FROM: "${CROWDGPT_SMTP_FROM:-}"
       CROWDGPT_SMTP_USERNAME: "${CROWDGPT_SMTP_USERNAME:-}"
       CROWDGPT_SMTP_PASSWORD: "${CROWDGPT_SMTP_PASSWORD:-}"
+      HF_TOKEN: "${HF_TOKEN:-}"
     volumes:
       # Holds the orchestrator SQLite database and the local object store.
       # A named volume inherits the image's /data ownership (UID 10001).
