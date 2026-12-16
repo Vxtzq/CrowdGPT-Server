@@ -1793,10 +1793,12 @@ HARDEN = {
     "MAX_CONCURRENT_UPLOADS": _env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6),
     "UPLOAD_SLOT_WAIT_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 60),
     # The async finalize runs on a background thread with no proxy in front of it, so it
-    # waits for a slot instead of failing fast: the client polls /fl/submit/status and treats
-    # a stored 503 as a lost round. Keep this below the client's poll budget
-    # (SUBMIT_TRANSIENT_BUDGET_S = 900 s in client.py) minus the delta's own processing time.
-    "UPLOAD_SLOT_WAIT_ASYNC_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_ASYNC_S", 600),
+    # waits for a slot instead of failing fast: the client polls /fl/submit/status until
+    # its 900 s deadline (SUBMIT_TRANSIENT_BUDGET_S, client.py `_await_async_finalize`)
+    # and treats a stored 503 as a lost round. That budget must also cover assembly
+    # (which precedes the wait) and processing after the slot is acquired, so the wait
+    # defaults to 480 s, leaving ~420 s of headroom.
+    "UPLOAD_SLOT_WAIT_ASYNC_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_ASYNC_S", 480),
     "MAX_PENDING_DELTAS": _env_int("CROWDGPT_MAX_PENDING_DELTAS", 0),
     "LOSS_CHECK_MODE": os.getenv("CROWDGPT_LOSS_CHECK_MODE", "off").strip().lower(),
     "LOSS_CHECK_URL": os.getenv("CROWDGPT_LOSS_CHECK_URL", "").strip(),
@@ -8343,7 +8345,7 @@ def _run_async_finalize(request: Request, data: dict, upload_id: str):
                 payload = result
             if isinstance(payload, dict) and payload.get("duplicate") and \
                     payload.get("reason") in ("round_ended_during_upload", "stale_round"):
-                # The 600 s async slot wait outlasts the round: surface a retryable
+                # The async slot wait outlasts the round: surface a retryable
                 # 503 (retry next round) instead of a success-shaped duplicate the
                 # client cannot act on.
                 raise HTTPException(status_code=503,
