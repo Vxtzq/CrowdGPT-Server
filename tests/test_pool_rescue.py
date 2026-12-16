@@ -374,7 +374,8 @@ class CleanupTickTests(unittest.TestCase):
                  FL_CONFIG={"IP_TIMEOUT_S": 900},
                  _spawn_pool_completion=self.spawned.append,
                  _persist_pool_removed=lambda pid: None,
-                 _persist_pool_verdicts=lambda pool, survivors: None)
+                 _persist_pool_verdicts=lambda pool, survivors: None,
+                 _note_pool_end=lambda pool, outcome, now=None: None)
         self.ns = _load(("_pool_cleanup_tick", "_maybe_complete_pool", "_rescue_deadline",
                          "_open_rescue_seat", "_after_member_left", "_pub_pool_result"), ns)
         self.now = time.time()
