@@ -111,8 +111,10 @@ class LoginTest(unittest.TestCase):
         self.saves = []
         self.ns = _load(("hash_password", "_login_user"), {
             "hashlib": hashlib, "secrets": secrets, "HTTPException": _HTTPException,
+            "LEGACY_PBKDF2_ITERATIONS": 100000, "PBKDF2_ITERATIONS": 600000, "_UNKNOWN_USER_SALT": "cd" * 8,
             "users_lock": threading.Lock(), "_is_user_banned": lambda uid: False,
             "generate_token": lambda: "tok", "save_users_db": lambda: self.saves.append(1),
+            "_add_session": lambda token, uid: self.ns["users_db"]["tokens"].__setitem__(token, uid),
             "log": type("L", (), {"info": staticmethod(lambda *a: None)})})
         self.ns["users_db"] = {"tokens": {}, "users": {"u1": {
             "uuid": "u1", "username": "Ann", "username_lower": "ann", "salt": salt,

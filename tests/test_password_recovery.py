@@ -127,7 +127,8 @@ class PasswordRecoveryTests(unittest.TestCase):
         token = self.reset_token()
         server.banned_users[self.uid] = {"until": 0}
         self.assertEqual(self.confirm(token).status_code, 400)
-        self.assertEqual(self.login(NEW_PASSWORD).status_code, 403)
+        self.assertEqual(self.login(NEW_PASSWORD).status_code, 401)   # the reset was not applied
+        self.assertEqual(self.login(OLD_PASSWORD).status_code, 403)
 
     def test_failed_delivery_allows_a_new_request(self):
         self.mailer.send.side_effect = OSError(EMAIL)
@@ -152,11 +153,11 @@ class PasswordRecoveryTests(unittest.TestCase):
         finish = threading.Event()
         original = server.hash_password
 
-        def hash_password(password, salt):
+        def hash_password(password, salt, *iterations):
             if password == OLD_PASSWORD:
                 hashing.set()
                 self.assertTrue(finish.wait(timeout=5))
-            return original(password, salt)
+            return original(password, salt, *iterations)
 
         with mock.patch.object(server, "hash_password", side_effect=hash_password):
             with ThreadPoolExecutor(max_workers=1) as worker:

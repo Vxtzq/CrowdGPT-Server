@@ -9,9 +9,11 @@ Run:  python3 -m unittest discover -s tests -v
 """
 import ast
 import gc
+import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -82,8 +84,9 @@ class UsersDbTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name) / "users.json"
         self.ns = _load(
-            ("_write_json_atomic", "save_users_db", "load_users_db"),
-            {"json": json, "os": os, "Path": Path, "log": logging.getLogger("test"),
+            ("_write_json_atomic", "save_users_db", "load_users_db", "_hash_stored_sessions", "_session_key"),
+            {"json": json, "os": os, "Path": Path, "log": logging.getLogger("test"), "hashlib": hashlib,
+             "_SESSION_KEY": re.compile(r"[0-9a-f]{64}"),
              "USERS_DB_FILE": self.path, "users_db": {"users": {}, "tokens": {}}},
         )
 
