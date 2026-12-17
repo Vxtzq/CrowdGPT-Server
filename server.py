@@ -2567,6 +2567,7 @@ def _infer_compute_cap(gpu_name: str, backend: str) -> str:
     X-Client-Compute-Cap. Client header (when present) is authoritative."""
     b = (backend or "").upper()
     if b == "ROCM": return "gfx_unknown"
+    if b == "DIRECTML": return ""   # name is display-only for DirectML; inferring cc from it would change pooling (see _hw_signature)
     if b == "XPU": return _infer_xpu_family(gpu_name)
     g = (gpu_name or "").lower().strip()
     if not g: return ""
@@ -2610,8 +2611,9 @@ def _pool_archs(pool: dict) -> set:
     """Distinct GPU arch classes across the pool's clients."""
     out = set()
     for c in pool["clients"]:
-        gpu = (client_hardware.get(c) or {}).get("gpu") or ""
-        a = _gpu_arch_class(gpu)
+        hw = client_hardware.get(c) or {}
+        if (hw.get("backend") or "").upper() == "DIRECTML": continue   # display-only name; arch stays unknown (see _hw_signature)
+        a = _gpu_arch_class(hw.get("gpu") or "")
         if a and a != "unknown":
             out.add(a)
     return out
@@ -2620,8 +2622,9 @@ def _pool_cards(pool: dict) -> set:
     """Distinct GPU card classes across the pool's clients."""
     out = set()
     for c in pool["clients"]:
-        gpu = (client_hardware.get(c) or {}).get("gpu") or ""
-        card = _gpu_card_class(gpu)
+        hw = client_hardware.get(c) or {}
+        if (hw.get("backend") or "").upper() == "DIRECTML": continue
+        card = _gpu_card_class(hw.get("gpu") or "")
         if card and card != "unknown":
             out.add(card)
     return out
@@ -3436,19 +3439,88 @@ def _gpu_card_class(gpu_name: str) -> str:
     if "v100" in g: return "v100"
     return _gpu_arch_class(gpu_name)
 
+def _gpu_display_class(gpu_name: str) -> str:
+    """Public-page family bucket for an AMD card name ('' when not an AMD
+    card we can place). Display only: matchmaking keeps using _gpu_arch_class,
+    so this never changes who pairs with whom (DirectML clients are exempted
+    from name-derived arch/cc entirely, see _hw_signature). The client already
+    sends the full marketing name (torch.cuda.get_device_name on ROCm, the
+    DirectML device name on Windows), so no client update is needed for these
+    labels to appear. gfxNNN names are accepted too in case a runtime reports
+    the ISA target instead of the marketing name."""
+    g = (gpu_name or "").lower().strip()
+    if not g: return ""
+    if any(x in g for x in ("mi300", "mi325", "mi350")): return "cdna3"
+    if any(x in g for x in ("mi250", "mi210", "mi200")): return "cdna2"
+    if "mi100" in g: return "cdna1"
+    if any(x in g for x in ("780m", "760m", "680m", "660m", "890m", "880m", "860m", "840m", "830m", "810m", "8060s", "8050s")):
+        return "amd_igpu"
+    rx = 0
+    i = g.find("rx")
+    if i >= 0:
+        digits = ""
+        for ch in g[i + 2:].lstrip(" .-"):
+            if not ch.isdigit(): break
+            digits += ch
+        if digits: rx = int(digits)
+    if 9000 <= rx <= 9999: return "rdna4"
+    if 7600 <= rx <= 7999: return "rdna3"
+    if 6300 <= rx <= 6999: return "rdna2"
+    if 5300 <= rx <= 5799: return "rdna1"
+    if 460 <= rx <= 599: return "polaris"
+    if "vega" in g or "radeon vii" in g:
+        return "vega" if any(x in g for x in ("64", "56", "vii", "frontier")) else "amd_igpu"
+    if "gfx" in g:
+        if "gfx90a" in g: return "cdna2"
+        j = g.find("gfx")
+        digits = ""
+        for ch in g[j + 3:]:
+            if not ch.isdigit(): break
+            digits += ch
+        gfx = int(digits) if digits else 0
+        if gfx in (902, 909, 1034, 1035, 1036, 1103, 1150, 1151, 1152, 1153): return "amd_igpu"   # APU iGPU targets (Vega/RDNA2/RDNA3)
+        if 1200 <= gfx <= 1299: return "rdna4"
+        if 1100 <= gfx <= 1199: return "rdna3"
+        if 1030 <= gfx <= 1039: return "rdna2"
+        if 1010 <= gfx <= 1019: return "rdna1"
+        if gfx in (942, 950): return "cdna3"
+        if gfx == 908: return "cdna1"
+        if gfx in (900, 901, 906): return "vega"
+        if 800 <= gfx <= 899: return "polaris"
+    if "radeon" in g and "graphics" in g: return "amd_igpu"
+    return ""
+
 def _pool_hardware_breakdown(pool_list) -> dict:
+    """breakdown keyed 'backend-autocast-family' (the public network page and
+    the client dashboard read this verbatim). The family slot is per client:
+    an AMD client's own card family from its reported GPU name when it is
+    still known, else the pool signature's arch class. Counting the pool
+    creator's family for every member (the old behaviour) is what collapsed
+    all AMD cards onto one 'rocm' row while NVIDIA split by generation.
+    Clients are counted per member, but a pool's status counts once, under
+    its first member's family row, so pool totals never double-count."""
+    hardware = globals().get("client_hardware") or {}
     breakdown = {}
     for pool in pool_list:
         sig = pool.get("hardware_sig", ())
         if len(sig) < 5: continue
-        key = f"{sig[0]}-{sig[2]}-{sig[4]}"
-        counts = breakdown.setdefault(key, {
-            "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
-        })
+        clients = pool.get("clients", [])
+        keys = []
+        for c in clients:
+            gpu = (hardware.get(c) or {}).get("gpu") or ""
+            key = f"{sig[0]}-{sig[2]}-{_gpu_display_class(gpu) or sig[4]}"
+            keys.append(key)
+            breakdown.setdefault(key, {
+                "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
+            })["clients"] += 1
+        if not keys:
+            keys = [f"{sig[0]}-{sig[2]}-{sig[4]}"]
+            breakdown.setdefault(keys[0], {
+                "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
+            })
         status = pool.get("status")
-        if status in counts:
-            counts[status] += 1
-        counts["clients"] += len(pool.get("clients", []))
+        if status in ("forming", "training", "idle", "completing"):
+            breakdown[keys[0]][status] += 1
     return breakdown
 
 def _force_fp32_arch(gpu_name: str) -> bool:
@@ -3472,7 +3544,16 @@ def _hw_signature(client_key: str) -> tuple:
     cc       = (hw.get("compute_cap") or "").lower()
     engram   = bool(hw.get("engram", True))
     compiled = hw.get("compiled")   # True / False from 4.23+ X-Client-Compiled, None for legacy
-    return (backend, bucket, autocast, optim, _gpu_arch_class(gpu), _gpu_card_class(gpu), cc, engram, compiled)
+    # DirectML clients now report their real card name for the public page's
+    # family labels, but that name must not enter matchmaking: a DirectML
+    # client used to arrive as arch/card "unknown" with no cc, and it must
+    # keep pooling exactly as before (see _gpu_display_class).
+    if backend == "DIRECTML":
+        arch = card = "unknown"
+        cc = ""
+    else:
+        arch, card = _gpu_arch_class(gpu), _gpu_card_class(gpu)
+    return (backend, bucket, autocast, optim, arch, card, cc, engram, compiled)
 
 def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: bool = False) -> bool:
     """v2.3 ASYMMETRIC matching — backend exact, optimizer normalize+wildcard,
@@ -8788,7 +8869,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     }
     hw = client_hardware[client_key]
     # ── Force fp32 for legacy/divergent archs ──
-    if _force_fp32_arch(hw.get("gpu") or ""):
+    # DirectML always (its reported name is display-only and must not un-force fp32; see _hw_signature).
+    if (hw.get("backend") or "").upper() == "DIRECTML" or _force_fp32_arch(hw.get("gpu") or ""):
         native_ac = hw["autocast"]
         hw["autocast"] = "fp32"
         # Only when it actually changes something: a client that is already fp32 (MPS, CPU, a

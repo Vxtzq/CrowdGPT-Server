@@ -46,6 +46,17 @@ class XpuPoolingTest(unittest.TestCase):
             b = _xpu(ns, "ip:b", "Intel(R) Arc(TM) A770 Graphics")
             self.assertTrue(ns["_pools_compatible"](b, a), mode)
 
+    def test_directml_name_does_not_enter_matchmaking(self):
+        ns = _load("arch")
+        for gpu in ("AMD Radeon RX 7900 XTX", "NVIDIA GeForce RTX 4070"):
+            self.assertEqual(ns["_infer_compute_cap"](gpu, "DIRECTML"), "")
+        ns["client_hardware"]["ip:dml"] = {
+            "backend": "DIRECTML", "bs": 8, "autocast": "fp32", "optim": "adamw",
+            "gpu": "AMD Radeon RX 7900 XTX", "compute_cap": "",
+        }
+        sig = ns["_hw_signature"]("ip:dml")
+        self.assertEqual(sig[4:7], ("unknown", "unknown", ""))
+
     def test_different_generations_stay_apart_in_arch_mode(self):
         ns = _load("arch")
         a = _xpu(ns, "ip:a", "Intel(R) Arc(TM) A770 Graphics")
