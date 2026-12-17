@@ -2047,6 +2047,20 @@ def _admin_secret(request: Optional[Request], secret: str = "") -> str:
             if token: return token
     return secret
 
+class _RedactQuerySecrets(logging.Filter):
+    """uvicorn.access logs each path with its query string, and the deprecated `?secret=` and the
+    candidate download's `?token=` are still accepted. Their values must not reach the log."""
+    _PATTERN = re.compile(r"([?&](?:secret|token)=)[^&\s]*", re.I)
+
+    def filter(self, record):
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str) and "=" in args[2]:
+            record.args = args[:2] + (self._PATTERN.sub(r"\1<redacted>", args[2]),) + args[3:]
+        return True
+
+# On the logger, not a handler: uvicorn.run() replaces the handlers but keeps logger filters.
+logging.getLogger("uvicorn.access").addFilter(_RedactQuerySecrets())
+
 # ============ CROSS-CHECK CONFIG ============
 LEGACY_CLIENT_LR = 1e-4
 MAX_TARGET_LR = 1e-2
