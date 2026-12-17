@@ -2515,6 +2515,10 @@ def load_users_db():
     if USERS_DB_FILE.exists():
         with open(USERS_DB_FILE, 'r', encoding='utf-8') as f: users_db = json.load(f)
         log.info(f"👥 Loaded {len(users_db['users'])} users from disk")
+        converted = _hash_stored_sessions(users_db)
+        if converted:
+            save_users_db()
+            log.info(f"🔒 Stored {converted} sessions as hashes")
 
 DAILY_KEEP_DAYS = 35
 
@@ -2541,9 +2545,46 @@ def save_users_db():
     try: _write_json_atomic(USERS_DB_FILE, users_db)
     except Exception as e: log.error(f"❌ save_users_db: {e}")
 
-def hash_password(password: str, salt: str) -> str:
-    return hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt.encode('utf-8'), 100000).hex()
+# New hashes use OWASP's figure for PBKDF2-HMAC-SHA256. Accounts saved before the count was stored
+# used 100k and are rehashed at the current count on their next successful login.
+PBKDF2_ITERATIONS = 600000
+LEGACY_PBKDF2_ITERATIONS = 100000
+PASSWORD_MIN_LEN = 8
+_UNKNOWN_USER_SALT = secrets.token_hex(16)
+
+def hash_password(password: str, salt: str, iterations: int = LEGACY_PBKDF2_ITERATIONS) -> str:
+    return hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt.encode('utf-8'), iterations).hex()
 def generate_token() -> str: return secrets.token_urlsafe(32)
+
+# users.json keeps a SHA-256 of each session token, never the token itself, so a copy of the file
+# (a backup, a support dump) can't be used to sign in. Tokens are 256-bit random, so a plain hash is
+# enough. Old-style entries are converted by load_users_db().
+_SESSION_KEY = re.compile(r"[0-9a-f]{64}")
+SESSIONS_PER_ACCOUNT = _env_int("CROWDGPT_SESSIONS_PER_ACCOUNT", 50)   # 0 = no cap
+
+def _session_key(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+def _session_owner(token: str) -> Optional[str]:
+    return users_db["tokens"].get(_session_key(token)) if token else None
+
+def _add_session(token: str, user_uuid: str) -> None:
+    """Store a new session and drop the account's oldest ones past the cap. users_lock held.
+    users_db["tokens"] keeps insertion order (json keeps it too), so the first keys are the oldest."""
+    tokens = users_db["tokens"]
+    tokens[_session_key(token)] = user_uuid
+    if SESSIONS_PER_ACCOUNT > 0:
+        mine = [k for k, owner in tokens.items() if owner == user_uuid]
+        for k in mine[:max(0, len(mine) - SESSIONS_PER_ACCOUNT)]:
+            del tokens[k]
+
+def _hash_stored_sessions(db: dict) -> int:
+    """Replace tokens saved in clear by an older server with their hash. Returns how many changed."""
+    tokens = db.get("tokens") or {}
+    legacy = sum(1 for k in tokens if not _SESSION_KEY.fullmatch(k))
+    if legacy:
+        db["tokens"] = {(k if _SESSION_KEY.fullmatch(k) else _session_key(k)): owner for k, owner in tokens.items()}
+    return legacy
 def contains_bad_word(text: str) -> bool:
     if not text: return False
     lower = text.lower()
@@ -2566,12 +2607,15 @@ def _is_client_banned(client_key: str) -> bool:
         banned_client_keys.pop(client_key, None); return False
     return True
 
+def _session_token(request: Request) -> str:
+    auth_header = request.headers.get("authorization") or ""
+    return auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
+
 def get_current_user(request: Request) -> Optional[dict]:
-    auth_header = request.headers.get("authorization")
-    if not auth_header or not auth_header.startswith("Bearer "): return None
-    token = auth_header[7:].strip()
+    token = _session_token(request)
+    if not token: return None
     with users_lock:
-        user_uuid = users_db["tokens"].get(token)
+        user_uuid = _session_owner(token)
         if not user_uuid: return None
         if _is_user_banned(user_uuid): return None
         return users_db["users"].get(user_uuid)
@@ -2998,7 +3042,7 @@ def get_client_key(request: Request) -> str:
         token = auth_header[7:].strip()
         # Runs on the event loop (country middleware); one dict read is atomic, and taking users_lock
         # here would stall every request behind a users.json rewrite.
-        user_uuid = users_db["tokens"].get(token)
+        user_uuid = _session_owner(token)
         if user_uuid:
             dev = _sanitize_device_id(request.headers.get("X-Client-Device"))
             return f"user:{user_uuid}:dev:{dev}" if dev else f"user:{user_uuid}"
@@ -9504,8 +9548,8 @@ def _register_user(data: dict):
     if not username.replace("_", "").replace("-", "").isalnum(): raise HTTPException(400, "Invalid chars")
     if contains_bad_word(username): raise HTTPException(400, "Prohibited words")
     if not email or "@" not in email: raise HTTPException(400, "Invalid email")
-    if not password or len(password) < 6: raise HTTPException(400, "Password too short")
-    salt = secrets.token_hex(16); password_hash = hash_password(password, salt)
+    if not password or len(password) < PASSWORD_MIN_LEN: raise HTTPException(400, "Password too short")
+    salt = secrets.token_hex(16); password_hash = hash_password(password, salt, PBKDF2_ITERATIONS)
     with users_lock:
         for u in users_db["users"].values():
             if u["username_lower"] == username.lower():
@@ -9516,9 +9560,10 @@ def _register_user(data: dict):
         users_db["users"][user_uuid] = {
             "uuid": user_uuid, "username": username, "username_lower": username.lower(),
             "email": email, "password_hash": password_hash, "salt": salt,
+            "pbkdf2_iterations": PBKDF2_ITERATIONS,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "stats": {"contributions": 0, "totalTokens": 0, "totalSteps": 0, "byzantine_flags": 0}}
-        users_db["tokens"][token] = user_uuid
+        _add_session(token, user_uuid)
         save_users_db()
         log.info(f"✅ Registered {username}")
     return {"token": token, "uuid": user_uuid, "username": username}
@@ -9538,19 +9583,27 @@ def _login_user(data: dict):
     username = data.get("username", "").strip(); password = data.get("password", "")
     with users_lock:
         user = next((u for u in users_db["users"].values() if u["username_lower"] == username.lower()), None)
-        if not user: raise HTTPException(401, "Invalid credentials")
-        user_uuid = user["uuid"]
-        if _is_user_banned(user_uuid): raise HTTPException(403, "Account suspended")
-        salt, password_hash = user["salt"], user["password_hash"]
-    if not secrets.compare_digest(hash_password(password, salt), password_hash):
+        if user:
+            user_uuid = user["uuid"]
+            salt, password_hash = user["salt"], user["password_hash"]
+            iterations = user.get("pbkdf2_iterations", LEGACY_PBKDF2_ITERATIONS)
+    if not user:
+        # Same work as a real check, so the reply time doesn't tell which names exist.
+        hash_password(password, _UNKNOWN_USER_SALT, PBKDF2_ITERATIONS)
         raise HTTPException(401, "Invalid credentials")
+    if not secrets.compare_digest(hash_password(password, salt, iterations), password_hash):
+        raise HTTPException(401, "Invalid credentials")
+    upgraded = hash_password(password, salt, PBKDF2_ITERATIONS) if iterations < PBKDF2_ITERATIONS else None
     with users_lock:
         # A reset may have changed the credentials while PBKDF2 ran outside the lock.
         user = users_db["users"].get(user_uuid)
         if not user or (user["salt"], user["password_hash"]) != (salt, password_hash):
             raise HTTPException(401, "Invalid credentials")
+        # Checked after the password, so only the owner learns the account is suspended.
         if _is_user_banned(user_uuid): raise HTTPException(403, "Account suspended")
-        token = generate_token(); users_db["tokens"][token] = user_uuid; save_users_db()
+        if upgraded:
+            user["password_hash"], user["pbkdf2_iterations"] = upgraded, PBKDF2_ITERATIONS
+        token = generate_token(); _add_session(token, user_uuid); save_users_db()
         log.info(f"✅ Login {username}")
     return {"token": token, "uuid": user_uuid, "username": user["username"]}
 
@@ -9664,7 +9717,7 @@ def _confirm_password_reset(token, password):
             raise HTTPException(400, "Invalid or expired reset link")
     salt = secrets.token_hex(16)
     try:
-        password_hash = hash_password(password, salt)
+        password_hash = hash_password(password, salt, PBKDF2_ITERATIONS)
     except UnicodeEncodeError:
         raise HTTPException(400, "Invalid password") from None
     with users_lock:
@@ -9672,7 +9725,7 @@ def _confirm_password_reset(token, password):
         reset = _live_reset(user) if user else None
         if not reset or not secrets.compare_digest(reset["digest"], digest) or _is_user_banned(uid):
             raise HTTPException(400, "Invalid or expired reset link")
-        updated = {**user, "salt": salt, "password_hash": password_hash}
+        updated = {**user, "salt": salt, "password_hash": password_hash, "pbkdf2_iterations": PBKDF2_ITERATIONS}
         del updated["password_reset"]
         tokens = {value: owner for value, owner in users_db["tokens"].items() if owner != uid}
         try:
@@ -9693,8 +9746,8 @@ async def auth_reset_password(request: Request):
     token, password = data.get("token"), data.get("password")
     if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
         raise HTTPException(400, "Invalid or expired reset link")
-    if not isinstance(password, str) or not 6 <= len(password) <= 128:
-        raise HTTPException(400, "Password must be 6-128 characters")
+    if not isinstance(password, str) or not PASSWORD_MIN_LEN <= len(password) <= 128:
+        raise HTTPException(400, f"Password must be {PASSWORD_MIN_LEN}-128 characters")
     return await run_in_threadpool(_confirm_password_reset, token, password)
 
 @app.get("/auth/me")
@@ -9704,6 +9757,27 @@ def auth_me(request: Request):
     return {"uuid": user["uuid"], "username": user["username"], "email": user.get("email"),
             "stats": user["stats"], "trustScore": compute_trust_score(user["stats"]),
             "globalRank": compute_global_rank(user["uuid"])}
+
+@app.post("/auth/logout")
+async def auth_logout(request: Request):
+    """End this session, or with {"others": true} every other session of the account (the console
+    sends both)."""
+    data = await _read_recovery_json(request)
+    return await run_in_threadpool(_end_sessions, _session_token(request), data.get("others") is True)
+
+def _end_sessions(token: str, others: bool):
+    with users_lock:
+        key = _session_key(token) if token else ""
+        uid = users_db["tokens"].get(key)
+        if not uid or uid not in users_db["users"]: raise HTTPException(401, "Invalid or expired token")
+        tokens = {k: owner for k, owner in users_db["tokens"].items()
+                  if (k == key or owner != uid if others else k != key)}
+        ended = len(users_db["tokens"]) - len(tokens)
+        try: _save_recovery_change(uid, users_db["users"][uid], tokens=tokens)
+        except OSError:
+            log.error("Could not end sessions")
+            raise HTTPException(503, "Could not log out; try again") from None
+    return {"status": "ok", "ended": ended}
 
 # ============ ADMIN ROUTES ============
 @app.get("/audit")
