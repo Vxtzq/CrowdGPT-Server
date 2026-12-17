@@ -25,7 +25,7 @@ export HF_TOKEN=...               # Hugging Face write token, needed to publish 
 python server.py                  # listens on 0.0.0.0:5006
 ```
 
-Without `CROWDGPT_ADMIN_SECRET` the `/api/admin/*` routes refuse every call, and without `HF_TOKEN` the weights are not published. A value written into `ADMIN_SECRET` or `HF_TOKEN` near the top of `server.py` takes precedence over the environment.
+Without `CROWDGPT_ADMIN_SECRET` the `/api/admin/*` routes refuse every call, and without `HF_TOKEN` the weights are not published. A value written into `ADMIN_SECRET` or `HF_TOKEN` near the top of `server.py` takes precedence over the environment. Keep it out of commits: the CI tests and the pre-commit hook fail when either one has a value.
 
 With Docker:
 
@@ -57,7 +57,7 @@ Routes used by the client:
 | `GET /fl/heartbeat` | Keep-alive; with `taskId`, reports whether the task still exists |
 | `GET /fl/round_status` | Current round, timing and pool counts |
 | `POST /fl/submit/init`, `/fl/submit/chunk`, `/fl/submit/finalize` | Chunked delta upload |
-| `POST /auth/register`, `POST /auth/login`, `GET /auth/me` | Accounts |
+| `POST /auth/register`, `POST /auth/login`, `GET /auth/me`, `POST /auth/logout` | Accounts |
 | `POST /auth/forgot-password`, `GET`/`POST /auth/reset-password` | Password recovery |
 | `GET /api/stats`, `/api/leaderboard`, `/api/leaderboard/daily`, `/api/model_info`, `/api/public_log` | Public statistics |
 
