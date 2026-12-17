@@ -90,7 +90,7 @@ class UploadToAggregationTest(unittest.TestCase):
             "client_hardware", "ready_pools", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
             "DENSE_DELTA_POLICY", "CROWDGPT_AGG_MODE", "CROWDGPT_OUTER_MOMENTUM",
             "_ROUND_TOKENS", "_ROUND_WEIGHT", "ROUND_WEIGHT_BUDGET", "ONLINE_STEP_TOKENS",
-            "DELTA_TEMP_DIR", "save_global_state")}
+            "DELTA_TEMP_DIR", "save_global_state", "active_clients")}
         self._cfg = dict(server.MODEL_CONFIG)
         self._cc = dict(server.CROSS_CHECK)
         self._fl = dict(server.FL_CONFIG)
@@ -145,6 +145,10 @@ class UploadToAggregationTest(unittest.TestCase):
         # start the cross-check thread); we want to inspect the stored delta here.
         server.pools["p1"] = {"pool_id": "p1", "clients": [CLIENT_KEY, "ck-other"],
                               "status": "training", "deltas": {}, "chunk_idx": 0, "round": 3}
+        # Both members polled just now, as real ones do. Otherwise the module's cleanup thread
+        # (every 60s) evicts them as silent when it fires mid-test, and the submission is then
+        # refused as not_pool_member behind a 200 "success".
+        server.active_clients = {CLIENT_KEY: time.time(), "ck-other": time.time()}
         server.task_tickets = {}
         server.client_hardware = {CLIENT_KEY: {"autocast": "bf16", "optim": "adamw32"}}
 
@@ -319,7 +323,9 @@ class UploadToAggregationTest(unittest.TestCase):
                 if polled.status_code != 202 or time.time() > deadline: break
                 time.sleep(0.05)
             self.assertEqual(polled.status_code, 200)
-            self.assertEqual(json.loads(bytes(polled.body))["status"], "success")
+            body = json.loads(bytes(polled.body))
+            self.assertEqual(body["status"], "success")
+            self.assertFalse(body.get("duplicate"), body)   # a silent refusal also says success
             self.assertIn(CLIENT_KEY, server.pools["p1"]["deltas"])
             dpath = server.pools["p1"]["deltas"][CLIENT_KEY]
         finally:
