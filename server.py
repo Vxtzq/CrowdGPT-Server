@@ -8677,8 +8677,10 @@ def admin_test_country(request: Request = None, secret: str = "", client_key: st
     _record_user_country(client_key, cc, "0.0.0.0")
     return {"ok": True, "client_key": client_key, "country": cc}
 
+# Auth is a Bearer header, never a cookie, so cross-origin requests never need credentials. With
+# allow_credentials=True Starlette echoed each site's origin back with Allow-Credentials: true.
 app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_credentials=True,
+    CORSMiddleware, allow_origins=["*"], allow_credentials=False,
     allow_methods=["*"], allow_headers=["*"],
     expose_headers=["X-Task-Id", "X-Shard-Id", "X-Chunk-Idx", "X-Global-Step",
                     "X-Model-Size", "X-Quantized", "X-Round", "X-Status",
