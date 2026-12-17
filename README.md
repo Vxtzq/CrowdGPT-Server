@@ -134,7 +134,8 @@ Cross-platform direct form: `python scripts/check.py [--fast|--fix|--list|--test
 (`--list` prints every check and exits without running them).
 
 Fast tier: `py_compile` (`server.py`), `yaml_parse` (workflows +
-`renovate.json`), `shellcheck` (only if `*.sh` files exist in the repo root; listed as
+`renovate.json`), `secret_literals` (`HF_TOKEN` and `ADMIN_SECRET` are empty in what you
+commit), `shellcheck` (only if `*.sh` files exist in the repo root; listed as
 `absent` when none do).
 Full tier adds: `pip_audit` (`requirements.txt`), `docker_compose_config`,
 `hadolint`, `trivy_fs`.
