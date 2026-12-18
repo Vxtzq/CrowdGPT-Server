@@ -85,11 +85,15 @@ class ResetMailer:
             smtp.send_message(message, from_addr=self.sender.addr_spec, to_addrs=[recipient.addr_spec])
 
 
-def recovery_page(enabled):
+def recovery_page(enabled, mail_enabled=None, min_length=8):
+    if mail_enabled is None:
+        mail_enabled = enabled
     nonce = secrets.token_urlsafe(18)
     html = (_PAGE.read_text(encoding="utf-8")
             .replace("__NONCE__", nonce)
             .replace("__ENABLED__", "true" if enabled else "false")
+            .replace("__MAIL_ENABLED__", "true" if mail_enabled else "false")
+            .replace("__PASSWORD_MIN__", str(int(min_length)))
             .replace("__RESET_MINUTES__", str(RESET_MINUTES)))
     return HTMLResponse(html, headers={
         "Cache-Control": "no-store",

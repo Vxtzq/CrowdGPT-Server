@@ -9786,7 +9786,7 @@ async def _read_recovery_json(request: Request):
 
 @app.get(RESET_PATH, response_class=HTMLResponse)
 def auth_recovery_page():
-    return recovery_page(_reset_mailer is not None)
+    return recovery_page(True, mail_enabled=_reset_mailer is not None, min_length=PASSWORD_MIN_LEN)
 
 
 @app.post("/auth/forgot-password", status_code=202)
@@ -9843,8 +9843,6 @@ def _confirm_password_reset(token, password):
 
 @app.post(RESET_PATH)
 async def auth_reset_password(request: Request):
-    if _reset_mailer is None:
-        raise HTTPException(503, "Password recovery is unavailable")
     if not _rate_limit_auth(get_client_ip(request), _reset_attempts, 10, 900):
         raise HTTPException(429, "Too many recovery attempts; try again later")
     data = await _read_recovery_json(request)
@@ -10219,6 +10217,42 @@ def admin_set_user_stats(request: Request = None, secret: str = "", user_id: str
     return {"user_id": user_id, "username": u["username"],
         "stats": {k: s.get(k, 0) for k in ("contributions","byzantine_flags","totalTokens","totalSteps")},
         "trustScore": compute_trust_score(s)}
+
+@app.api_route("/api/admin/password_reset", methods=["GET", "POST"])
+def admin_password_reset(request: Request = None, secret: str = "", email: str = "", username: str = ""):
+    """Issue a password-reset link for manual delivery, without needing SMTP. Requires the admin
+    secret and a username or email. Replaces any previous reset link on the account."""
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    want_user = username.strip().lower()
+    want_email = email.strip().lower()
+    if not want_user and not want_email:
+        raise HTTPException(400, "username or email required")
+    with users_lock:
+        matches = [(uid, user) for uid, user in users_db["users"].items()
+                   if (want_user and str(user.get("username", "")).lower() == want_user)
+                   or (want_email and str(user.get("email", "")).lower() == want_email)]
+        if not matches: raise HTTPException(404, "Account not found")
+        if len(matches) > 1: raise HTTPException(409, "More than one account matches")
+        uid, user = matches[0]
+        if _is_user_banned(uid): raise HTTPException(403, "Account suspended")
+        token = generate_token()
+        reset = {"digest": hashlib.sha256(token.encode("ascii")).hexdigest(),
+                 "expires_at": time.time() + RESET_SECONDS}
+        try:
+            _save_recovery_change(uid, {**user, "password_reset": reset})
+        except OSError:
+            log.error("Could not save admin password reset link")
+            raise HTTPException(503, "Could not save the reset link; try again") from None
+    base = (CROWDGPT_PUBLIC_URL or HARDEN.get("PUBLIC_URL") or "https://server.crowdgpt.net").rstrip("/")
+    link = f"{base}{RESET_PATH}#token={token}"
+    log.info(f"🔑 Admin issued a password reset link for {user['username']}")
+    return JSONResponse({
+        "status": "ok",
+        "username": user["username"],
+        "email": user.get("email"),
+        "reset_url": link,
+        "expires_in_seconds": RESET_SECONDS,
+    }, headers={"Cache-Control": "no-store"})
 
 def _reset_weights_to_init():
     """Same initialisation as startup (initialize_model): mode-aware base init + N(0, 0.02) engram."""
