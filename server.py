@@ -222,6 +222,21 @@ ROUND_BYTES_START = {"requests": 0, "bytesIn": 0, "bytesOut": 0}
 NODE_ID = None
 ORCH_DB_PATH = Path(os.getenv("CROWDGPT_ORCHESTRATOR_DB", str(BASE_DIR / "orchestrator_state.sqlite3")))
 
+# Password recovery mail. Fill these in on the deployed copy; leave them empty in git.
+# A value written above wins; an empty value falls back to the environment (Docker/.env).
+CROWDGPT_PUBLIC_URL = ""
+CROWDGPT_SMTP_HOST = ""
+CROWDGPT_SMTP_PORT = ""
+CROWDGPT_SMTP_FROM = ""
+CROWDGPT_SMTP_USERNAME = ""
+CROWDGPT_SMTP_PASSWORD = ""
+CROWDGPT_PUBLIC_URL = CROWDGPT_PUBLIC_URL or os.getenv("CROWDGPT_PUBLIC_URL", "")
+CROWDGPT_SMTP_HOST = CROWDGPT_SMTP_HOST or os.getenv("CROWDGPT_SMTP_HOST", "")
+CROWDGPT_SMTP_PORT = CROWDGPT_SMTP_PORT or os.getenv("CROWDGPT_SMTP_PORT", "587")
+CROWDGPT_SMTP_FROM = CROWDGPT_SMTP_FROM or os.getenv("CROWDGPT_SMTP_FROM", "")
+CROWDGPT_SMTP_USERNAME = CROWDGPT_SMTP_USERNAME or os.getenv("CROWDGPT_SMTP_USERNAME", "")
+CROWDGPT_SMTP_PASSWORD = CROWDGPT_SMTP_PASSWORD or os.getenv("CROWDGPT_SMTP_PASSWORD", "")
+
 def _open_orchestrator():
     global ORCH, OBJECT_STORE
     if Orchestrator is None:
@@ -250,7 +265,7 @@ def _open_orchestrator():
             global NODE_ID
             reg = NodeRegistry(ORCH.store)
             rec = local_node_record(ORCH.identity,
-                endpoints=[os.getenv("CROWDGPT_PUBLIC_URL", "http://localhost:5006")],
+                endpoints=[CROWDGPT_PUBLIC_URL or "http://localhost:5006"],
                 roles=["leader", "witness", "validator"],
                 software_version="3.2", started_at=datetime.now(timezone.utc).isoformat())
             reg.register(rec)
@@ -2013,7 +2028,7 @@ HARDEN = {
     "LOSS_TOLERANCE": _env_float("CROWDGPT_LOSS_TOLERANCE", 0.0),
     "LOSS_FAIL_OPEN": os.getenv("CROWDGPT_LOSS_FAIL_OPEN", "1") == "1",
     "LOSS_TIMEOUT_S": _env_int("CROWDGPT_LOSS_TIMEOUT_S", 1800),
-    "PUBLIC_URL": os.getenv("CROWDGPT_PUBLIC_URL", "https://server.crowdgpt.net").rstrip("/"),
+    "PUBLIC_URL": (CROWDGPT_PUBLIC_URL or "https://server.crowdgpt.net").rstrip("/"),
 }
 if HARDEN["LOSS_CHECK_MODE"] not in ("off", "log", "enforce"): HARDEN["LOSS_CHECK_MODE"] = "off"
 # Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: ADMIN_SECRET is resolved once,
@@ -2484,8 +2499,16 @@ _reset_requests: Dict[str, list] = {}
 _reset_attempts: Dict[str, list] = {}
 _auth_rate_lock = threading.Lock()
 
+_reset_env = {
+    "CROWDGPT_PUBLIC_URL": CROWDGPT_PUBLIC_URL,
+    "CROWDGPT_SMTP_HOST": CROWDGPT_SMTP_HOST,
+    "CROWDGPT_SMTP_PORT": CROWDGPT_SMTP_PORT,
+    "CROWDGPT_SMTP_FROM": CROWDGPT_SMTP_FROM,
+    "CROWDGPT_SMTP_USERNAME": CROWDGPT_SMTP_USERNAME,
+    "CROWDGPT_SMTP_PASSWORD": CROWDGPT_SMTP_PASSWORD,
+}
 try:
-    _reset_mailer = ResetMailer.from_env(os.environ)
+    _reset_mailer = ResetMailer.from_env(_reset_env)
 except ValueError:
     _reset_mailer = None
     log.warning("Password recovery disabled: check CROWDGPT_PUBLIC_URL and CROWDGPT_SMTP_* settings")
