@@ -375,7 +375,8 @@ class CleanupTickTests(unittest.TestCase):
                  _spawn_pool_completion=self.spawned.append,
                  _persist_pool_removed=lambda pid: None,
                  _persist_pool_verdicts=lambda pool, survivors: None,
-                 _note_pool_end=lambda pool, outcome, now=None: None)
+                 _note_pool_end=lambda pool, outcome, now=None: self.ended.append(outcome))
+        self.ended = []
         self.ns = _load(("_pool_cleanup_tick", "_maybe_complete_pool", "_rescue_deadline",
                          "_open_rescue_seat", "_after_member_left", "_pub_pool_result"), ns)
         self.now = time.time()
@@ -406,6 +407,12 @@ class CleanupTickTests(unittest.TestCase):
         self.assertEqual(p["rescue"]["reason"], "silent")
         self.assertEqual(p["status"], "training")
         self.assertEqual(self.spawned, [])
+
+    def test_silent_member_is_marked_silent(self):
+        p = self._add(["a", "b"], ["a"])
+        self._seen("a", 10); self._seen("b", 1000)
+        self.ns["_pool_cleanup_tick"]()
+        self.assertEqual(p["left_why"], {"b": "silent"})
 
     def test_silent_member_old_rule_when_not_eligible(self):
         self.ns["MATCHMAKING"]["RESCUE_ENABLED"] = False
@@ -460,6 +467,7 @@ class CleanupTickTests(unittest.TestCase):
         self.assertNotIn("a", self.ns["client_pool_map"])
         self.assertNotIn("b", self.ns["client_pool_map"])
         self.assertEqual(self.spawned, [])
+        self.assertEqual(self.ended, ["released"])
 
     def test_open_seat_survives_a_member_going_silent(self):
         # Deadline seat still open, then the slow member disappears: the seat stays up.
@@ -488,6 +496,8 @@ class CleanupTickTests(unittest.TestCase):
         self.ns["_pool_cleanup_tick"]()
         self.assertNotIn("p1", self.ns["pools"])
         self.assertEqual(self.spawned, [])
+        self.assertEqual(self.ended, ["abandoned"])
+        self.assertEqual(p["left_why"], {"a": "silent"})
 
     def test_restored_pool_without_base_follows_old_rule(self):
         # Pools reloaded after a restart have no base_step and no rescue state.
@@ -513,7 +523,9 @@ class ReleaseTaskTests(unittest.TestCase):
     def setUp(self):
         ns = _ns(pool_lock=threading.Lock(), pools={}, client_pool_map={},
                  round_state={"current_round": 7}, db={"tasks": {"t1": {"round": 7, "poolId": "p1"}}},
-                 _persist_pool_removed=lambda pid: None, ORCH=None)
+                 _persist_pool_removed=lambda pid: None, ORCH=None,
+                 _note_pool_end=lambda pool, outcome, now=None: self.ended.append(outcome))
+        self.ended = []
         self.ns = _load(("_release_task", "_after_member_left", "_maybe_complete_pool",
                          "_rescue_deadline", "_open_rescue_seat", "_pool_deadline"), ns)
         self.now = time.time()
@@ -533,6 +545,7 @@ class ReleaseTaskTests(unittest.TestCase):
         self.assertEqual(self.p1["left"], ["b"])
         self.assertEqual(self.p1["rescue"]["reason"], "released")
         self.assertEqual(self.p1["status"], "training")
+        self.assertEqual(self.p1["left_why"], {"b": "released"})
 
     def test_release_before_any_delta_opens_seat_too(self):
         self.assertEqual(self._release(), ("released", None))
@@ -543,6 +556,7 @@ class ReleaseTaskTests(unittest.TestCase):
         self.p1["clients"] = ["b"]
         self.assertEqual(self._release(), ("released", None))
         self.assertNotIn("p1", self.ns["pools"])
+        self.assertEqual(self.ended, ["abandoned"])
 
     def test_release_after_submit_refused(self):
         self.p1["deltas"] = {"b": "pb"}
