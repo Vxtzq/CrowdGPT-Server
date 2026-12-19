@@ -120,7 +120,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.0"
+SERVER_VERSION = "3.1"
 
 import numpy as np
 import torch
@@ -3771,19 +3771,50 @@ def _pool_target_autocast(pool: dict) -> str:
     if pool_ac in ("fp32", "bf16"): return pool_ac
     return "bf16"   # unknown native → safe default for homogeneous pools
 
-def _effective_tok_s(hw) -> Tuple[Optional[float], bool]:
-    """(tok/s, assumed) for one pool member: its measured rate, or the assumed
-    UNMEASURED_* rate when it sent none.  An unmeasured member must still bind
-    the step caps at a conservative rate -- ignoring it sized the pool by its
-    fastest measured peer and discarded the unmeasured member's unfinished
-    work.  (None, False) only when no rate is measured and the assumed rate is
-    configured off (0)."""
+def _measured_tok_s(hw, precision: Optional[str] = None) -> Optional[float]:
+    """Measured training throughput for one member in `precision` ('bf16' or 'fp32'), or None.
+
+    Reads per-precision headers (X-Client-Tokens-Per-Sec-Bf16 / -Fp32) before falling
+    back to the legacy X-Client-Tokens-Per-Sec header:
+    - For 'bf16': prefer tok_s_bf16; if absent, fall back to legacy tok_s (or tok_s_fp32),
+      which is a conservative lower bound on bf16-native GPUs.
+    - For 'fp32': prefer tok_s_fp32; if absent and tok_s_bf16 is present, return None so
+      an unmeasured fp32 rate is not overestimated from a ~2x faster bf16 measurement;
+      otherwise (legacy client without per-precision headers) fall back to tok_s.
+    - For None / other: legacy tok_s, or min of any present per-precision rates.
+    """
     hw = hw or {}
-    rate = hw.get("tok_s")
-    if rate:
-        try: rate = float(rate)
-        except Exception: rate = None
-        if rate and math.isfinite(rate) and rate > 0: return rate, False
+    def _valid(v):
+        if v is None or isinstance(v, bool): return None
+        try: r = float(v)
+        except Exception: return None
+        return r if math.isfinite(r) and r > 0 else None
+    prec = str(precision or "").strip().lower()
+    r_bf16 = _valid(hw.get("tok_s_bf16"))
+    r_fp32 = _valid(hw.get("tok_s_fp32"))
+    r_legacy = _valid(hw.get("tok_s"))
+    if prec == "bf16":
+        if r_bf16 is not None: return r_bf16
+        return r_legacy if r_legacy is not None else r_fp32
+    if prec == "fp32":
+        if r_fp32 is not None: return r_fp32
+        if r_bf16 is not None: return None
+        return r_legacy
+    if r_legacy is not None: return r_legacy
+    rates = [r for r in (r_bf16, r_fp32) if r is not None]
+    return min(rates) if rates else None
+
+def _effective_tok_s(hw, precision: Optional[str] = None) -> Tuple[Optional[float], bool]:
+    """(tok/s, assumed) for one pool member: its measured rate for `precision` ('bf16'
+    or 'fp32', or legacy tok_s when None), or the assumed UNMEASURED_* rate when it sent
+    none.  An unmeasured member must still bind the step caps at a conservative rate --
+    ignoring it sized the pool by its fastest measured peer and discarded the unmeasured
+    member's unfinished work.  (None, False) only when no rate is measured and the
+    assumed rate is configured off (0)."""
+    hw = hw or {}
+    rate = _measured_tok_s(hw, precision)
+    if rate is not None:
+        return rate, False
     defaults = {"UNMEASURED_TOK_S": 450.0, "UNMEASURED_CPU_TOK_S": 150.0}
     key = "UNMEASURED_CPU_TOK_S" if str(hw.get("backend") or "").upper() == "CPU" else "UNMEASURED_TOK_S"
     try: assumed = float(MATCHMAKING.get(key, defaults[key]))
@@ -3791,16 +3822,17 @@ def _effective_tok_s(hw) -> Tuple[Optional[float], bool]:
     if not math.isfinite(assumed) or assumed <= 0: return None, False
     return assumed, True
 
-def _throughput_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, Optional[float], bool, str]:
+def _throughput_step_cap(pool_id: str, clients: list, steps: int, precision: Optional[str] = None) -> Tuple[int, Optional[float], bool, str]:
     """Lower a pool's micro-step count so its slowest member finishes in time.
 
     `steps` is the VRAM-based count.  The budget is STEP_BUDGET_FRACTION x POOL_COMPLETE_S of
     training; a member fits floor(budget_s x tok_s / tokens per micro-step) micro-steps, and
-    the pool takes the smallest fit.  tok_s is the member's measured rate, or the assumed
-    UNMEASURED_TOK_S when it sent none (see _effective_tok_s).  A capped count is rounded
-    down to whole accumulation windows (the client scales every micro-step by 1/accum, so a
-    partial last window would be an under-weighted optimizer step) and never drops below two
-    optimizer steps.  The result is never above `steps`.
+    the pool takes the smallest fit.  tok_s is the member's measured rate for the pool's
+    `precision` ('bf16' or 'fp32'), or the assumed UNMEASURED_TOK_S when it sent none (see
+    _effective_tok_s).  A capped count is rounded down to whole accumulation windows (the
+    client scales every micro-step by 1/accum, so a partial last window would be an
+    under-weighted optimizer step) and never drops below two optimizer steps.  The result is
+    never above `steps`.
     Returns (steps, tok/s of the binding member or None, binding rate was assumed,
     note for the pacing log).
     """
@@ -3810,7 +3842,7 @@ def _throughput_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, 
     fit, tok_s, assumed = None, None, False
     for c in clients:
         hw = client_hardware.get(c) or {}
-        rate, is_assumed = _effective_tok_s(hw)
+        rate, is_assumed = _effective_tok_s(hw, precision)
         if not rate: continue
         # Strict mode trains every member at TARGET_BATCH_SIZE; per_client_bs (0) at its own bs.
         bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
@@ -3838,16 +3870,16 @@ def _round_time_left_s() -> float:
     except Exception:
         return float("inf")
 
-def _round_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, str]:
+def _round_step_cap(pool_id: str, clients: list, steps: int, precision: Optional[str] = None) -> Tuple[int, str]:
     """Cut a pool's micro-steps so its training ends before the round does.
 
     The completion deadline (75 min) and the round boundary are two different clocks, and a
     pool that respects the first can still cross the second: the watchdog force-completes it
     with one delta and the cross-check discards both.  Sizing the pool to the time left, minus
     the upload margin, is what keeps a duo alive across a round end.  Rates are effective
-    rates (_effective_tok_s): an unmeasured member binds at the assumed UNMEASURED_TOK_S
-    instead of being ignored, so conversion to seconds always has a rate unless the
-    assumption is configured off.
+    rates (_effective_tok_s for the pool's precision): an unmeasured member binds at the
+    assumed UNMEASURED_TOK_S instead of being ignored, so conversion to seconds always has a
+    rate unless the assumption is configured off.
     """
     left_raw = _round_time_left_s()
     if not math.isfinite(left_raw):
@@ -3856,7 +3888,7 @@ def _round_step_cap(pool_id: str, clients: list, steps: int) -> Tuple[int, str]:
     if left <= 0: return 0, f", round closes in {left_raw / 60:.0f} min"
     rate, rate_assumed = None, False
     for c in clients:
-        r, is_assumed = _effective_tok_s(client_hardware.get(c) or {})
+        r, is_assumed = _effective_tok_s(client_hardware.get(c) or {}, precision)
         if r and (rate is None or r < rate): rate, rate_assumed = r, is_assumed
     if not rate: return steps, ""
     bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int((client_hardware.get(clients[0]) or {}).get("bs") or 1))
@@ -3885,11 +3917,12 @@ def _activate_pool(pool: dict):
     scaled_steps = int(BASE_STEPS * hw_multiplier)
     target_steps = max(max(1, BASE_STEPS // 5), min(BASE_STEPS * 5, scaled_steps))
     vram_steps = target_steps
-    target_steps, slowest_tok_s, tok_s_assumed, step_note = _throughput_step_cap(pool_id, pool["clients"], target_steps)
+    pool_autocast = _pool_target_autocast(pool)
+    target_steps, slowest_tok_s, tok_s_assumed, step_note = _throughput_step_cap(pool_id, pool["clients"], target_steps, precision=pool_autocast)
     # Then the round boundary, and this must happen BEFORE a chunk is taken: a pool that
     # cannot finish inside the round must not consume a chunk or open a task.
     pre_round_steps = target_steps
-    target_steps, round_note = _round_step_cap(pool_id, pool["clients"], target_steps)
+    target_steps, round_note = _round_step_cap(pool_id, pool["clients"], target_steps, precision=pool_autocast)
     step_note += round_note
     accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
     if target_steps <= 0 or (target_steps < pre_round_steps and target_steps < 2 * accum):
@@ -3902,7 +3935,6 @@ def _activate_pool(pool: dict):
         chunk_idx = data_position["currentChunkIdx"]
         _advance_chunk_pointer()
         save_dataset_state()
-    pool_autocast = _pool_target_autocast(pool)
     pool_optimizer = _pool_target_optimizer(pool)
     pool_warmup = _pool_target_warmup_steps(pool)
     pool_lr = _pool_target_lr(pool)
@@ -4811,7 +4843,7 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
     _lr = pool.get("target_lr")
     if _lr is not None and abs(float(_lr) - LEGACY_CLIENT_LR) > 1e-12 and not hw.get("supports_target_lr"):
         return False
-    tok_s = hw.get("tok_s")
+    tok_s = _measured_tok_s(hw, pool.get("target_autocast"))
     if not tok_s: return False   # unmeasured: no way to tell whether it makes the deadline
     bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
     need_s = (int(pool.get("target_steps") or 0) * bs * MODEL_CONFIG["maxSeqLen"] / tok_s
@@ -8993,6 +9025,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "vram_gb":   float(request.headers.get("X-Client-Vram-Gb")   or 0.0),
         # Measured training throughput; None from clients that do not send it (or send junk).
         "tok_s":     _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec")),
+        "tok_s_bf16": _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec-Bf16")),
+        "tok_s_fp32": _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec-Fp32")),
         "gpu":       request.headers.get("X-Client-Gpu-Name")      or "",
         "autocast": (request.headers.get("X-Client-Autocast")   or "any").lower(),
         "optim":    (request.headers.get("X-Client-Optim")      or "any").lower(),
