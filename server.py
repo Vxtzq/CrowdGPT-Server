@@ -120,7 +120,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.1"
+SERVER_VERSION = "3.2"
 
 import numpy as np
 import torch
@@ -2016,6 +2016,9 @@ HARDEN = {
     "MIN_FREE_DISK_TASK_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_TASK_BYTES", 10 * 1024**3),
     "MIN_FREE_DISK_UPLOAD_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_UPLOAD_BYTES", 4 * 1024**3),
     "MAX_OPEN_UPLOADS": _env_int("CROWDGPT_MAX_OPEN_UPLOADS", 0),   # 0 = no cap, everyone can upload
+    # Direct (/fl/submit) uploads one sender may have in flight; its body is stored before the ticket
+    # can be read. The client answers 429 by switching to the chunked path. 0 = no cap.
+    "DIRECT_UPLOADS_PER_SENDER": _env_int("CROWDGPT_DIRECT_UPLOADS_PER_SENDER", 2),
     "MAX_CONCURRENT_UPLOADS": _env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6),
     "UPLOAD_SLOT_WAIT_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 60),
     # The async finalize runs on a background thread with no proxy in front of it, so it
@@ -7156,6 +7159,22 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
 def _free_disk_bytes() -> int:
     try: return shutil.disk_usage(str(CHECKPOINT_DIR)).free
     except Exception: return 1 << 60
+# Direct uploads in flight per sender (account id, or address for anonymous peers). Only touched
+# from submit_delta on the event loop, so it needs no lock.
+_DIRECT_UPLOADS: Dict[str, int] = {}
+
+def _take_direct_upload_slot(sender: str) -> bool:
+    cap = HARDEN["DIRECT_UPLOADS_PER_SENDER"]
+    n = _DIRECT_UPLOADS.get(sender, 0)
+    if cap > 0 and n >= cap: return False
+    _DIRECT_UPLOADS[sender] = n + 1
+    return True
+
+def _give_direct_upload_slot(sender: str) -> None:
+    n = _DIRECT_UPLOADS.get(sender, 0) - 1
+    if n > 0: _DIRECT_UPLOADS[sender] = n
+    else: _DIRECT_UPLOADS.pop(sender, None)
+
 def _check_upload_capacity():
     if _free_disk_bytes() < HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]:
         raise HTTPException(status_code=503, detail="Storage full, try later", headers={"Retry-After": "600"})
@@ -8769,13 +8788,22 @@ def _refusal_detail(response) -> str:
         return ""
 
 
+_PEER_KEY_IN_TEXT = re.compile(r"\b(ip|user):[^\s)]+")
+_UUID_IN_TEXT = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+
+def _public_refusal_detail(detail: str) -> str:
+    """A refusal reason as /fl/round_status may show it. That route answers anyone, and a ban
+    reason names the peer: `client banned (ip:<address>)`, `account suspended (<uuid>)`."""
+    return _UUID_IN_TEXT.sub("<id>", _PEER_KEY_IN_TEXT.sub(r"\1:<hidden>", detail))
+
+
 @app.middleware("http")
 async def _count_refusals(request: Request, call_next):
     response = await call_next(request)
     if response.status_code < 400 or not request.url.path.startswith("/fl/"):
         return response
     try:
-        detail = _refusal_detail(response)
+        detail = _public_refusal_detail(_refusal_detail(response))
         key = f"{request.url.path}|{response.status_code}|{detail}"
         with _REFUSED_LOCK:
             n = _REFUSED.get(key, 0) + 1
@@ -8967,7 +8995,7 @@ def get_round_status(request: Request):
         refusals = dict(sorted(_REFUSED.items(), key=lambda kv: -kv[1])[:20])
     dense_senders = sorted(_dense_liars_snapshot(_DENSE_LIAR_TTL_S).items(),
                            key=lambda kv: kv[1])[:20]
-    dense_senders = [(k, int(age)) for k, age in dense_senders]
+    dense_senders = [(PUB.who(k), int(age)) for k, age in dense_senders]   # anonymous / salted name, never the key
     return {"current_round": round_state["current_round"], "round_elapsed_hours": round_elapsed_hours,
         "max_round_hours": client_max_round, "round_duration_hours": round_state["round_duration_hours"],
         "clients_in_round": len(round_state["participating_clients"]),
@@ -9177,6 +9205,17 @@ async def submit_delta(request: Request):
     _capture_client_key(client_key, request)
     active_clients[client_key] = time.time()
     _check_upload_capacity()
+    # The ticket is inside the body, so it can only be checked once the whole body is on disk.
+    # Admit before reading: refuse an oversized body from its Content-Length, and cap the direct
+    # uploads one sender holds at once. The client switches to the chunked path on 413/429.
+    try: declared = int(request.headers.get("content-length") or 0)
+    except ValueError: declared = 0
+    if declared > MAX_DIRECT_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Too large; use /fl/submit/init")
+    sender = _user_id_from_key(client_key) or client_ip
+    if not _take_direct_upload_slot(sender):
+        raise HTTPException(status_code=429, detail="Too many direct uploads at once; use /fl/submit/init",
+                            headers={"Retry-After": "30"})
     temp_compressed = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".bin.gz") as tmp_file:
@@ -9194,6 +9233,7 @@ async def submit_delta(request: Request):
         if size == 0: raise HTTPException(status_code=400, detail="Empty upload")
         return await _run_upload(_guarded_process, temp_compressed, client_ip, client_key, request, None)
     finally:
+        _give_direct_upload_slot(sender)
         if temp_compressed and os.path.exists(temp_compressed):
             try: os.unlink(temp_compressed)
             except Exception: pass
