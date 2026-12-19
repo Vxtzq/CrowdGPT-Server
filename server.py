@@ -118,6 +118,10 @@ import logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
 log = logging.getLogger(__name__)
 
+# Bumped on every merge into main, with its entry at the top of CHANGELOG.md
+# (tests/test_server_version.py checks that the two agree).
+SERVER_VERSION = "3.0"
+
 import numpy as np
 import torch
 try:
@@ -8689,7 +8693,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
 
 # ============ FASTAPI + /fl/* ENDPOINTS ============
 limiter = Limiter(key_func=get_remote_address)
-app = FastAPI(title="CrowdGPT Continuous FL Coordinator (v2.3)")
+app = FastAPI(title="CrowdGPT Continuous FL Coordinator", version=SERVER_VERSION)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 @app.middleware("http")
@@ -10656,6 +10660,7 @@ async def health():
     """
     return {
         "status": "ok",
+        "version": SERVER_VERSION,
         "round": int(round_state.get("current_round", 0) or 0),
         "aggregating": bool(round_state.get("is_aggregating", False)),
         "uptimeSeconds": round(time.time() - _STARTED_AT, 1),
@@ -10684,7 +10689,8 @@ def get_stats(request: Request):
             "readyPools": len(ready_pools)}
         mm["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
         mm["poolTimes"] = _pool_times_summary()
-    return {"totalParticipants": total_users, "totalContributions": lora_stats.get("total_submissions", 0),
+    return {"serverVersion": SERVER_VERSION,
+        "totalParticipants": total_users, "totalContributions": lora_stats.get("total_submissions", 0),
         "activeGpus": active_gpus, "totalTokens": global_stats["totalTokens"],
         "trainingLossChange": training_loss_change, "yourContribution": your_contribution,
         "activeNow": active_gpus, "totalSteps": global_stats["totalSteps"], "globalStep": global_step,

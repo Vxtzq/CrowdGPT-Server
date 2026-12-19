@@ -63,6 +63,10 @@ Routes used by the client:
 
 `GET /health` is there for uptime monitors. Routes under `/api/admin/` require the admin secret.
 
+## Versions
+
+The server has its own version, `SERVER_VERSION` in `server.py`, shown in `/health` and in `/api/stats` as `serverVersion`. Every merge into main bumps it and adds an entry at the top of [CHANGELOG.md](CHANGELOG.md), and a test fails if the two don't match.
+
 ## Data on disk
 
 | Path | Contents |

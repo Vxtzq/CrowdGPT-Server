@@ -23,6 +23,10 @@ class HealthTest(unittest.TestCase):
         self.assertIsInstance(body["aggregating"], bool)
         self.assertIsInstance(body["round"], int)
 
+    def test_health_reports_the_server_version(self):
+        body = asyncio.run(server.health())
+        self.assertEqual(body["version"], server.SERVER_VERSION)
+
     def test_health_does_not_report_a_round_as_zero_when_one_is_running(self):
         saved = dict(server.round_state)
         try:
@@ -34,6 +38,14 @@ class HealthTest(unittest.TestCase):
         finally:
             server.round_state.clear()
             server.round_state.update(saved)
+
+
+class StatsVersionTest(unittest.TestCase):
+    def test_stats_report_the_server_version(self):
+        from starlette.requests import Request
+        request = Request({"type": "http", "method": "GET", "path": "/api/stats", "headers": [],
+                           "query_string": b"", "client": ("127.0.0.1", 1)})
+        self.assertEqual(server.get_stats(request)["serverVersion"], server.SERVER_VERSION)
 
 
 if __name__ == "__main__":
