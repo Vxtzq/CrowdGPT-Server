@@ -484,13 +484,21 @@ def _read_base(df):
     return torch.from_numpy(np.frombuffer(raw, dtype=np.int16).copy()).view(torch.bfloat16).to(torch.float32)
 
 
-class Unmeasurable(RuntimeError):
-    """The cohort cannot be compared inside the caller's RAM budget.
+_PAIRWISE_BAND = 4_194_304   # 16 MB of fp32 per delta, and a whole number of SPK2's 4096-wide chunks
 
-    Raised instead of returning a distance that was computed from something other than the
-    deltas. The caller is expected to *accept* on what it can still check (tokens, norms):
-    a coordinator that cannot measure a cohort must not invent a distance and discard on it.
-    """
+
+def _sparse_entry_count(df):
+    """Entries a sparse block declares, read from its header alone."""
+    with open(df.path, "rb") as f:
+        f.seek(df.base_offset)
+        hdr = f.read(SPK2_HEADER_BYTES)
+    if hdr[:4] == SPK2_MAGIC:
+        geometry = _parse_spk2_header(hdr, df.model_size)
+        m_full, m_last, n_full = geometry[3], geometry[4], geometry[5]
+        return n_full * m_full + m_last
+    if len(hdr) < SPARSE_HEADER_BYTES or hdr[:4] != SPARSE_MAGIC:
+        raise ValueError(f"not a sparse block: {hdr[:4]!r}")
+    return struct.unpack("<I", hdr[4:8])[0]
 
 
 def load_sparse_vec(df):
@@ -536,14 +544,21 @@ def _sparse_pairwise_sq_l2(dfs, max_ram_bytes=None):
 
     Mathematically identical to the dense computation, so the geometric gate keeps its exact
     meaning: thresholds tuned on dense deltas do not need retuning.
+
+    The client picks how many entries it sends, so a cohort over `max_ram_bytes` is compared
+    band by band instead. It costs more reads and gives the same answer.
     """
     n = len(dfs)
     dist = torch.zeros((n, n), dtype=torch.float64)
     sq = torch.zeros(n, dtype=torch.float64)
     bad = [False] * n
-    budget = int(max_ram_bytes or 0)
+    counts = []
+    for df in dfs:
+        try: counts.append(_sparse_entry_count(df))
+        except Exception: counts.append(0)     # unreadable, so it is marked bad below
+    if max_ram_bytes and sum(counts) * 12 > int(max_ram_bytes):   # int64 index + float32 value
+        return _banded_pairwise_sq_l2(dfs, counts)
     vecs = []
-    used = 0
     try:
         for i, df in enumerate(dfs):
             try:
@@ -552,12 +567,6 @@ def _sparse_pairwise_sq_l2(dfs, max_ram_bytes=None):
                 bad[i] = True; vecs.append(None); continue
             if idx.numel() == 0 or not bool(torch.isfinite(vals).all()):
                 bad[i] = True; vecs.append(None); continue
-            need = int(idx.numel()) * 12          # int64 index + float32 value
-            if budget and used + need > budget:
-                raise Unmeasurable(
-                    f"{n} sparse deltas need {(used + need) / 2**20:.0f} MB, "
-                    f"budget {budget / 2**20:.0f} MB (CROWDGPT_KRUM_RAM_BYTES)")
-            used += need
             vecs.append((idx, vals))
             sq[i] = torch.sum(vals.double() ** 2).item()
         for i in range(n):
@@ -571,6 +580,46 @@ def _sparse_pairwise_sq_l2(dfs, max_ram_bytes=None):
         return dist, bad, sq
     finally:
         vecs.clear()
+
+
+def _banded_pairwise_sq_l2(dfs, counts):
+    """The same distances for sparse deltas too big to hold, one band of parameters at a time."""
+    n = len(dfs)
+    dist = torch.zeros((n, n), dtype=torch.float64)
+    sq = torch.zeros(n, dtype=torch.float64)
+    bad = [count == 0 for count in counts]
+    readers = [None] * n
+    model_size = int(dfs[0].model_size)
+    bands = torch.zeros((n, min(_PAIRWISE_BAND, model_size)), dtype=torch.float32)
+    try:
+        for i, df in enumerate(dfs):
+            if bad[i]: continue
+            try: readers[i] = open_base_delta_band_reader(df)
+            except Exception: bad[i] = True
+        for b0 in range(0, model_size, _PAIRWISE_BAND):
+            b1 = min(model_size, b0 + _PAIRWISE_BAND)
+            for i in range(n):
+                if bad[i]: continue
+                band = bands[i, :b1 - b0].zero_()
+                try:
+                    readers[i].accumulate_band(b0, b1, band, 1.0)
+                    bad[i] = not bool(torch.isfinite(band).all())
+                except Exception:
+                    bad[i] = True
+            good = [i for i in range(n) if not bad[i]]
+            for k, i in enumerate(good):
+                sq[i] += torch.sum(bands[i, :b1 - b0].double() ** 2)
+                for j in good[k + 1:]:
+                    diff = (bands[i, :b1 - b0] - bands[j, :b1 - b0]).double()
+                    dist[i, j] += torch.sum(diff * diff)
+    finally:
+        for reader in readers:
+            if reader is not None: reader.close()
+    dist += dist.T.clone()
+    for i in range(n):
+        if bad[i]:
+            sq[i] = 0.0; dist[i, :] = 0.0; dist[:, i] = 0.0
+    return dist, bad, sq
 
 
 def streaming_pairwise_sq_l2(dfs, max_ram_bytes=None):
