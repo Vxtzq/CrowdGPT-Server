@@ -222,6 +222,21 @@ ROUND_BYTES_START = {"requests": 0, "bytesIn": 0, "bytesOut": 0}
 NODE_ID = None
 ORCH_DB_PATH = Path(os.getenv("CROWDGPT_ORCHESTRATOR_DB", str(BASE_DIR / "orchestrator_state.sqlite3")))
 
+# Password recovery mail. Fill these in on the deployed copy; leave them empty in git.
+# A value written above wins; an empty value falls back to the environment (Docker/.env).
+CROWDGPT_PUBLIC_URL = ""
+CROWDGPT_SMTP_HOST = ""
+CROWDGPT_SMTP_PORT = ""
+CROWDGPT_SMTP_FROM = ""
+CROWDGPT_SMTP_USERNAME = ""
+CROWDGPT_SMTP_PASSWORD = ""
+CROWDGPT_PUBLIC_URL = CROWDGPT_PUBLIC_URL or os.getenv("CROWDGPT_PUBLIC_URL", "")
+CROWDGPT_SMTP_HOST = CROWDGPT_SMTP_HOST or os.getenv("CROWDGPT_SMTP_HOST", "")
+CROWDGPT_SMTP_PORT = CROWDGPT_SMTP_PORT or os.getenv("CROWDGPT_SMTP_PORT", "587")
+CROWDGPT_SMTP_FROM = CROWDGPT_SMTP_FROM or os.getenv("CROWDGPT_SMTP_FROM", "")
+CROWDGPT_SMTP_USERNAME = CROWDGPT_SMTP_USERNAME or os.getenv("CROWDGPT_SMTP_USERNAME", "")
+CROWDGPT_SMTP_PASSWORD = CROWDGPT_SMTP_PASSWORD or os.getenv("CROWDGPT_SMTP_PASSWORD", "")
+
 def _open_orchestrator():
     global ORCH, OBJECT_STORE
     if Orchestrator is None:
@@ -250,7 +265,7 @@ def _open_orchestrator():
             global NODE_ID
             reg = NodeRegistry(ORCH.store)
             rec = local_node_record(ORCH.identity,
-                endpoints=[os.getenv("CROWDGPT_PUBLIC_URL", "http://localhost:5006")],
+                endpoints=[CROWDGPT_PUBLIC_URL or "http://localhost:5006"],
                 roles=["leader", "witness", "validator"],
                 software_version="3.2", started_at=datetime.now(timezone.utc).isoformat())
             reg.register(rec)
@@ -2016,7 +2031,7 @@ HARDEN = {
     "LOSS_TOLERANCE": _env_float("CROWDGPT_LOSS_TOLERANCE", 0.0),
     "LOSS_FAIL_OPEN": os.getenv("CROWDGPT_LOSS_FAIL_OPEN", "1") == "1",
     "LOSS_TIMEOUT_S": _env_int("CROWDGPT_LOSS_TIMEOUT_S", 1800),
-    "PUBLIC_URL": os.getenv("CROWDGPT_PUBLIC_URL", "https://server.crowdgpt.net").rstrip("/"),
+    "PUBLIC_URL": (CROWDGPT_PUBLIC_URL or "https://server.crowdgpt.net").rstrip("/"),
 }
 if HARDEN["LOSS_CHECK_MODE"] not in ("off", "log", "enforce"): HARDEN["LOSS_CHECK_MODE"] = "off"
 # Deliberately NOT re-reading CROWDGPT_ADMIN_SECRET here: ADMIN_SECRET is resolved once,
@@ -2049,6 +2064,20 @@ def _admin_secret(request: Optional[Request], secret: str = "") -> str:
             token = auth[7:].strip()
             if token: return token
     return secret
+
+class _RedactQuerySecrets(logging.Filter):
+    """uvicorn.access logs each path with its query string, and the deprecated `?secret=` and the
+    candidate download's `?token=` are still accepted. Their values must not reach the log."""
+    _PATTERN = re.compile(r"([?&](?:secret|token)=)[^&\s]*", re.I)
+
+    def filter(self, record):
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str) and "=" in args[2]:
+            record.args = args[:2] + (self._PATTERN.sub(r"\1<redacted>", args[2]),) + args[3:]
+        return True
+
+# On the logger, not a handler: uvicorn.run() replaces the handlers but keeps logger filters.
+logging.getLogger("uvicorn.access").addFilter(_RedactQuerySecrets())
 
 # ============ CROSS-CHECK CONFIG ============
 LEGACY_CLIENT_LR = 1e-4
@@ -2473,8 +2502,16 @@ _reset_requests: Dict[str, list] = {}
 _reset_attempts: Dict[str, list] = {}
 _auth_rate_lock = threading.Lock()
 
+_reset_env = {
+    "CROWDGPT_PUBLIC_URL": CROWDGPT_PUBLIC_URL,
+    "CROWDGPT_SMTP_HOST": CROWDGPT_SMTP_HOST,
+    "CROWDGPT_SMTP_PORT": CROWDGPT_SMTP_PORT,
+    "CROWDGPT_SMTP_FROM": CROWDGPT_SMTP_FROM,
+    "CROWDGPT_SMTP_USERNAME": CROWDGPT_SMTP_USERNAME,
+    "CROWDGPT_SMTP_PASSWORD": CROWDGPT_SMTP_PASSWORD,
+}
 try:
-    _reset_mailer = ResetMailer.from_env(os.environ)
+    _reset_mailer = ResetMailer.from_env(_reset_env)
 except ValueError:
     _reset_mailer = None
     log.warning("Password recovery disabled: check CROWDGPT_PUBLIC_URL and CROWDGPT_SMTP_* settings")
@@ -2504,6 +2541,10 @@ def load_users_db():
     if USERS_DB_FILE.exists():
         with open(USERS_DB_FILE, 'r', encoding='utf-8') as f: users_db = json.load(f)
         log.info(f"👥 Loaded {len(users_db['users'])} users from disk")
+        converted = _hash_stored_sessions(users_db)
+        if converted:
+            save_users_db()
+            log.info(f"🔒 Stored {converted} sessions as hashes")
 
 DAILY_KEEP_DAYS = 35
 
@@ -2530,9 +2571,46 @@ def save_users_db():
     try: _write_json_atomic(USERS_DB_FILE, users_db)
     except Exception as e: log.error(f"❌ save_users_db: {e}")
 
-def hash_password(password: str, salt: str) -> str:
-    return hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt.encode('utf-8'), 100000).hex()
+# New hashes use OWASP's figure for PBKDF2-HMAC-SHA256. Accounts saved before the count was stored
+# used 100k and are rehashed at the current count on their next successful login.
+PBKDF2_ITERATIONS = 600000
+LEGACY_PBKDF2_ITERATIONS = 100000
+PASSWORD_MIN_LEN = 8
+_UNKNOWN_USER_SALT = secrets.token_hex(16)
+
+def hash_password(password: str, salt: str, iterations: int = LEGACY_PBKDF2_ITERATIONS) -> str:
+    return hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt.encode('utf-8'), iterations).hex()
 def generate_token() -> str: return secrets.token_urlsafe(32)
+
+# users.json keeps a SHA-256 of each session token, never the token itself, so a copy of the file
+# (a backup, a support dump) can't be used to sign in. Tokens are 256-bit random, so a plain hash is
+# enough. Old-style entries are converted by load_users_db().
+_SESSION_KEY = re.compile(r"[0-9a-f]{64}")
+SESSIONS_PER_ACCOUNT = _env_int("CROWDGPT_SESSIONS_PER_ACCOUNT", 50)   # 0 = no cap
+
+def _session_key(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+def _session_owner(token: str) -> Optional[str]:
+    return users_db["tokens"].get(_session_key(token)) if token else None
+
+def _add_session(token: str, user_uuid: str) -> None:
+    """Store a new session and drop the account's oldest ones past the cap. users_lock held.
+    users_db["tokens"] keeps insertion order (json keeps it too), so the first keys are the oldest."""
+    tokens = users_db["tokens"]
+    tokens[_session_key(token)] = user_uuid
+    if SESSIONS_PER_ACCOUNT > 0:
+        mine = [k for k, owner in tokens.items() if owner == user_uuid]
+        for k in mine[:max(0, len(mine) - SESSIONS_PER_ACCOUNT)]:
+            del tokens[k]
+
+def _hash_stored_sessions(db: dict) -> int:
+    """Replace tokens saved in clear by an older server with their hash. Returns how many changed."""
+    tokens = db.get("tokens") or {}
+    legacy = sum(1 for k in tokens if not _SESSION_KEY.fullmatch(k))
+    if legacy:
+        db["tokens"] = {(k if _SESSION_KEY.fullmatch(k) else _session_key(k)): owner for k, owner in tokens.items()}
+    return legacy
 def contains_bad_word(text: str) -> bool:
     if not text: return False
     lower = text.lower()
@@ -2555,12 +2633,15 @@ def _is_client_banned(client_key: str) -> bool:
         banned_client_keys.pop(client_key, None); return False
     return True
 
+def _session_token(request: Request) -> str:
+    auth_header = request.headers.get("authorization") or ""
+    return auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
+
 def get_current_user(request: Request) -> Optional[dict]:
-    auth_header = request.headers.get("authorization")
-    if not auth_header or not auth_header.startswith("Bearer "): return None
-    token = auth_header[7:].strip()
+    token = _session_token(request)
+    if not token: return None
     with users_lock:
-        user_uuid = users_db["tokens"].get(token)
+        user_uuid = _session_owner(token)
         if not user_uuid: return None
         if _is_user_banned(user_uuid): return None
         return users_db["users"].get(user_uuid)
@@ -2583,6 +2664,7 @@ def _infer_compute_cap(gpu_name: str, backend: str) -> str:
     X-Client-Compute-Cap. Client header (when present) is authoritative."""
     b = (backend or "").upper()
     if b == "ROCM": return "gfx_unknown"
+    if b == "DIRECTML": return ""   # name is display-only for DirectML; inferring cc from it would change pooling (see _hw_signature)
     if b == "XPU": return _infer_xpu_family(gpu_name)
     g = (gpu_name or "").lower().strip()
     if not g: return ""
@@ -2626,8 +2708,9 @@ def _pool_archs(pool: dict) -> set:
     """Distinct GPU arch classes across the pool's clients."""
     out = set()
     for c in pool["clients"]:
-        gpu = (client_hardware.get(c) or {}).get("gpu") or ""
-        a = _gpu_arch_class(gpu)
+        hw = client_hardware.get(c) or {}
+        if (hw.get("backend") or "").upper() == "DIRECTML": continue   # display-only name; arch stays unknown (see _hw_signature)
+        a = _gpu_arch_class(hw.get("gpu") or "")
         if a and a != "unknown":
             out.add(a)
     return out
@@ -2636,8 +2719,9 @@ def _pool_cards(pool: dict) -> set:
     """Distinct GPU card classes across the pool's clients."""
     out = set()
     for c in pool["clients"]:
-        gpu = (client_hardware.get(c) or {}).get("gpu") or ""
-        card = _gpu_card_class(gpu)
+        hw = client_hardware.get(c) or {}
+        if (hw.get("backend") or "").upper() == "DIRECTML": continue
+        card = _gpu_card_class(hw.get("gpu") or "")
         if card and card != "unknown":
             out.add(card)
     return out
@@ -2987,7 +3071,7 @@ def get_client_key(request: Request) -> str:
         token = auth_header[7:].strip()
         # Runs on the event loop (country middleware); one dict read is atomic, and taking users_lock
         # here would stall every request behind a users.json rewrite.
-        user_uuid = users_db["tokens"].get(token)
+        user_uuid = _session_owner(token)
         if user_uuid:
             dev = _sanitize_device_id(request.headers.get("X-Client-Device"))
             return f"user:{user_uuid}:dev:{dev}" if dev else f"user:{user_uuid}"
@@ -3452,19 +3536,88 @@ def _gpu_card_class(gpu_name: str) -> str:
     if "v100" in g: return "v100"
     return _gpu_arch_class(gpu_name)
 
+def _gpu_display_class(gpu_name: str) -> str:
+    """Public-page family bucket for an AMD card name ('' when not an AMD
+    card we can place). Display only: matchmaking keeps using _gpu_arch_class,
+    so this never changes who pairs with whom (DirectML clients are exempted
+    from name-derived arch/cc entirely, see _hw_signature). The client already
+    sends the full marketing name (torch.cuda.get_device_name on ROCm, the
+    DirectML device name on Windows), so no client update is needed for these
+    labels to appear. gfxNNN names are accepted too in case a runtime reports
+    the ISA target instead of the marketing name."""
+    g = (gpu_name or "").lower().strip()
+    if not g: return ""
+    if any(x in g for x in ("mi300", "mi325", "mi350")): return "cdna3"
+    if any(x in g for x in ("mi250", "mi210", "mi200")): return "cdna2"
+    if "mi100" in g: return "cdna1"
+    if any(x in g for x in ("780m", "760m", "680m", "660m", "890m", "880m", "860m", "840m", "830m", "810m", "8060s", "8050s")):
+        return "amd_igpu"
+    rx = 0
+    i = g.find("rx")
+    if i >= 0:
+        digits = ""
+        for ch in g[i + 2:].lstrip(" .-"):
+            if not ch.isdigit(): break
+            digits += ch
+        if digits: rx = int(digits)
+    if 9000 <= rx <= 9999: return "rdna4"
+    if 7600 <= rx <= 7999: return "rdna3"
+    if 6300 <= rx <= 6999: return "rdna2"
+    if 5300 <= rx <= 5799: return "rdna1"
+    if 460 <= rx <= 599: return "polaris"
+    if "vega" in g or "radeon vii" in g:
+        return "vega" if any(x in g for x in ("64", "56", "vii", "frontier")) else "amd_igpu"
+    if "gfx" in g:
+        if "gfx90a" in g: return "cdna2"
+        j = g.find("gfx")
+        digits = ""
+        for ch in g[j + 3:]:
+            if not ch.isdigit(): break
+            digits += ch
+        gfx = int(digits) if digits else 0
+        if gfx in (902, 909, 1034, 1035, 1036, 1103, 1150, 1151, 1152, 1153): return "amd_igpu"   # APU iGPU targets (Vega/RDNA2/RDNA3)
+        if 1200 <= gfx <= 1299: return "rdna4"
+        if 1100 <= gfx <= 1199: return "rdna3"
+        if 1030 <= gfx <= 1039: return "rdna2"
+        if 1010 <= gfx <= 1019: return "rdna1"
+        if gfx in (942, 950): return "cdna3"
+        if gfx == 908: return "cdna1"
+        if gfx in (900, 901, 906): return "vega"
+        if 800 <= gfx <= 899: return "polaris"
+    if "radeon" in g and "graphics" in g: return "amd_igpu"
+    return ""
+
 def _pool_hardware_breakdown(pool_list) -> dict:
+    """breakdown keyed 'backend-autocast-family' (the public network page and
+    the client dashboard read this verbatim). The family slot is per client:
+    an AMD client's own card family from its reported GPU name when it is
+    still known, else the pool signature's arch class. Counting the pool
+    creator's family for every member (the old behaviour) is what collapsed
+    all AMD cards onto one 'rocm' row while NVIDIA split by generation.
+    Clients are counted per member, but a pool's status counts once, under
+    its first member's family row, so pool totals never double-count."""
+    hardware = globals().get("client_hardware") or {}
     breakdown = {}
     for pool in pool_list:
         sig = pool.get("hardware_sig", ())
         if len(sig) < 5: continue
-        key = f"{sig[0]}-{sig[2]}-{sig[4]}"
-        counts = breakdown.setdefault(key, {
-            "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
-        })
+        clients = pool.get("clients", [])
+        keys = []
+        for c in clients:
+            gpu = (hardware.get(c) or {}).get("gpu") or ""
+            key = f"{sig[0]}-{sig[2]}-{_gpu_display_class(gpu) or sig[4]}"
+            keys.append(key)
+            breakdown.setdefault(key, {
+                "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
+            })["clients"] += 1
+        if not keys:
+            keys = [f"{sig[0]}-{sig[2]}-{sig[4]}"]
+            breakdown.setdefault(keys[0], {
+                "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
+            })
         status = pool.get("status")
-        if status in counts:
-            counts[status] += 1
-        counts["clients"] += len(pool.get("clients", []))
+        if status in ("forming", "training", "idle", "completing"):
+            breakdown[keys[0]][status] += 1
     return breakdown
 
 def _force_fp32_arch(gpu_name: str) -> bool:
@@ -3488,7 +3641,16 @@ def _hw_signature(client_key: str) -> tuple:
     cc       = (hw.get("compute_cap") or "").lower()
     engram   = bool(hw.get("engram", True))
     compiled = hw.get("compiled")   # True / False from 4.23+ X-Client-Compiled, None for legacy
-    return (backend, bucket, autocast, optim, _gpu_arch_class(gpu), _gpu_card_class(gpu), cc, engram, compiled)
+    # DirectML clients now report their real card name for the public page's
+    # family labels, but that name must not enter matchmaking: a DirectML
+    # client used to arrive as arch/card "unknown" with no cc, and it must
+    # keep pooling exactly as before (see _gpu_display_class).
+    if backend == "DIRECTML":
+        arch = card = "unknown"
+        cc = ""
+    else:
+        arch, card = _gpu_arch_class(gpu), _gpu_card_class(gpu)
+    return (backend, bucket, autocast, optim, arch, card, cc, engram, compiled)
 
 def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: bool = False) -> bool:
     """v2.3 ASYMMETRIC matching — backend exact, optimizer normalize+wildcard,
@@ -8705,8 +8867,10 @@ def admin_test_country(request: Request = None, secret: str = "", client_key: st
     _record_user_country(client_key, cc, "0.0.0.0")
     return {"ok": True, "client_key": client_key, "country": cc}
 
+# Auth is a Bearer header, never a cookie, so cross-origin requests never need credentials. With
+# allow_credentials=True Starlette echoed each site's origin back with Allow-Credentials: true.
 app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_credentials=True,
+    CORSMiddleware, allow_origins=["*"], allow_credentials=False,
     allow_methods=["*"], allow_headers=["*"],
     expose_headers=["X-Task-Id", "X-Shard-Id", "X-Chunk-Idx", "X-Global-Step",
                     "X-Model-Size", "X-Quantized", "X-Round", "X-Status",
@@ -8855,7 +9019,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     }
     hw = client_hardware[client_key]
     # ── Force fp32 for legacy/divergent archs ──
-    if _force_fp32_arch(hw.get("gpu") or ""):
+    # DirectML always (its reported name is display-only and must not un-force fp32; see _hw_signature).
+    if (hw.get("backend") or "").upper() == "DIRECTML" or _force_fp32_arch(hw.get("gpu") or ""):
         native_ac = hw["autocast"]
         hw["autocast"] = "fp32"
         # Only when it actually changes something: a client that is already fp32 (MPS, CPU, a
@@ -9528,8 +9693,8 @@ def _register_user(data: dict):
     if not username.replace("_", "").replace("-", "").isalnum(): raise HTTPException(400, "Invalid chars")
     if contains_bad_word(username): raise HTTPException(400, "Prohibited words")
     if not email or "@" not in email: raise HTTPException(400, "Invalid email")
-    if not password or len(password) < 6: raise HTTPException(400, "Password too short")
-    salt = secrets.token_hex(16); password_hash = hash_password(password, salt)
+    if not password or len(password) < PASSWORD_MIN_LEN: raise HTTPException(400, "Password too short")
+    salt = secrets.token_hex(16); password_hash = hash_password(password, salt, PBKDF2_ITERATIONS)
     with users_lock:
         for u in users_db["users"].values():
             if u["username_lower"] == username.lower():
@@ -9540,9 +9705,10 @@ def _register_user(data: dict):
         users_db["users"][user_uuid] = {
             "uuid": user_uuid, "username": username, "username_lower": username.lower(),
             "email": email, "password_hash": password_hash, "salt": salt,
+            "pbkdf2_iterations": PBKDF2_ITERATIONS,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "stats": {"contributions": 0, "totalTokens": 0, "totalSteps": 0, "byzantine_flags": 0}}
-        users_db["tokens"][token] = user_uuid
+        _add_session(token, user_uuid)
         save_users_db()
         log.info(f"✅ Registered {username}")
     return {"token": token, "uuid": user_uuid, "username": username}
@@ -9562,19 +9728,27 @@ def _login_user(data: dict):
     username = data.get("username", "").strip(); password = data.get("password", "")
     with users_lock:
         user = next((u for u in users_db["users"].values() if u["username_lower"] == username.lower()), None)
-        if not user: raise HTTPException(401, "Invalid credentials")
-        user_uuid = user["uuid"]
-        if _is_user_banned(user_uuid): raise HTTPException(403, "Account suspended")
-        salt, password_hash = user["salt"], user["password_hash"]
-    if not secrets.compare_digest(hash_password(password, salt), password_hash):
+        if user:
+            user_uuid = user["uuid"]
+            salt, password_hash = user["salt"], user["password_hash"]
+            iterations = user.get("pbkdf2_iterations", LEGACY_PBKDF2_ITERATIONS)
+    if not user:
+        # Same work as a real check, so the reply time doesn't tell which names exist.
+        hash_password(password, _UNKNOWN_USER_SALT, PBKDF2_ITERATIONS)
         raise HTTPException(401, "Invalid credentials")
+    if not secrets.compare_digest(hash_password(password, salt, iterations), password_hash):
+        raise HTTPException(401, "Invalid credentials")
+    upgraded = hash_password(password, salt, PBKDF2_ITERATIONS) if iterations < PBKDF2_ITERATIONS else None
     with users_lock:
         # A reset may have changed the credentials while PBKDF2 ran outside the lock.
         user = users_db["users"].get(user_uuid)
         if not user or (user["salt"], user["password_hash"]) != (salt, password_hash):
             raise HTTPException(401, "Invalid credentials")
+        # Checked after the password, so only the owner learns the account is suspended.
         if _is_user_banned(user_uuid): raise HTTPException(403, "Account suspended")
-        token = generate_token(); users_db["tokens"][token] = user_uuid; save_users_db()
+        if upgraded:
+            user["password_hash"], user["pbkdf2_iterations"] = upgraded, PBKDF2_ITERATIONS
+        token = generate_token(); _add_session(token, user_uuid); save_users_db()
         log.info(f"✅ Login {username}")
     return {"token": token, "uuid": user_uuid, "username": user["username"]}
 
@@ -9652,7 +9826,7 @@ async def _read_recovery_json(request: Request):
 
 @app.get(RESET_PATH, response_class=HTMLResponse)
 def auth_recovery_page():
-    return recovery_page(_reset_mailer is not None)
+    return recovery_page(True, mail_enabled=_reset_mailer is not None, min_length=PASSWORD_MIN_LEN)
 
 
 @app.post("/auth/forgot-password", status_code=202)
@@ -9688,7 +9862,7 @@ def _confirm_password_reset(token, password):
             raise HTTPException(400, "Invalid or expired reset link")
     salt = secrets.token_hex(16)
     try:
-        password_hash = hash_password(password, salt)
+        password_hash = hash_password(password, salt, PBKDF2_ITERATIONS)
     except UnicodeEncodeError:
         raise HTTPException(400, "Invalid password") from None
     with users_lock:
@@ -9696,7 +9870,7 @@ def _confirm_password_reset(token, password):
         reset = _live_reset(user) if user else None
         if not reset or not secrets.compare_digest(reset["digest"], digest) or _is_user_banned(uid):
             raise HTTPException(400, "Invalid or expired reset link")
-        updated = {**user, "salt": salt, "password_hash": password_hash}
+        updated = {**user, "salt": salt, "password_hash": password_hash, "pbkdf2_iterations": PBKDF2_ITERATIONS}
         del updated["password_reset"]
         tokens = {value: owner for value, owner in users_db["tokens"].items() if owner != uid}
         try:
@@ -9709,16 +9883,14 @@ def _confirm_password_reset(token, password):
 
 @app.post(RESET_PATH)
 async def auth_reset_password(request: Request):
-    if _reset_mailer is None:
-        raise HTTPException(503, "Password recovery is unavailable")
     if not _rate_limit_auth(get_client_ip(request), _reset_attempts, 10, 900):
         raise HTTPException(429, "Too many recovery attempts; try again later")
     data = await _read_recovery_json(request)
     token, password = data.get("token"), data.get("password")
     if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
         raise HTTPException(400, "Invalid or expired reset link")
-    if not isinstance(password, str) or not 6 <= len(password) <= 128:
-        raise HTTPException(400, "Password must be 6-128 characters")
+    if not isinstance(password, str) or not PASSWORD_MIN_LEN <= len(password) <= 128:
+        raise HTTPException(400, f"Password must be {PASSWORD_MIN_LEN}-128 characters")
     return await run_in_threadpool(_confirm_password_reset, token, password)
 
 @app.get("/auth/me")
@@ -9728,6 +9900,27 @@ def auth_me(request: Request):
     return {"uuid": user["uuid"], "username": user["username"], "email": user.get("email"),
             "stats": user["stats"], "trustScore": compute_trust_score(user["stats"]),
             "globalRank": compute_global_rank(user["uuid"])}
+
+@app.post("/auth/logout")
+async def auth_logout(request: Request):
+    """End this session, or with {"others": true} every other session of the account (the console
+    sends both)."""
+    data = await _read_recovery_json(request)
+    return await run_in_threadpool(_end_sessions, _session_token(request), data.get("others") is True)
+
+def _end_sessions(token: str, others: bool):
+    with users_lock:
+        key = _session_key(token) if token else ""
+        uid = users_db["tokens"].get(key)
+        if not uid or uid not in users_db["users"]: raise HTTPException(401, "Invalid or expired token")
+        tokens = {k: owner for k, owner in users_db["tokens"].items()
+                  if (k == key or owner != uid if others else k != key)}
+        ended = len(users_db["tokens"]) - len(tokens)
+        try: _save_recovery_change(uid, users_db["users"][uid], tokens=tokens)
+        except OSError:
+            log.error("Could not end sessions")
+            raise HTTPException(503, "Could not log out; try again") from None
+    return {"status": "ok", "ended": ended}
 
 # ============ ADMIN ROUTES ============
 @app.get("/audit")
@@ -10064,6 +10257,42 @@ def admin_set_user_stats(request: Request = None, secret: str = "", user_id: str
     return {"user_id": user_id, "username": u["username"],
         "stats": {k: s.get(k, 0) for k in ("contributions","byzantine_flags","totalTokens","totalSteps")},
         "trustScore": compute_trust_score(s)}
+
+@app.api_route("/api/admin/password_reset", methods=["GET", "POST"])
+def admin_password_reset(request: Request = None, secret: str = "", email: str = "", username: str = ""):
+    """Issue a password-reset link for manual delivery, without needing SMTP. Requires the admin
+    secret and a username or email. Replaces any previous reset link on the account."""
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    want_user = username.strip().lower()
+    want_email = email.strip().lower()
+    if not want_user and not want_email:
+        raise HTTPException(400, "username or email required")
+    with users_lock:
+        matches = [(uid, user) for uid, user in users_db["users"].items()
+                   if (want_user and str(user.get("username", "")).lower() == want_user)
+                   or (want_email and str(user.get("email", "")).lower() == want_email)]
+        if not matches: raise HTTPException(404, "Account not found")
+        if len(matches) > 1: raise HTTPException(409, "More than one account matches")
+        uid, user = matches[0]
+        if _is_user_banned(uid): raise HTTPException(403, "Account suspended")
+        token = generate_token()
+        reset = {"digest": hashlib.sha256(token.encode("ascii")).hexdigest(),
+                 "expires_at": time.time() + RESET_SECONDS}
+        try:
+            _save_recovery_change(uid, {**user, "password_reset": reset})
+        except OSError:
+            log.error("Could not save admin password reset link")
+            raise HTTPException(503, "Could not save the reset link; try again") from None
+    base = (CROWDGPT_PUBLIC_URL or HARDEN.get("PUBLIC_URL") or "https://server.crowdgpt.net").rstrip("/")
+    link = f"{base}{RESET_PATH}#token={token}"
+    log.info(f"🔑 Admin issued a password reset link for {user['username']}")
+    return JSONResponse({
+        "status": "ok",
+        "username": user["username"],
+        "email": user.get("email"),
+        "reset_url": link,
+        "expires_in_seconds": RESET_SECONDS,
+    }, headers={"Cache-Control": "no-store"})
 
 def _reset_weights_to_init():
     """Same initialisation as startup (initialize_model): mode-aware base init + N(0, 0.02) engram."""

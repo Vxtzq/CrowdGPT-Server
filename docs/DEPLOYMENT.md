@@ -126,6 +126,18 @@ stores its digest in `users.json` so the link survives a restart. Completing the
 reset revokes that account's existing sessions. Users then sign in again with the
 new password. The recovery page shows its availability when opened.
 
+## Sessions
+
+`users.json` keeps a SHA-256 of each session token, not the token. A server
+upgraded from a version that stored them in clear converts them on its first
+start, so nobody is logged out. After that an older `server.py` no longer
+recognises the sessions: rolling back means everyone signs in again.
+
+An account keeps its newest 50 sessions, and a new login past that ends the
+oldest one. `CROWDGPT_SESSIONS_PER_ACCOUNT` changes the number, `0` removes the
+limit. `POST /auth/logout` ends the session it is called with, or with
+`{"others": true}` every other session of the account.
+
 ## Admin authentication
 
 Every `/api/admin/*` endpoint (and `/api/checkpoints`) takes the secret set in
@@ -141,7 +153,8 @@ curl -fsS -H "Authorization: Bearer $CROWDGPT_ADMIN_SECRET" \
 
 `?secret=...` still works and is deprecated: a query string is written to every
 proxy access log, the operator's browser history, the `Referer` header the page
-emits, and shell history. A header wins when both are present. If
+emits, and shell history. The coordinator's own access log replaces the value
+with `<redacted>`, the others don't. A header wins when both are present. If
 `CROWDGPT_ADMIN_SECRET` is unset the endpoints reject every call, so an
 unconfigured node has no admin surface rather than a guessable one.
 

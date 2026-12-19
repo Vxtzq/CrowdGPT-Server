@@ -127,7 +127,8 @@ class PasswordRecoveryTests(unittest.TestCase):
         token = self.reset_token()
         server.banned_users[self.uid] = {"until": 0}
         self.assertEqual(self.confirm(token).status_code, 400)
-        self.assertEqual(self.login(NEW_PASSWORD).status_code, 403)
+        self.assertEqual(self.login(NEW_PASSWORD).status_code, 401)   # the reset was not applied
+        self.assertEqual(self.login(OLD_PASSWORD).status_code, 403)
 
     def test_failed_delivery_allows_a_new_request(self):
         self.mailer.send.side_effect = OSError(EMAIL)
@@ -152,11 +153,11 @@ class PasswordRecoveryTests(unittest.TestCase):
         finish = threading.Event()
         original = server.hash_password
 
-        def hash_password(password, salt):
+        def hash_password(password, salt, *iterations):
             if password == OLD_PASSWORD:
                 hashing.set()
                 self.assertTrue(finish.wait(timeout=5))
-            return original(password, salt)
+            return original(password, salt, *iterations)
 
         with mock.patch.object(server, "hash_password", side_effect=hash_password):
             with ThreadPoolExecutor(max_workers=1) as worker:
@@ -182,8 +183,30 @@ class PasswordRecoveryTests(unittest.TestCase):
     def test_recovery_is_opt_in(self):
         with mock.patch.object(server, "_reset_mailer", None):
             self.assertEqual(self.client.post("/auth/forgot-password", json={"email": EMAIL}).status_code, 503)
-            self.assertIn('data-enabled="false"', self.client.get(RESET_PATH).text)
+            page = self.client.get(RESET_PATH).text
+            self.assertIn('data-enabled="true"', page)
+            self.assertIn('data-mail-enabled="false"', page)
             self.assertEqual(self.login(OLD_PASSWORD).status_code, 200)
+
+    def test_admin_password_reset_works_without_mailer(self):
+        with mock.patch.object(server, "_reset_mailer", None), \
+             mock.patch.object(server, "ADMIN_SECRET", "test-secret"):
+            self.assertEqual(self.client.get("/api/admin/password_reset", params={"username": "Alice"}).status_code, 403)
+            first = self.client.get("/api/admin/password_reset",
+                                    params={"secret": "test-secret", "username": "Alice"})
+            self.assertEqual(first.status_code, 200)
+            first_url = first.json()["reset_url"]
+            self.assertIn(RESET_PATH + "#token=", first_url)
+            self.assertEqual(first.json()["expires_in_seconds"], server.RESET_SECONDS)
+            second = self.client.post("/api/admin/password_reset",
+                                      params={"secret": "test-secret", "email": EMAIL})
+            self.assertEqual(second.status_code, 200)
+            second_token = second.json()["reset_url"].split("#token=", 1)[1]
+            first_token = first_url.split("#token=", 1)[1]
+            self.assertEqual(self.confirm(first_token).status_code, 400)
+            self.assertEqual(self.confirm(second_token).status_code, 200)
+            self.assertEqual(self.login(OLD_PASSWORD).status_code, 401)
+            self.assertEqual(self.login(NEW_PASSWORD).status_code, 200)
 
 
 class MailerTests(unittest.TestCase):
