@@ -51,8 +51,8 @@ old arithmetic exactly.
 5. **Cross-checks sparsely, exactly.** `‖a−b‖² = ‖a‖² + ‖b‖² − 2⟨a,b⟩` with the inner product
    taken over the union of two ascending index arrays. Mathematically identical to the dense
    computation, so the geometric gate keeps its meaning and its thresholds need no retuning.
-   A cohort that does not fit the RAM budget raises `Unmeasurable` and is accepted on token
-   weights — a coordinator that cannot measure must not discard on a distance it never computed.
+   A cohort that does not fit the RAM budget is compared one band of parameters at a time, with
+   the same result. If the comparison itself fails, nothing from that pool is merged.
 6. **Asks for the right memory.** The aggregation guard used to demand 1.5 GB unconditionally
    and *silently skip the update* when it could not get it ("Round advances WITHOUT model
    update"). A sparse batch needs a buffer for one 8 MB block, so it asks for 0.4 GB.

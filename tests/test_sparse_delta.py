@@ -10,6 +10,7 @@ tail from the wrong offset and aggregates garbage.
 import json
 import struct
 import unittest
+from unittest.mock import patch
 
 try:  # pragma: no cover - depends on the environment, not on the code
     import pytest  # noqa: F401
@@ -186,12 +187,60 @@ class SparseCrossCheckTest(unittest.TestCase):
         self.assertEqual(bad, [False, False])
         self.assertGreater(float(dist[0, 1]), 0.0)
 
-    def test_a_cohort_over_budget_is_unmeasurable_not_silently_discarded(self):
-        """Raising lets the caller accept on tokens; returning a fake distance would not."""
-        path, _ = _delta_file(self.dirs[0], [(1, 2.0), (5, -1.0)])
-        dfs = [K.open_delta(path, MODEL_SIZE), K.open_delta(path, MODEL_SIZE)]
-        with self.assertRaises(K.Unmeasurable):
-            K.streaming_pairwise_sq_l2(dfs, max_ram_bytes=1)
+    def _same_result_in_both_ways(self, dfs):
+        """The answer may not depend on whether the vectors fit in the RAM budget."""
+        whole = K.streaming_pairwise_sq_l2(dfs, max_ram_bytes=1 << 30)
+        with patch.object(K, "load_sparse_vec", side_effect=AssertionError("over budget")):
+            banded = K.streaming_pairwise_sq_l2(dfs, max_ram_bytes=1)
+        self.assertEqual(banded[1], whole[1])
+        torch.testing.assert_close(banded[0], whole[0], rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(banded[2], whole[2], rtol=1e-5, atol=1e-6)
+        return banded
+
+    def test_a_cohort_over_budget_is_still_measured(self):
+        a, _ = _delta_file(self.dirs[0], [(1, 2.0), (5, -1.0)])
+        b, _ = _delta_file(self.dirs[1], [(1, -2.0), (6, 3.0)])
+        dist, bad, sq = self._same_result_in_both_ways(
+            [K.open_delta(a, MODEL_SIZE), K.open_delta(b, MODEL_SIZE)])
+        self.assertEqual(bad, [False, False])
+        self.assertAlmostEqual(float(dist[0, 1]), 16.0 + 1.0 + 9.0, places=3)
+        self.assertEqual([round(float(v), 3) for v in sq], [5.0, 13.0])
+
+    def test_repeated_and_unordered_entries_over_budget(self):
+        a, _ = _delta_file(self.dirs[0], [(6, 1.0), (3, 1.0), (3, 2.0)])
+        b, _ = _delta_file(self.dirs[1], [(3, 3.0), (6, 1.0)])
+        dist, _, _ = self._same_result_in_both_ways(
+            [K.open_delta(a, MODEL_SIZE), K.open_delta(b, MODEL_SIZE)])
+        self.assertAlmostEqual(float(dist[0, 1]), 0.0, places=5)
+
+    def test_both_containers_over_budget_across_several_bands(self):
+        rng = np.random.default_rng(7)
+        total = 5 * 4096 + 123
+        a = rng.normal(size=total).astype(np.float32)
+        b = (a + 0.3 * rng.normal(size=total)).astype(np.float32)
+        block = SPK2Test._block(a, 0.2)
+        pa = f"{self.dirs[0]}/spk2.bin"
+        head = json.dumps({"baseCodec": "sparse", "baseBytes": len(block)}).encode()
+        with open(pa, "wb") as f:
+            f.write(struct.pack("<I", len(head)) + head + block + struct.pack("<I", 0))
+        top = np.sort(np.argsort(-np.abs(b))[:total // 5])
+        pb, _ = _delta_file(self.dirs[1], [(int(i), float(b[i])) for i in top], total=total)
+        with patch.object(K, "_PAIRWISE_BAND", 8192):
+            _, bad, _ = self._same_result_in_both_ways(
+                [K.open_delta(pa, total), K.open_delta(pb, total)])
+        self.assertEqual(bad, [False, False])
+
+    def test_unusable_deltas_are_still_caught_over_budget(self):
+        good, _ = _delta_file(self.dirs[0], [(1, 2.0), (5, -1.0)])
+        nan, _ = _delta_file(self.dirs[1], [(1, float("nan"))])
+        empty, _ = _delta_file(self.dirs[2], [])
+        cut, _ = _delta_file(self.dirs[3], [(1, 2.0), (5, -1.0)])
+        with open(cut, "r+b") as f:
+            f.truncate(K.open_delta(cut, MODEL_SIZE).base_offset + 20)
+        dfs = [K.open_delta(p, MODEL_SIZE) for p in (good, nan, empty, cut)]
+        _, bad, sq = self._same_result_in_both_ways(dfs)
+        self.assertEqual(bad, [False, True, True, True])
+        self.assertEqual([float(v) for v in sq[1:]], [0.0, 0.0, 0.0])
 
 
 class SPK2Test(unittest.TestCase):

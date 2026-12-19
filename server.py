@@ -120,7 +120,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.2"
+SERVER_VERSION = "3.3"
 
 import numpy as np
 import torch
@@ -163,7 +163,7 @@ def read_exact(file_obj, num_bytes):
 
 from krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
                           read_engram_tail, open_delta, streaming_pairwise_sq_l2,
-                          Unmeasurable, _parse_sparse as _parse_sparse_block)
+                          _parse_sparse as _parse_sparse_block)
 try:
     from krum_stream import (sparse_norm_and_validate as _sparse_norm_and_validate,
                              open_base_delta_band_reader as _open_base_delta_band_reader)
@@ -2008,8 +2008,8 @@ HARDEN = {
     "ENGRAM_ROW_NORM_MAX": _env_float("CROWDGPT_ENGRAM_ROW_NORM_MAX", 8.0),
     "ENGRAM_FULL_TRUST_WEIGHT": _env_float("CROWDGPT_ENGRAM_FULL_TRUST_WEIGHT", 0.2),
     "KRUM_F": _env_int("CROWDGPT_KRUM_F", 1),
-    # 1.5 GiB accommodates 2-3 sparse deltas at sparseFrac=0.0625 (~941 MB for a duo)
-    # without bypassing token-weight cross-checking while staying far under the 12-14 GiB cap.
+    # 1.5 GiB holds 2-3 sparse deltas at sparseFrac=0.0625 (~941 MB for a duo). A bigger cohort
+    # is compared band by band, which is slower and never skipped.
     "KRUM_RAM_BYTES": _env_int("CROWDGPT_KRUM_RAM_BYTES", 1536 * 1024 * 1024),
     "TOKEN_CAP_FACTOR": _env_float("CROWDGPT_TOKEN_CAP_FACTOR", 3.0),
     "DUP_REL_DIST": _env_float("CROWDGPT_DUP_REL_DIST", 0.02),
@@ -8241,28 +8241,15 @@ def _legacy_cross_check_cohort(paths: List[str], model_size: int):
                             f"ratio {norm_ratio:.2f} > {N2_MAX_NORM_RATIO:.1f} or "
                             f"cos {cos:.3f} < {N2_MIN_COS:.2f}) — DISCARDING BOTH")
                 return [], [], [], [d.path for d in dfs] + unreadable
-        except Unmeasurable as e:
-            log.warning(f"⚠️ Cross-check: {e} — accepting all {len(dfs)} deltas on token weights; "
-                        f"a cohort the coordinator cannot measure must not be discarded on a "
-                        f"distance it never computed")
-            toks = [max(1, d.tokens) for d in dfs]; tot = sum(toks)
-            return [d.path for d in dfs], [t / tot for t in toks], [], unreadable
         except Exception as e:
             log.error(f"n=2 distance check failed: {e}")
             return [], [], [], [d.path for d in dfs] + unreadable
         return [d.path for d in dfs], weights, [], unreadable
     try:
         dist_sq, bad, sq_norms = streaming_pairwise_sq_l2(dfs, max_ram_bytes=HARDEN["KRUM_RAM_BYTES"])
-    except Unmeasurable as e:
-        log.warning(f"⚠️ Cross-check: {e} — falling back to token weights")
-        toks = [max(1, d.tokens) for d in dfs]
-        total = sum(toks)
-        return [d.path for d in dfs], [t/total for t in toks], [], unreadable
     except Exception as e:
-        log.error(f"Cross-check distance computation failed: {e}; falling back to token-weight")
-        toks = [max(1, d.tokens) for d in dfs]
-        total = sum(toks)
-        return [d.path for d in dfs], [t/total for t in toks], [], unreadable
+        log.error(f"Cross-check distance computation failed: {e}, discarding all {len(dfs)}")
+        return [], [], [], [d.path for d in dfs] + unreadable
     good = [i for i in range(len(dfs)) if not bad[i]]
     bad_idx = [i for i in range(len(dfs)) if bad[i]]
     for i in bad_idx: log.warning(f"🚩 Cross-check: NaN/Inf in delta {dfs[i].path}")
