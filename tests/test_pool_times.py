@@ -121,6 +121,39 @@ class PoolEnds(unittest.TestCase):
         self.assertEqual(self.ns["_POOL_TIMES"]["waits"][0][0], 10.0)
 
 
+
+class MissingDeltas(unittest.TestCase):
+    """Members that were handed the task but never delivered, and why."""
+
+    def setUp(self):
+        self.ns = _load()
+
+    def reasons(self):
+        return sorted(r for _t, r in self.ns["_POOL_TIMES"]["missing"])
+
+    def test_member_still_there_at_the_close_missed_the_deadline(self):
+        pool = {"pool_id": "p", "activated_at": 0.0, "issued_to": ["a", "b"], "submitted_at": {"a": 600.0}}
+        self.ns["_note_pool_end"](pool, "partial", now=4600.0)
+        self.assertEqual(self.ns["_POOL_TIMES"]["missing"], [(4600.0, "deadline")])
+
+    def test_members_that_left_keep_their_reason(self):
+        pool = {"pool_id": "p", "activated_at": 0.0, "issued_to": ["a", "b", "c"], "submitted_at": {},
+                "left_why": {"b": "silent", "c": "released"}}
+        self.ns["_note_pool_end"](pool, "released", now=4600.0)
+        self.assertEqual(self.reasons(), ["deadline", "released", "silent"])
+
+    def test_round_end_replaces_the_deadline_but_not_a_leave_reason(self):
+        pool = {"pool_id": "p", "activated_at": 0.0, "issued_to": ["a", "b", "c"], "submitted_at": {"a": 60.0},
+                "left_why": {"c": "silent"}}
+        self.ns["_note_pool_end"](pool, "partial", now=900.0, missing="roundEnded")
+        self.assertEqual(self.reasons(), ["roundEnded", "silent"])
+
+    def test_nobody_handed_the_task_records_nothing(self):
+        self.ns["_note_pool_end"]({"pool_id": "p", "created_at": 0.0}, "dissolved", now=3600.0)
+        pool = {"pool_id": "q", "activated_at": 0.0, "issued_to": ["a"], "submitted_at": {"a": 60.0}}
+        self.ns["_note_pool_end"](pool, "complete", now=120.0)
+        self.assertEqual(self.ns["_POOL_TIMES"]["missing"], [])
+
 class Summary(unittest.TestCase):
     def setUp(self):
         self.ns = _load()
@@ -129,6 +162,7 @@ class Summary(unittest.TestCase):
         s = self.ns["_pool_times_summary"](now=0.0)
         self.assertEqual((s["tasks"], s["deltas"], s["pools"], s["waitShare"]), (0, 0, 0, None))
         self.assertIsNone(s["waitForTaskMinutes"])
+        self.assertEqual(s["missingDeltas"], {})
 
     def test_values(self):
         now = 100_000.0
@@ -140,6 +174,9 @@ class Summary(unittest.TestCase):
         self.ns["_times_append"]("pools", (now, "partial", None, 90.0))
         self.ns["_times_append"]("pools", (now, "dissolved", None, None))
         self.ns["_times_append"]("waits", (now - 25 * 3600, 99999.0))   # older than the window
+        for reason in ("deadline", "silent", "deadline", "released"):
+            self.ns["_times_append"]("missing", (now, reason))
+        self.ns["_times_append"]("missing", (now - 25 * 3600, "silent"))
         s = self.ns["_pool_times_summary"](now=now)
         self.assertEqual(s["tasks"], 10)
         self.assertEqual(s["waitForTaskMinutes"], {"p50": 6.0, "p90": 10.0, "max": 10.0})
@@ -147,6 +184,7 @@ class Summary(unittest.TestCase):
         self.assertEqual(s["deltaSpreadMinutes"], {"p50": 5.0, "p90": 5.0, "max": 5.0})
         self.assertEqual(s["completionMinutes"], {"p50": 1.5, "p90": 1.5, "max": 1.5})
         self.assertEqual(s["outcomes"], {"complete": 1, "partial": 1, "dissolved": 1})
+        self.assertEqual(s["missingDeltas"], {"deadline": 2, "silent": 1, "released": 1})
         # 55 min waiting against 240 min holding a task
         self.assertAlmostEqual(s["waitShare"], round(55 / 295, 3))
 
