@@ -1889,7 +1889,9 @@ def _persist_pool_activated(pool: dict):
             target_seed=pool.get("target_seed"), target_autocast=pool.get("target_autocast"),
             target_optimizer=pool.get("target_optimizer"), target_steps=pool.get("target_steps"),
             target_lr=pool.get("target_lr"),
-            target_warmup_steps=pool.get("target_warmup_steps"), base_step=pool.get("base_step"))
+            target_warmup_steps=pool.get("target_warmup_steps"),
+            target_deltanet_kernel=pool.get("target_deltanet_kernel"),
+            base_step=pool.get("base_step"))
         if pool.get("power"): ORCH.scheduling.set_pool_status(pool["pool_id"], pool["status"], power=True)
     except Exception as e:
         log.warning(f"⚠️ pool activation persist failed: {e}")
@@ -2157,6 +2159,8 @@ def _restore_orchestrator_state() -> bool:
                     "target_optimizer": pv.target_optimizer, "target_steps": pv.target_steps,
                     "target_lr": _restored_lr,
                     "target_warmup_steps": _restored_warmup,
+                    **({"target_deltanet_kernel": pv.target_deltanet_kernel}
+                       if getattr(pv, "target_deltanet_kernel", None) is not None else {}),
                     "base_step": pv.base_step, "weight_step": pv.weight_step,
                     "restored": True,
                     "round": pv.round, "deltas": dict(by_pool.get(pv.pool_id, {})),
@@ -2182,6 +2186,8 @@ def _restore_orchestrator_state() -> bool:
                         "targetOptimizer": pv.target_optimizer or CROSS_CHECK["TARGET_OPTIMIZER"],
                         "targetLr": _restored_lr,
                         "targetWarmupSteps": _restored_warmup,
+                        **({"targetDeltaNetKernel": pv.target_deltanet_kernel}
+                           if getattr(pv, "target_deltanet_kernel", None) is not None else {}),
                         "baseStep": pv.base_step,
                     }
         with shard_lock:
@@ -3718,7 +3724,7 @@ def _discover_hf_chunk_indices() -> Optional[List[int]]:
         log.warning(f"⚠️ Could not query HF dataset: {e}"); return None
 
 def _discover_local_chunk_indices() -> Optional[List[int]]:
-    chunks_dir = BASE_DIR / "chunks"
+    chunks_dir = globals().get("STATE_DIR", BASE_DIR) / "chunks"
     if not chunks_dir.exists(): return None
     indices = []
     for f in chunks_dir.iterdir():
@@ -4161,8 +4167,16 @@ def _pool_target_deltanet_kernel(pool: dict, target_autocast: Optional[str] = No
     if ac == "fp32":
         return "torch"
     kernels = []
+    hw_sig = pool.get("hardware_sig") or ()
+    sig_kernel = str(hw_sig[9]).strip().lower() if len(hw_sig) >= 10 else ""
     for c in pool.get("clients", []):
-        k = str((client_hardware.get(c) or {}).get("deltanet_kernel") or "").strip().lower()
+        hw = client_hardware.get(c)
+        if hw is not None:
+            k = str(hw.get("deltanet_kernel") or "").strip().lower()
+        else:
+            # Member restored across a restart before re-polling: recover its kernel
+            # from the persisted 10-tuple pool hardware_sig rather than silently downgrading.
+            k = sig_kernel
         kernels.append(k if k in ("fla", "torch") else "torch")
     if kernels and all(k == "fla" for k in kernels):
         return "fla"

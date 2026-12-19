@@ -453,6 +453,178 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         self.assertEqual(ns["data_position"]["permutationPos"], 2)
         self.assertEqual(ns["data_position"]["permutation"][:3], [4, 2, 0])
 
+    def test_local_chunks_dir_is_version_scoped_so_v16_chunks_never_override_v17_cache(self):
+        import random
+        import re
+        from datetime import datetime, timezone
+        log = logging.getLogger("test_local_chunks_isolation")
+        log.addHandler(logging.NullHandler())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp)
+            v16_chunks = base_dir / "chunks"
+            v16_chunks.mkdir(parents=True)
+            for i in range(5):
+                (v16_chunks / f"chunk_{i}.bin").write_bytes(b"\x00")
+            v17_state = base_dir / "runs" / "v1.7"
+            v17_state.mkdir(parents=True)
+
+            # v1.6 (STATE_DIR == BASE_DIR) still discovers BASE_DIR/chunks
+            ns_v16 = {"re": re, "Optional": Optional, "List": List, "BASE_DIR": base_dir, "STATE_DIR": base_dir}
+            _load(("_discover_local_chunk_indices",), ns_v16)
+            self.assertEqual(ns_v16["_discover_local_chunk_indices"](), [0, 1, 2, 3, 4])
+
+            # v1.7 (STATE_DIR == BASE_DIR/runs/v1.7) ignores shared v1.6 BASE_DIR/chunks
+            # and preserves its valid cached chunk list during an HF outage
+            ns_v17 = {
+                "re": re, "Optional": Optional, "List": List, "log": log,
+                "random": random, "datetime": datetime, "timezone": timezone,
+                "BASE_DIR": base_dir, "STATE_DIR": v17_state,
+                "FL_CONFIG": {"SHUFFLE_CHUNKS": False},
+                "DATASET_CONFIG": {"totalChunks": 0},
+                "dataset_info": {
+                    "validChunkIndices": list(range(20)), "totalChunks": 20, "initialized": True,
+                },
+                "data_position": {
+                    "epoch": 0, "permutation": list(range(20)), "permutationPos": 3,
+                    "consumed_through_pos": 2, "currentChunkIdx": 3,
+                },
+                "_discover_hf_chunk_indices": lambda: None,
+                "save_dataset_state": lambda: None,
+            }
+            _load(("_discover_local_chunk_indices", "_reconcile_chunk_indices"), ns_v17)
+            self.assertIsNone(ns_v17["_discover_local_chunk_indices"]())
+            ns_v17["_reconcile_chunk_indices"]()
+            self.assertEqual(ns_v17["dataset_info"]["validChunkIndices"], list(range(20)))
+            self.assertEqual(ns_v17["dataset_info"]["totalChunks"], 20)
+            self.assertEqual(ns_v17["data_position"]["permutationPos"], 3)
+
+            # If operator explicitly places v1.7 chunks under STATE_DIR/chunks, they ARE discovered
+            v17_chunks = v17_state / "chunks"
+            v17_chunks.mkdir(parents=True)
+            for i in (10, 11, 12):
+                (v17_chunks / f"chunk_{i}.bin").write_bytes(b"\x00")
+            self.assertEqual(ns_v17["_discover_local_chunk_indices"](), [10, 11, 12])
+
+    def test_deltanet_kernel_persists_across_restart_and_legacy_db_migrates(self):
+        import importlib.util
+        import sqlite3
+        import sys
+        import threading
+        import time
+        import types
+
+        def _load_orch_scheduling():
+            try:
+                from orchestrator.scheduling import SchedulingService
+                from orchestrator.state import StateStore
+                return StateStore, SchedulingService
+            except ModuleNotFoundError:
+                orch_dir = SERVER.parent / "orchestrator"
+                pkg_name = "_orch_v17_test"
+                if pkg_name not in sys.modules:
+                    pkg = types.ModuleType(pkg_name)
+                    pkg.__path__ = [str(orch_dir)]
+                    sys.modules[pkg_name] = pkg
+                loaded = {}
+                for mod in ("domain", "state", "scheduling"):
+                    full = f"{pkg_name}.{mod}"
+                    if full in sys.modules:
+                        loaded[mod] = sys.modules[full]
+                        continue
+                    spec = importlib.util.spec_from_file_location(full, orch_dir / f"{mod}.py")
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[full] = module
+                    spec.loader.exec_module(module)
+                    loaded[mod] = module
+                return loaded["state"].StateStore, loaded["scheduling"].SchedulingService
+
+        StateStore, SchedulingService = _load_orch_scheduling()
+        log = logging.getLogger("test_dn_persist")
+        log.addHandler(logging.NullHandler())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Verify legacy SQLite DB without target_deltanet_kernel migrates cleanly
+            legacy_db = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(str(legacy_db))
+            conn.executescript(
+                """
+                CREATE TABLE pools (
+                    pool_id TEXT PRIMARY KEY, round INTEGER NOT NULL, status TEXT NOT NULL,
+                    hardware_sig TEXT NOT NULL DEFAULT '[]', created_at REAL NOT NULL,
+                    last_activity REAL NOT NULL, activated_at REAL, chunk_idx INTEGER,
+                    task_id TEXT, target_seed INTEGER, target_autocast TEXT,
+                    target_optimizer TEXT, target_steps INTEGER, power INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+            migrated = StateStore(legacy_db)
+            try:
+                cols = {r["name"] for r in migrated.query("PRAGMA table_info(pools)")}
+                self.assertIn("target_deltanet_kernel", cols)
+            finally:
+                migrated.close()
+
+            # 2. Verify full persist -> restart (empty client_hardware) -> restore preserves 'fla'
+            db_path = Path(tmp) / "orch.db"
+            store = StateStore(db_path)
+            try:
+                sched = SchedulingService(store)
+                sig10 = ("CUDA", 2, "bf16", "adamw8bit", "ada", "4090", True, True, "v1.7", "fla")
+                sched.save_round(7, state="open", global_step=10, started_at=time.time(),
+                                 duration_hours=6.0, last_aggregation_at=time.time(),
+                                 force_end_at=None, participating={})
+                sched.create_pool("p_fla", 7, "user:a", sig10)
+                sched.join_pool("p_fla", "user:b", 1)
+
+                orch_stub = SimpleNamespace(
+                    scheduling=sched,
+                    admission=SimpleNamespace(load_all=lambda r: {}),
+                    submission=SimpleNamespace(load_submissions=lambda round_no: []),
+                )
+                persist_ns = {"ORCH": orch_stub, "log": log}
+                _load(("_persist_pool_activated",), persist_ns)
+                persist_ns["_persist_pool_activated"]({
+                    "pool_id": "p_fla", "status": "training", "chunk_idx": 4,
+                    "task_id": "round_7_p_fla", "target_seed": 42,
+                    "target_autocast": "bf16", "target_optimizer": "adamw8bit",
+                    "target_steps": 500, "target_lr": 1e-4, "target_warmup_steps": 0,
+                    "target_deltanet_kernel": "fla", "base_step": 10,
+                })
+
+                # Simulate fresh server process after restart: client_hardware is EMPTY
+                restore_ns = {
+                    "os": os, "time": time, "log": log, "Optional": Optional,
+                    "ORCH": orch_stub, "MODEL_VERSION": "v1.7",
+                    "global_step": 10, "LEGACY_CLIENT_LR": 1e-4,
+                    "CROSS_CHECK": {
+                        "TARGET_LOCAL_STEPS": 500, "TARGET_BATCH_SIZE": 2,
+                        "TARGET_ACCUM_STEPS": 8, "TARGET_AUTOCAST": "bf16",
+                        "TARGET_OPTIMIZER": "adamw8bit",
+                    },
+                    "pool_lock": threading.RLock(), "shard_lock": threading.RLock(),
+                    "pools": {}, "client_pool_map": {}, "ready_pools": [],
+                    "active_clients": {}, "client_hardware": {}, "task_tickets": {},
+                    "db": {"tasks": {}}, "round_state": {},
+                }
+                _load(("_restore_orchestrator_state", "_pool_target_deltanet_kernel"), restore_ns)
+                self.assertTrue(restore_ns["_restore_orchestrator_state"]())
+
+                p = restore_ns["pools"]["p_fla"]
+                self.assertEqual(p["target_deltanet_kernel"], "fla")
+                self.assertEqual(restore_ns["db"]["tasks"]["round_7_p_fla"]["targetDeltaNetKernel"], "fla")
+
+                # Even for a restored forming pool before member 1 re-polls, hardware_sig[9] keeps 'fla'
+                forming_pool = {"clients": ["user:a", "user:b"], "hardware_sig": sig10}
+                restore_ns["client_hardware"]["user:b"] = {"deltanet_kernel": "fla"}
+                self.assertEqual(restore_ns["_pool_target_deltanet_kernel"](forming_pool, "bf16"), "fla")
+                self.assertEqual(restore_ns["_pool_target_deltanet_kernel"](forming_pool, "fp32"), "torch")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
