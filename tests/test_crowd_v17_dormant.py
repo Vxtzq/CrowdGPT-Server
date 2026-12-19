@@ -291,5 +291,64 @@ class CrowdV17Engram512PipelineTests(unittest.TestCase):
                 pass
 
 
+class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
+    def test_state_dir_isolates_v17_while_keeping_v16_unchanged(self):
+        ns = {"Path": Path}
+        _load(("_resolve_state_dir",), ns)
+        resolve = ns["_resolve_state_dir"]
+        base = Path("/srv/crowdgpt")
+        self.assertEqual(resolve(base, "v1.6", ""), base)
+        self.assertEqual(resolve(base, "v1.7", ""), base / "runs" / "v1.7")
+        self.assertEqual(resolve(base, "v1.7", "/custom/v17"), Path("/custom/v17"))
+
+    def test_growing_dataset_preserves_progress_and_splices_new_chunks(self):
+        import random
+        from datetime import datetime, timezone
+        log = logging.getLogger("test_grow")
+        log.addHandler(logging.NullHandler())
+        discovered = {"hf": [0, 1, 2, 3, 4]}
+        saved = []
+        ns = {
+            "log": log, "random": random, "datetime": datetime, "timezone": timezone,
+            "FL_CONFIG": {"SHUFFLE_CHUNKS": False},
+            "DATASET_CONFIG": {"totalChunks": 389},
+            "dataset_info": {"validChunkIndices": [], "totalChunks": 0, "initialized": False},
+            "data_position": {
+                "epoch": 0, "permutation": [], "permutationPos": 0,
+                "consumed_through_pos": -1, "currentChunkIdx": 0,
+            },
+            "_discover_hf_chunk_indices": lambda: discovered["hf"],
+            "_discover_local_chunk_indices": lambda: None,
+            "save_dataset_state": lambda: saved.append(True),
+        }
+        _load(("_reconcile_chunk_indices",), ns)
+
+        # Initial discovery: 5 chunks, establish permutation at pos=2 (chunks 4, 2, 0 already read)
+        ns["_reconcile_chunk_indices"]()
+        self.assertEqual(ns["dataset_info"]["validChunkIndices"], [0, 1, 2, 3, 4])
+        ns["data_position"]["permutation"] = [4, 2, 0, 1, 3]
+        ns["data_position"]["permutationPos"] = 2
+        ns["data_position"]["consumed_through_pos"] = 1
+        ns["data_position"]["currentChunkIdx"] = 0
+
+        # Dataset grows on HF: +3 new chunks (5, 6, 7)
+        discovered["hf"] = [0, 1, 2, 3, 4, 5, 6, 7]
+        ns["_reconcile_chunk_indices"]()
+        self.assertEqual(ns["dataset_info"]["totalChunks"], 8)
+        self.assertEqual(ns["data_position"]["permutationPos"], 2)
+        self.assertEqual(ns["data_position"]["consumed_through_pos"], 1)
+        self.assertEqual(ns["data_position"]["currentChunkIdx"], 0)
+        # Prefix [4, 2, 0] preserved untouched; tail has [1, 3, 5, 6, 7]
+        self.assertEqual(ns["data_position"]["permutation"][:3], [4, 2, 0])
+        self.assertEqual(sorted(ns["data_position"]["permutation"][3:]), [1, 3, 5, 6, 7])
+
+        # HF becomes temporarily unreachable -> preserves cached 8 indices instead of fabricating 389!
+        discovered["hf"] = None
+        ns["_reconcile_chunk_indices"]()
+        self.assertEqual(ns["dataset_info"]["totalChunks"], 8)
+        self.assertEqual(ns["data_position"]["permutationPos"], 2)
+        self.assertEqual(ns["data_position"]["permutation"][:3], [4, 2, 0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -52,9 +52,11 @@ import json as _dg_json
 from pathlib import Path as _dg_Path
 
 _DG_BASE = _dg_Path(__file__).resolve().parent
-_DG_CKPT = _DG_BASE / "checkpoints"
 _DG_MODEL_VERSION = (_dg_os.getenv("CROWDGPT_MODEL_VERSION", "v1.6") or "v1.6").strip().lower()
 _DG_IS_V17 = _DG_MODEL_VERSION in ("v1.7", "1.7")
+_DG_STATE_ENV = (_dg_os.getenv("CROWDGPT_STATE_DIR") or "").strip()
+_DG_STATE = _dg_Path(_DG_STATE_ENV) if _DG_STATE_ENV else ((_DG_BASE / "runs" / "v1.7") if _DG_IS_V17 else _DG_BASE)
+_DG_CKPT = _DG_STATE / "checkpoints"
 _DG_DIM = 1536
 _DG_N_LAYERS = 24
 _DG_N_HEADS = 16
@@ -190,14 +192,43 @@ import pool_policy as POOL_POLICY
 from solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_round_modules,
                         check_round_paradigms, gate_state, select_by_objective,
                         summarise, verdict_by_replay)
-from public_log import PUB   # public event log + loss history
+from public_log import PUB, PublicLog   # public event log + loss history
 from password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer, mailbox, recovery_page
+
+def _normalize_model_version(raw: Optional[str]) -> str:
+    """Normalize CROWDGPT_MODEL_VERSION ('v1.6' default, or 'v1.7')."""
+    v = (raw or "v1.6").strip().lower()
+    if v in ("1.6", "v1.6"):
+        return "v1.6"
+    if v in ("1.7", "v1.7"):
+        return "v1.7"
+    raise ValueError(f"Unsupported CROWDGPT_MODEL_VERSION={raw!r} (expected 'v1.6' or 'v1.7')")
+
+def _resolve_state_dir(base_dir: Path, model_version: str, env_override: str = "") -> Path:
+    """Isolate non-v1.6 training state under ``runs/<version>`` so flipping CROWDGPT_MODEL_VERSION
+    never collides with existing v1.6 checkpoints, momentum, EMA, dataset state, or loss history.
+    v1.6 stays on ``base_dir`` unchanged; user accounts (users.json) remain shared on ``base_dir``.
+    """
+    override = (env_override or "").strip()
+    if override:
+        return Path(override)
+    if model_version == "v1.6":
+        return base_dir
+    return base_dir / "runs" / model_version
+
+# Single server-side architecture switch. Defaults to 'v1.6' so Crowd-v1.7 stays
+# completely dormant until the operator flips CROWDGPT_MODEL_VERSION=v1.7.
+MODEL_VERSION = _normalize_model_version(os.getenv("CROWDGPT_MODEL_VERSION", "v1.6"))
 
 # ============ CONFIGURATION ============
 PORT = 5006
 BASE_DIR = Path(__file__).parent
-CHECKPOINT_DIR = BASE_DIR / "checkpoints"
-DATA_DIR = BASE_DIR / "data"
+STATE_DIR = _resolve_state_dir(BASE_DIR, MODEL_VERSION, os.getenv("CROWDGPT_STATE_DIR", ""))
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+if STATE_DIR.resolve() != BASE_DIR.resolve():
+    PUB = PublicLog(STATE_DIR)
+CHECKPOINT_DIR = STATE_DIR / "checkpoints"
+DATA_DIR = STATE_DIR / "data"
 LATEST_CHECKPOINT_FILE = CHECKPOINT_DIR / "model_latest.bin"
 ENGRAM_CHECKPOINT_FILE = CHECKPOINT_DIR / "engram_latest.bin"
 GLOBAL_STATE_FILE = CHECKPOINT_DIR / "global_state.json"
@@ -208,9 +239,9 @@ CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DELTA_TEMP_DIR = CHECKPOINT_DIR / "pending_deltas"
 DELTA_TEMP_DIR.mkdir(parents=True, exist_ok=True)
-UPLOAD_DIR = BASE_DIR / "pending_uploads"
+UPLOAD_DIR = STATE_DIR / "pending_uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-WORK_TMP = BASE_DIR / "work_tmp"; WORK_TMP.mkdir(parents=True, exist_ok=True)
+WORK_TMP = STATE_DIR / "work_tmp"; WORK_TMP.mkdir(parents=True, exist_ok=True)
 tempfile.tempdir = str(WORK_TMP)   # NamedTemporaryFile(...) now lands here: swept at startup and by the cleanup loop
 
 # Durable orchestrator core (P1.1).  The package is optional so a deployment
@@ -236,7 +267,7 @@ OBJECT_STORE = None
 CONTROL_PLANE = {"requests": 0, "bytesIn": 0, "bytesOut": 0, "round": 1}
 ROUND_BYTES_START = {"requests": 0, "bytesIn": 0, "bytesOut": 0}
 NODE_ID = None
-ORCH_DB_PATH = Path(os.getenv("CROWDGPT_ORCHESTRATOR_DB", str(BASE_DIR / "orchestrator_state.sqlite3")))
+ORCH_DB_PATH = Path(os.getenv("CROWDGPT_ORCHESTRATOR_DB", str(STATE_DIR / "orchestrator_state.sqlite3")))
 
 # Password recovery mail. Fill these in on the deployed copy; leave them empty in git.
 # A value written above wins; an empty value falls back to the environment (Docker/.env).
@@ -260,11 +291,11 @@ def _open_orchestrator():
         return None
     try:
         ORCH = Orchestrator.open(ORCH_DB_PATH,
-                                 publication_jsonl=BASE_DIR / "data" / "public_rounds.jsonl",
+                                 publication_jsonl=DATA_DIR / "public_rounds.jsonl",
                                  identity_path=BASE_DIR / "orchestrator_node_key.pem")
         log.info(f"🗄️ Orchestrator state: {ORCH_DB_PATH} (SQLite WAL, schema {ORCH.store.schema_version()})")
         if Orchestrator is not None and "LocalObjectStore" in globals():
-            obj_dir = Path(os.getenv("CROWDGPT_OBJECT_DIR", str(BASE_DIR / "data" / "objects")))
+            obj_dir = Path(os.getenv("CROWDGPT_OBJECT_DIR", str(DATA_DIR / "objects")))
             secret_path = BASE_DIR / "orchestrator_object_secret"
             if secret_path.exists():
                 secret = secret_path.read_bytes()
@@ -312,19 +343,6 @@ print(f"🌐 Container hostname: {hostname}")
 print(f"🌐 Container local IP: {local_ip}")
 print(f"🌐 Listening on: 0.0.0.0:{PORT}")
 print("=" * 60)
-
-def _normalize_model_version(raw: Optional[str]) -> str:
-    """Normalize CROWDGPT_MODEL_VERSION ('v1.6' default, or 'v1.7')."""
-    v = (raw or "v1.6").strip().lower()
-    if v in ("1.6", "v1.6"):
-        return "v1.6"
-    if v in ("1.7", "v1.7"):
-        return "v1.7"
-    raise ValueError(f"Unsupported CROWDGPT_MODEL_VERSION={raw!r} (expected 'v1.6' or 'v1.7')")
-
-# Single server-side architecture switch. Defaults to 'v1.6' so Crowd-v1.7 stays
-# completely dormant until the operator flips CROWDGPT_MODEL_VERSION=v1.7.
-MODEL_VERSION = _normalize_model_version(os.getenv("CROWDGPT_MODEL_VERSION", "v1.6"))
 
 HF_TOKEN = ""
 # A token written above wins. Left empty, HF_TOKEN from the environment is used
@@ -615,11 +633,14 @@ LORA_CONFIG = {
 }
 DATASET_CONFIG = {
     "repoId": DATASET_REPO_ID,
-    "totalChunks": 3000 if MODEL_VERSION == "v1.7" else 5659,
+    # Conservative offline fallback only (live HF discovery picks up all uploaded chunks dynamically)
+    "totalChunks": 389 if MODEL_VERSION == "v1.7" else 5659,
     "subChunkMB": 10,
     "tokensPerSample": MODEL_CONFIG["maxSeqLen"] + 1,
     "tokenBytes": 2 if MODEL_VERSION == "v1.7" else 4,
 }
+# Periodic HF dataset refresh interval for growing datasets (default 30 min; 0 disables)
+DATASET_REFRESH_INTERVAL_S = int(os.getenv("CROWDGPT_DATASET_REFRESH_S", "1800") or "1800")
 
 
 def _v17_effective_layers(cfg: dict) -> int:
@@ -3642,9 +3663,9 @@ def load_dataset_state():
 
 # ============ HF CHUNK DISCOVERY ============
 def _discover_hf_chunk_indices() -> Optional[List[int]]:
-    if not HF_ENABLED: return None
+    if not globals().get("HF_AVAILABLE", False): return None
     try:
-        api = HfApi(token=HF_TOKEN)
+        api = HfApi(token=globals().get("HF_TOKEN") or None)
         files = api.list_repo_files(DATASET_REPO_ID, repo_type="dataset")
         indices = set()
         for f in files:
@@ -3669,27 +3690,66 @@ def _reconcile_chunk_indices():
     hf_indices = _discover_hf_chunk_indices()
     local_indices = _discover_local_chunk_indices()
     old_total = int(dataset_info.get("totalChunks", 0) or 0)
-    old_indices = dataset_info.get("validChunkIndices")
-    if hf_indices is not None: source, indices = "HF", hf_indices
-    elif local_indices is not None: source, indices = "local", local_indices
+    old_indices = list(dataset_info.get("validChunkIndices") or [])
+    if hf_indices is not None:
+        source, indices = "HF", hf_indices
+    elif local_indices is not None:
+        source, indices = "local", local_indices
+    elif old_indices:
+        source, indices = "cached", sorted(set(int(i) for i in old_indices))
+        log.warning(f"⚠️ Live chunk discovery unavailable; preserving {len(indices)} cached chunk indices")
     else:
         source = "config"; fallback_total = int(DATASET_CONFIG.get("totalChunks", 100))
         indices = list(range(fallback_total))
         log.warning(f"⚠️ Chunk discovery failed; fallback to config range(0..{fallback_total-1})")
     dataset_info["validChunkIndices"] = indices
     dataset_info["totalChunks"] = len(indices)
-    changed = old_total != len(indices) or (old_indices is not None and old_indices != indices)
+    changed = old_total != len(indices) or (bool(old_indices) and old_indices != indices)
     if changed:
-        log.warning(f"🔧 Chunk indices reconciled ({source}): {old_total} → {len(indices)}")
-        data_position["permutation"] = []; data_position["permutationPos"] = 0
-        data_position["consumed_through_pos"] = -1
-        data_position["currentChunkIdx"] = indices[0]
-    else: log.info(f"✅ Chunk indices verified ({source}): count={len(indices)}")
+        old_perm = list(data_position.get("permutation") or [])
+        pos = int(data_position.get("permutationPos", 0) or 0)
+        new_set = set(indices)
+        # Growing-dataset merge: if all existing chunks in the active permutation still exist,
+        # keep already-consumed progress untouched and splice newly uploaded chunks into the
+        # remaining unconsumed tail (shuffled when SHUFFLE_CHUNKS is enabled).
+        if old_perm and 0 <= pos < len(old_perm) and all(c in new_set for c in old_perm):
+            old_set = set(old_perm)
+            added = [c for c in indices if c not in old_set]
+            if added:
+                prefix = old_perm[:pos + 1]
+                tail = old_perm[pos + 1:] + added
+                if FL_CONFIG.get("SHUFFLE_CHUNKS", True):
+                    random.shuffle(tail)
+                data_position["permutation"] = prefix + tail
+                data_position["currentChunkIdx"] = data_position["permutation"][pos]
+                log.info(f"📈 Growing dataset reconciled ({source}): {old_total} → {len(indices)} "
+                         f"(+{len(added)} new chunks spliced into unconsumed tail; preserved pos={pos})")
+        else:
+            log.warning(f"🔧 Chunk indices reconciled ({source}): {old_total} → {len(indices)}")
+            data_position["permutation"] = []; data_position["permutationPos"] = 0
+            data_position["consumed_through_pos"] = -1
+            data_position["currentChunkIdx"] = indices[0]
+    else:
+        log.info(f"✅ Chunk indices verified ({source}): count={len(indices)}")
     dataset_info["initialized"] = True
     dataset_info["lastChecked"] = datetime.now(timezone.utc).isoformat()
     save_dataset_state()
 
 def initialize_dataset(): _reconcile_chunk_indices()
+
+def dataset_refresh_loop():
+    """Periodically poll HF for newly uploaded chunks so growing datasets are scheduled
+    automatically without restarting or resetting epoch progress."""
+    interval = int(globals().get("DATASET_REFRESH_INTERVAL_S", 1800) or 0)
+    if interval <= 0:
+        return
+    while True:
+        time.sleep(max(60, interval))
+        try:
+            with shard_lock:
+                _reconcile_chunk_indices()
+        except Exception as e:
+            log.warning(f"⚠️ Periodic dataset refresh failed: {e}")
 
 # ============ CHUNK SCHEDULER ============
 def _generate_epoch_permutation(n: int) -> List[int]:
@@ -5415,7 +5475,7 @@ def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools:
         if mirror:
             try:
                 Path(mirror).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(BASE_DIR / "data" / "public_rounds.jsonl", mirror)
+                shutil.copy2(DATA_DIR / "public_rounds.jsonl", mirror)
             except Exception as e:
                 log.warning(f"⚠️ audit mirror failed: {e}")
         ROUND_BYTES_START.update({k: CONTROL_PLANE[k] for k in ROUND_BYTES_START})
@@ -6172,7 +6232,7 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                     "weightEmaUpdates": int(_EMA.get("updates", 0)),
                     "uploadedAt": datetime.now(timezone.utc).isoformat()}
                 with open(temp_dir / "training_state.json", 'w', encoding='utf-8') as f: json.dump(config_data, f, indent=2)
-                _audit_jsonl = BASE_DIR / "data" / "public_rounds.jsonl"
+                _audit_jsonl = DATA_DIR / "public_rounds.jsonl"
                 if _audit_jsonl.exists(): shutil.copy2(_audit_jsonl, temp_dir / "rounds.jsonl")
                 _nutrition = DATA_DIR / "nutrition.json"
                 if _nutrition.exists(): shutil.copy2(_nutrition, temp_dir / "nutrition.json")
@@ -6894,6 +6954,8 @@ threading.Thread(target=cleanup_loop, daemon=True).start()
 threading.Thread(target=round_watchdog, daemon=True).start()
 threading.Thread(target=hf_status_loop, daemon=True).start()
 threading.Thread(target=status_writer_loop, daemon=True).start()
+if DATASET_REFRESH_INTERVAL_S > 0:
+    threading.Thread(target=dataset_refresh_loop, daemon=True).start()
 
 # ============ SUBMISSION PROCESSING ============
 def _read_submit_header_task_id(dec_path: str) -> Optional[str]:
