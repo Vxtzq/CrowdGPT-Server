@@ -21,7 +21,7 @@ from typing import Dict, List, Optional, Tuple
 
 SERVER = Path(__file__).resolve().parents[1] / "server.py"
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-NAMES = ("_parse_tokens_per_sec", "_effective_tok_s", "_throughput_step_cap", "_round_time_left_s", "_round_step_cap", "_activate_pool",
+NAMES = ("_parse_tokens_per_sec", "_measured_tok_s", "_effective_tok_s", "_throughput_step_cap", "_round_time_left_s", "_round_step_cap", "_activate_pool",
          "_pool_target_warmup_steps", "_pool_target_lr")
 
 POOL_COMPLETE_S = 75 * 60
@@ -273,6 +273,96 @@ class HostileHeaderTest(_Base):
         src = ast.get_source_segment(SERVER.read_text(encoding="utf-8"), node)
         wired = '"tok_s":     _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec"))'
         self.assertTrue(wired in src, "get_task does not store X-Client-Tokens-Per-Sec as tok_s")
+        wired_bf16 = '"tok_s_bf16": _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec-Bf16"))'
+        wired_fp32 = '"tok_s_fp32": _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec-Fp32"))'
+        self.assertTrue(wired_bf16 in src, "get_task does not store X-Client-Tokens-Per-Sec-Bf16 as tok_s_bf16")
+        self.assertTrue(wired_fp32 in src, "get_task does not store X-Client-Tokens-Per-Sec-Fp32 as tok_s_fp32")
+
+
+class PerPrecisionThroughputTest(_Base):
+    """Per-precision headers (X-Client-Tokens-Per-Sec-Bf16 / -Fp32) size bf16 and fp32 pools independently."""
+
+    def _activate_hw(self, members, autocast="bf16", left_s=None):
+        ns = _load()
+        ns["_pool_target_autocast"] = lambda pool: autocast
+        if left_s is not None:
+            ns["round_state"] = {"current_round": 7, "round_duration_hours": 3.0,
+                                 "round_start_time": time.time() - (3.0 * 3600 - left_s)}
+        clients = []
+        for i, hw in enumerate(members):
+            key = f"ip:10.0.1.{i + 1}"
+            entry = {"vram_gb": 43.4, "bs": BS, "backend": "ROCM"}
+            entry.update(hw)
+            ns["client_hardware"][key] = entry
+            clients.append(key)
+        pool = {"pool_id": "pool_p", "clients": clients}
+        ns["_activate_pool"](pool)
+        return pool.get("target_steps"), ns
+
+    def test_bf16_pool_uses_bf16_rate_and_fp32_pool_uses_fp32_rate(self):
+        # W7800-like GPU: 43.4 GB VRAM (vram_steps=2500), bf16=5100 tok/s, fp32=2120 tok/s.
+        hw = {"vram_gb": 43.4, "tok_s": 2120.0, "tok_s_bf16": 5100.0, "tok_s_fp32": 2120.0}
+        bf16_steps, bf16_ns = self._activate_hw([hw, hw], autocast="bf16")
+        fp32_steps, fp32_ns = self._activate_hw([hw, hw], autocast="fp32")
+        self.assertEqual(bf16_steps, _vram_steps(43.4))
+        self.assertEqual(fp32_steps, _assumed_fit(2120.0))
+        self.assertGreater(bf16_steps, fp32_steps)
+        self.assertEqual(bf16_ns["PUB"].events[-1][1]["tok_s"], 5100)
+        self.assertEqual(fp32_ns["PUB"].events[-1][1]["tok_s"], 2120)
+
+    def test_fp32_pool_does_not_project_bf16_only_rate_onto_unmeasured_fp32(self):
+        # Radeon 890M-like GPU measured only bf16=900 so far; fp32 is unmeasured (~450).
+        hw = {"vram_gb": 21.9, "tok_s": 900.0, "tok_s_bf16": 900.0, "tok_s_fp32": None}
+        bf16_steps, _ = self._activate_hw([hw, hw], autocast="bf16")
+        fp32_steps, fp32_ns = self._activate_hw([hw, hw], autocast="fp32")
+        self.assertEqual(bf16_steps, _assumed_fit(900.0))
+        self.assertEqual(fp32_steps, _assumed_fit(UNMEASURED))
+        self.assertIs(fp32_ns["PUB"].events[-1][1]["tok_s_assumed"], True)
+
+    def test_bf16_pool_falls_back_to_fp32_or_legacy_when_bf16_unmeasured(self):
+        hw = {"vram_gb": 43.4, "tok_s": 2120.0, "tok_s_bf16": None, "tok_s_fp32": 2120.0}
+        bf16_steps, bf16_ns = self._activate_hw([hw, hw], autocast="bf16")
+        self.assertEqual(bf16_steps, _assumed_fit(2120.0))
+        self.assertNotIn("tok_s_assumed", bf16_ns["PUB"].events[-1][1])
+
+    def test_legacy_client_without_per_precision_headers_uses_tok_s_for_both(self):
+        hw = {"vram_gb": 43.4, "tok_s": 2120.0, "tok_s_bf16": None, "tok_s_fp32": None}
+        bf16_steps, _ = self._activate_hw([hw, hw], autocast="bf16")
+        fp32_steps, _ = self._activate_hw([hw, hw], autocast="fp32")
+        self.assertEqual(bf16_steps, _assumed_fit(2120.0))
+        self.assertEqual(fp32_steps, _assumed_fit(2120.0))
+
+    def test_emulated_bf16_gpu_in_fp32_pool_ignores_stale_bf16_rate(self):
+        # gfx10xx after #338: stale emulated bf16=325, legacy omitted, fp32 unmeasured yet.
+        hw_cold = {"vram_gb": 21.9, "tok_s": None, "tok_s_bf16": 325.0, "tok_s_fp32": None}
+        steps_cold, ns_cold = self._activate_hw([hw_cold, hw_cold], autocast="fp32")
+        self.assertEqual(steps_cold, _assumed_fit(UNMEASURED))
+        self.assertIs(ns_cold["PUB"].events[-1][1]["tok_s_assumed"], True)
+        # Once fp32 is measured at 1685, fp32 pool uses 1685 rather than 325.
+        hw_warm = {"vram_gb": 21.9, "tok_s": 1685.0, "tok_s_bf16": 325.0, "tok_s_fp32": 1685.0}
+        steps_warm, ns_warm = self._activate_hw([hw_warm, hw_warm], autocast="fp32")
+        self.assertEqual(steps_warm, _assumed_fit(1685.0))
+        self.assertEqual(ns_warm["PUB"].events[-1][1]["tok_s"], 1685)
+
+    def test_round_boundary_cap_uses_pool_precision_rate(self):
+        # 1800 s left -> 1500 s usable after 300 s margin.
+        # At bf16=5100: fits 1864 steps; at fp32=2120: fits 776 steps.
+        hw = {"vram_gb": 43.4, "tok_s": 2120.0, "tok_s_bf16": 5100.0, "tok_s_fp32": 2120.0}
+        bf16_steps, _ = self._activate_hw([hw, hw], autocast="bf16", left_s=1800.0)
+        fp32_steps, _ = self._activate_hw([hw, hw], autocast="fp32", left_s=1800.0)
+        expected_bf16 = int(1500 * 5100.0 // (BS * SEQ)) // ACCUM * ACCUM
+        expected_fp32 = int(1500 * 2120.0 // (BS * SEQ)) // ACCUM * ACCUM
+        self.assertEqual(bf16_steps, expected_bf16)
+        self.assertEqual(fp32_steps, expected_fp32)
+        self.assertGreater(bf16_steps, fp32_steps)
+
+    def test_measured_tok_s_ignores_invalid_and_bool_values(self):
+        fn = self.fn("_measured_tok_s")
+        hw = {"tok_s": 2000.0, "tok_s_bf16": True, "tok_s_fp32": float("nan")}
+        self.assertEqual(fn(hw, "bf16"), 2000.0)
+        self.assertEqual(fn(hw, "fp32"), 2000.0)
+        self.assertEqual(fn({"tok_s": None, "tok_s_bf16": 5000.0, "tok_s_fp32": 2000.0}, None), 2000.0)
+        self.assertIsNone(fn({"tok_s": False, "tok_s_bf16": -5, "tok_s_fp32": 0}, "bf16"))
 
 
 if __name__ == "__main__":

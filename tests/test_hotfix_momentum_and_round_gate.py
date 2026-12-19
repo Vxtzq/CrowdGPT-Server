@@ -36,7 +36,7 @@ class OuterMomentumContractTests(unittest.TestCase):
 
 class RoundEndGateTests(unittest.TestCase):
     def test_round_time_left_returns_inf_when_round_clock_absent(self):
-        ns = _load(("_round_time_left_s", "_effective_tok_s", "_round_step_cap"), {
+        ns = _load(("_round_time_left_s", "_measured_tok_s", "_effective_tok_s", "_round_step_cap"), {
             "time": time, "math": math, "Optional": Optional, "Tuple": Tuple,
             "round_state": {"current_round": 1},
             "ROUND_END_MARGIN_S": 300,
