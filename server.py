@@ -53,13 +53,16 @@ from pathlib import Path as _dg_Path
 
 _DG_BASE = _dg_Path(__file__).resolve().parent
 _DG_CKPT = _DG_BASE / "checkpoints"
+_DG_MODEL_VERSION = (_dg_os.getenv("CROWDGPT_MODEL_VERSION", "v1.6") or "v1.6").strip().lower()
+_DG_IS_V17 = _DG_MODEL_VERSION in ("v1.7", "1.7")
 _DG_DIM = 1536
 _DG_N_LAYERS = 24
 _DG_N_HEADS = 16
 _DG_N_KV_HEADS = 4
 _DG_HEAD_DIM = 96
 _DG_MLP_HIDDEN = 2560
-_DG_ENG_BUCKETS = 227865
+_DG_ENG_BUCKETS = 683593 if _DG_IS_V17 else 227865
+_DG_ENG_DIM = 512 if _DG_IS_V17 else _DG_DIM
 
 def _dg_rest_params():
     d = _DG_DIM; r = 0
@@ -69,7 +72,8 @@ def _dg_rest_params():
     return r + d*2
 
 _DG_REST = _dg_rest_params()
-_DG_ENG_PARAMS = _DG_ENG_BUCKETS * _DG_DIM
+_DG_ENG_PARAMS = _DG_ENG_BUCKETS * _DG_ENG_DIM
+_DG_V17_CORE_PARAMS = 661_049_233
 
 def _dg_vocab_from_params(p):
     v = (p - _DG_REST) / _DG_DIM
@@ -78,8 +82,11 @@ def _dg_vocab_from_params(p):
 def _dg_log(msg): print(f"[VOCAB-DIAG] {msg}", flush=True)
 
 _dg_log("=" * 72)
-_dg_log(f"rest_params (non-vocab)     = {_DG_REST:,}")
-_dg_log(f"engram_params               = {_DG_ENG_PARAMS:,}")
+if _DG_IS_V17:
+    _dg_log(f"model_version               = v1.7 (CrowdV17 6+8x2+6, core={_DG_V17_CORE_PARAMS:,})")
+else:
+    _dg_log(f"rest_params (non-vocab)     = {_DG_REST:,}")
+_dg_log(f"engram_params               = {_DG_ENG_PARAMS:,} ({_DG_ENG_BUCKETS:,} x {_DG_ENG_DIM})")
 _dg_log("=" * 72)
 
 def _dg_check(path, is_engram=False):
@@ -91,6 +98,11 @@ def _dg_check(path, is_engram=False):
         if b == _DG_ENG_PARAMS * 4: _dg_log("  -> fp32 engram OK")
         elif b == _DG_ENG_PARAMS * 2: _dg_log("  -> bf16 engram OK")
         else: _dg_log(f"  -> UNEXPECTED")
+        return
+    if _DG_IS_V17:
+        if b == _DG_V17_CORE_PARAMS * 4: _dg_log("  -> fp32 v1.7 core OK")
+        elif b == _DG_V17_CORE_PARAMS * 2: _dg_log("  -> bf16 v1.7 core OK")
+        else: _dg_log("  -> UNEXPECTED size for v1.7 core")
         return
     for db, lbl in ((4, "fp32"), (2, "bf16")):
         if b % db: continue
@@ -301,12 +313,29 @@ print(f"🌐 Container local IP: {local_ip}")
 print(f"🌐 Listening on: 0.0.0.0:{PORT}")
 print("=" * 60)
 
+def _normalize_model_version(raw: Optional[str]) -> str:
+    """Normalize CROWDGPT_MODEL_VERSION ('v1.6' default, or 'v1.7')."""
+    v = (raw or "v1.6").strip().lower()
+    if v in ("1.6", "v1.6"):
+        return "v1.6"
+    if v in ("1.7", "v1.7"):
+        return "v1.7"
+    raise ValueError(f"Unsupported CROWDGPT_MODEL_VERSION={raw!r} (expected 'v1.6' or 'v1.7')")
+
+# Single server-side architecture switch. Defaults to 'v1.6' so Crowd-v1.7 stays
+# completely dormant until the operator flips CROWDGPT_MODEL_VERSION=v1.7.
+MODEL_VERSION = _normalize_model_version(os.getenv("CROWDGPT_MODEL_VERSION", "v1.6"))
+
 HF_TOKEN = ""
 # A token written above wins. Left empty, HF_TOKEN from the environment is used
 # (README, docker-compose.yml).
 HF_TOKEN = HF_TOKEN or os.getenv("HF_TOKEN", "")
-HF_REPO_ID = "Vxtzq/Crowd-v1.6"
-DATASET_REPO_ID = "Vxtzq/CrowdGPT"
+HF_REPO_ID = os.getenv("CROWDGPT_HF_REPO_ID") or (
+    "CrowdGPT/Crowd-v1.7" if MODEL_VERSION == "v1.7" else "Vxtzq/Crowd-v1.6"
+)
+DATASET_REPO_ID = os.getenv("CROWDGPT_DATASET_REPO_ID") or (
+    "CrowdGPT/CrowdGPT-v2-600B" if MODEL_VERSION == "v1.7" else "Vxtzq/CrowdGPT"
+)
 HF_UPLOAD_INTERVAL_HOURS = 2
 HF_ENABLED = HF_AVAILABLE and bool(HF_TOKEN)
 # The literal is the source of truth: an unset CROWDGPT_ADMIN_SECRET used to resolve this to
@@ -540,13 +569,44 @@ ENGRAM_CODEC_POLICY = (os.getenv("CROWDGPT_ENGRAM_CODEC_POLICY", "prefer") or "p
 if ENGRAM_CODEC_POLICY not in ("prefer", "reject"): ENGRAM_CODEC_POLICY = "prefer"
 
 # ============ MODEL ============
-MODEL_CONFIG = {
-    "vocabSize": 151669, "dim": 1536, "nLayers": 24, "nHeads": 16,
-    "nKvHeads": 4, "headDim": 96, "maxSeqLen": 2048, "mlpHidden": 2560,
-    "weightTying": True, "architecture": "SotaGPT",
-    "features": {"groupedQueryAttention": True, "rotaryPositionEmbedding": True,
-                 "swiGLU": True, "weightTying": True, "chunkedAttention": True},
+def _is_v17_config(cfg: Optional[dict]) -> bool:
+    if not cfg:
+        return False
+    return str(cfg.get("architecture") or "") == "CrowdV17" or str(cfg.get("modelVersion") or "").lower() == "v1.7"
+
+MODEL_PRESETS = {
+    "v1.6": {
+        "vocabSize": 151669, "dim": 1536, "nLayers": 24, "nHeads": 16,
+        "nKvHeads": 4, "headDim": 96, "maxSeqLen": 2048, "mlpHidden": 2560,
+        "weightTying": True, "architecture": "SotaGPT",
+        "features": {"groupedQueryAttention": True, "rotaryPositionEmbedding": True,
+                     "swiGLU": True, "weightTying": True, "chunkedAttention": True},
+    },
+    "v1.7": {
+        "modelVersion": "v1.7",
+        "architecture": "CrowdV17",
+        "vocabSize": 65536, "dim": 1536, "nLayers": 20,
+        "numEntryLayers": 6, "numCoreLayers": 8, "numExitLayers": 6,
+        "numLoops": 2, "maxLoops": 3, "effectiveLayers": 28,
+        "nHeads": 16, "nKvHeads": 4, "headDim": 96,
+        "maxSeqLen": 4096, "mlpHidden": 4352,
+        "ropeTheta": 50000.0, "rmsNormEps": 1e-6,
+        "qkNorm": True, "useLoopFilm": True, "useValueResidual": True,
+        "useDeltanet": True, "deltanetFullEvery": 4, "deltanetChunkSize": 64,
+        "mtpWeight": 0.2, "zLossWeight": 1e-4, "chunkedCeTokens": 1024,
+        "engramBuckets": 683593, "engramDim": 512, "engramLayer": 2,
+        "embShared": float(os.getenv("CROWDGPT_EMB_SHARED", "0.1")),
+        "weightTying": True,
+        "features": {
+            "groupedQueryAttention": True, "rotaryPositionEmbedding": True,
+            "swiGLU": True, "weightTying": True, "chunkedAttention": True,
+            "gatedDeltaNet": True, "loopedTransformer": True,
+            "multiTokenPrediction": True, "valueResidual": True,
+            "engram23Gram": True,
+        },
+    },
 }
+MODEL_CONFIG = dict(MODEL_PRESETS[MODEL_VERSION])
 LORA_CONFIG = {
     "FULL_RANK": MODEL_CONFIG["dim"],
     "RANK_TIERS": {"minimal": 32, "low": 64, "medium": 128, "high": 256,
@@ -554,11 +614,131 @@ LORA_CONFIG = {
     "DEFAULT_RANK": MODEL_CONFIG["dim"], "WEIGHT_BY_RANK": True, "LOG_EFFECTIVE_RANK": True,
 }
 DATASET_CONFIG = {
-    "repoId": DATASET_REPO_ID, "totalChunks": 5659, "subChunkMB": 10,
-    "tokensPerSample": MODEL_CONFIG["maxSeqLen"] + 1, "tokenBytes": 4,
+    "repoId": DATASET_REPO_ID,
+    "totalChunks": 3000 if MODEL_VERSION == "v1.7" else 5659,
+    "subChunkMB": 10,
+    "tokensPerSample": MODEL_CONFIG["maxSeqLen"] + 1,
+    "tokenBytes": 2 if MODEL_VERSION == "v1.7" else 4,
 }
 
+
+def _v17_effective_layers(cfg: dict) -> int:
+    if cfg.get("effectiveLayers"):
+        return int(cfg["effectiveLayers"])
+    n_entry = int(cfg.get("numEntryLayers", 6))
+    n_core = int(cfg.get("numCoreLayers", 8))
+    n_exit = int(cfg.get("numExitLayers", 6))
+    n_loops = int(cfg.get("numLoops", 2))
+    return n_entry + n_core * n_loops + n_exit
+
+
+def _v17_param_layout(cfg: dict):
+    """Exact flat parameter walk matching HF CrowdV17ForCausalLM.core_named_parameters().
+
+    Returns list of ``(offset, numel, kind, value)`` where:
+      - ``kind == "rand"``     : N(0, 0.02)
+      - ``kind == "res"``      : N(0, 0.02 / sqrt(2 * effective_layers))
+      - ``kind == "eng_proj"`` : N(0, 0.01)  (gain 0.5 relative to 0.02)
+      - ``kind == "const"``    : filled uniformly with ``value``
+    """
+    d = int(cfg["dim"])
+    h = int(cfg.get("mlpHidden", 4352))
+    hd = int(cfg["headDim"])
+    nh = int(cfg["nHeads"])
+    nkv = int(cfg["nKvHeads"])
+    n_entry = int(cfg.get("numEntryLayers", 6))
+    n_core = int(cfg.get("numCoreLayers", 8))
+    n_exit = int(cfg.get("numExitLayers", 6))
+    max_loops = int(cfg.get("maxLoops", 3))
+    use_film = bool(cfg.get("useLoopFilm", True))
+    use_vres = bool(cfg.get("useValueResidual", True))
+    qk_norm = bool(cfg.get("qkNorm", True))
+    use_dn = bool(cfg.get("useDeltanet", True))
+    dn_every = int(cfg.get("deltanetFullEvery", 4))
+    eng_buckets = int(cfg.get("engramBuckets", 683593))
+    eng_dim = int(cfg.get("engramDim", 512))
+
+    out = []
+    off = 0
+
+    def _add(n: int, kind: str, val: float = 0.0):
+        nonlocal off
+        out.append((off, n, kind, val))
+        off += n
+
+    # 1. embed_tokens.weight (strictly index 0 for wte momentum decoupling & embShared)
+    _add(int(cfg["vocabSize"]) * d, "rand")
+
+    def _add_block(is_core: bool, is_dn: bool, accept_vres: bool):
+        if is_core and use_film:
+            _add(max_loops * d, "const", 0.0)        # loop_film_attn
+            _add(max_loops * d, "const", 0.0)        # loop_film_mlp
+        if (not is_dn) and use_vres and accept_vres:
+            _add(1, "const", 0.5)                    # v_res_alpha
+        _add(d, "const", 1.0)                        # norm1.weight
+        _add(d, "const", 1.0)                        # norm2.weight
+        qkv_d = nh * hd
+        if is_dn:
+            _add(qkv_d * d, "rand")                  # deltanet.q_proj.weight
+            _add(qkv_d * d, "rand")                  # deltanet.k_proj.weight
+            _add(qkv_d * d, "rand")                  # deltanet.v_proj.weight
+            _add(qkv_d * d, "rand")                  # deltanet.g_proj.weight
+            _add(nh * d, "rand")                     # deltanet.alpha_proj.weight
+            _add(nh, "const", 2.8)                   # deltanet.alpha_proj.bias
+            _add(nh * d, "rand")                     # deltanet.beta_proj.weight
+            _add(nh, "const", -1.6)                  # deltanet.beta_proj.bias
+            _add(hd, "const", 1.0)                   # deltanet.o_norm.weight
+            _add(d * qkv_d, "res")                   # deltanet.proj.weight
+        else:
+            _add(qkv_d * d, "rand")                  # q_proj.weight
+            _add((nkv * hd) * d, "rand")             # k_proj.weight
+            _add((nkv * hd) * d, "rand")             # v_proj.weight
+            _add(d * qkv_d, "res")                   # o_proj.weight
+            if qk_norm:
+                _add(hd, "const", 1.0)               # q_norm.weight
+                _add(hd, "const", 1.0)               # k_norm.weight
+        _add(h * d, "rand")                          # gate_proj.weight
+        _add(h * d, "rand")                          # up_proj.weight
+        _add(d * h, "res")                           # down_proj.weight
+
+    # 2. entry_blocks, core_blocks, exit_blocks
+    for i in range(n_entry):
+        _add_block(False, False, i > 0)
+    for i in range(n_core):
+        is_dn = use_dn and ((i + 1) % dn_every != 0)
+        _add_block(True, is_dn, True)
+    for _ in range(n_exit):
+        _add_block(False, False, True)
+
+    # 3. loop_cond
+    _add(max_loops * d, "const", 0.0)                # loop_cond.loop_emb
+    _add(max_loops, "const", 0.8)                    # loop_cond.loop_alpha
+    _add(d, "const", 1.0)                            # loop_cond.loop_norm.weight
+
+    # 4. final RMSNorm
+    _add(d, "const", 1.0)                            # norm.weight
+
+    # 5. mtp_head
+    _add(d, "const", 1.0)                            # mtp_head.norm_h.weight
+    _add(d, "const", 1.0)                            # mtp_head.norm_e.weight
+    _add(d * (2 * d), "rand")                        # mtp_head.proj.weight
+    _add(d, "const", 1.0)                            # mtp_head.out_norm.weight
+
+    # 6. engram core projections (engram.table lives separately in engram_bf16)
+    if eng_buckets > 0:
+        _add(1, "const", 0.0)                        # engram.gate
+        _add(eng_dim, "const", 1.0)                  # engram.norm.weight
+        _add(d * eng_dim, "eng_proj", 0.5)           # engram.proj.weight (std=0.01)
+
+    if not cfg.get("weightTying", True):
+        _add(int(cfg["vocabSize"]) * d, "rand")      # untied lm_head.weight
+    return out
+
+
 def calculate_model_size(cfg: dict) -> int:
+    if _is_v17_config(cfg):
+        layout = _v17_param_layout(cfg)
+        return (layout[-1][0] + layout[-1][1]) if layout else 0
     size = cfg["vocabSize"] * cfg["dim"]
     for _ in range(cfg["nLayers"]):
         d = cfg["dim"]
@@ -570,10 +750,11 @@ def calculate_model_size(cfg: dict) -> int:
     return size
 
 MODEL_SIZE = calculate_model_size(MODEL_CONFIG)
-log.info(f"🧮 SotaGPT size: {MODEL_SIZE:,} params (~{MODEL_SIZE*4/1024/1024:.2f} MB FP32)")
-ENG_NUM_BUCKETS = 227865
-ENG_PARAMS = ENG_NUM_BUCKETS * MODEL_CONFIG["dim"]
-log.info(f"🧠 Engram size: {ENG_PARAMS:,} params (~{ENG_PARAMS*4/1024/1024:.2f} MB FP32)")
+log.info(f"🧮 {MODEL_CONFIG['architecture']} ({MODEL_VERSION}) size: {MODEL_SIZE:,} params (~{MODEL_SIZE*4/1024/1024:.2f} MB FP32)")
+ENG_NUM_BUCKETS = int(MODEL_CONFIG.get("engramBuckets", 227865))
+ENG_DIM = int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"]))
+ENG_PARAMS = ENG_NUM_BUCKETS * ENG_DIM
+log.info(f"🧠 Engram size: {ENG_PARAMS:,} params ({ENG_NUM_BUCKETS:,} x {ENG_DIM}, ~{ENG_PARAMS*4/1024/1024:.2f} MB FP32)")
 
 # Fresh-run initialisation (PLAN.md §4): N(0,0.02) for every weight matrix, LayerNorm
 # weight 1 / bias 0.  "flat" keeps the pre-v2 behaviour of drawing N(0,0.02) for *all*
@@ -584,12 +765,15 @@ INIT_MODE = (os.getenv("CROWDGPT_INIT_MODE", "ln_identity") or "ln_identity").st
 if INIT_MODE not in ("ln_identity", "flat"): INIT_MODE = "ln_identity"
 
 def flat_ln_slices(cfg: dict):
-    """(offset, numel, fill) of every LayerNorm entry in the flat base-weight buffer.
+    """(offset, numel, fill) of every constant-initialized norm/gate/bias slice in flat weights.
 
-    The order is the one clients see in `named_parameters()` (see sidecar
-    `packing/pack_flat.py::flat_layout`): wte, then per block ln1.w/ln1.b/q/k/v/o/
-    ln2.w/ln2.b/w1/w2/w3, then the final ln.w/ln.b.
+    For SotaGPT: LayerNorm weight=1.0 / bias=0.0 in client `named_parameters()` order.
+    For CrowdV17: RMSNorm weights=1.0, zero-filled FiLM/loop_emb/engram.gate, plus exact
+    constant biases/gates (`v_res_alpha=0.5`, `alpha_proj.bias=2.8`, `beta_proj.bias=-1.6`,
+    `loop_alpha=0.8`).
     """
+    if _is_v17_config(cfg):
+        return [(off, n, val) for off, n, kind, val in _v17_param_layout(cfg) if kind == "const"]
     d = cfg["dim"]; h = cfg.get("mlpHidden", 4 * d)
     hd = cfg["headDim"]; nh = cfg["nHeads"]; nkv = cfg["nKvHeads"]
     out = []
@@ -605,18 +789,16 @@ def flat_ln_slices(cfg: dict):
     out.append((off, d, 0.0)); off += d              # ln.bias
     assert off == calculate_model_size(cfg), (off, calculate_model_size(cfg))
     return out
-def flat_residual_out_slices(cfg: dict):
-    """(offset, numel) of the two projections that write back into the residual stream.
 
-    Same walk as flat_ln_slices, but returning `wo` (attention out-proj) and `w3` (MLP
-    out-proj).  These are the two places where GPT-2 applies 1/sqrt(2*n_layers), and the
-    omission is why Crowd-v1.5's residual stream grows 1.24 -> 166 over 24 blocks: with
-    every matrix at N(0, 0.02), a projection with d=1536 inputs has gain 0.02*sqrt(1536) =
-    0.784 of the LayerNorm-pinned input norm (sqrt(d) = 39.2), so each block ADDS ~30 to
-    ||x||.  Measured on the shipped init: 127.7x growth embed->block 23, against 134x
-    measured on the published checkpoint.  With the scaling the profile is flat
-    (39.9 -> 40.3 across 20 blocks).
+
+def flat_residual_out_slices(cfg: dict):
+    """(offset, numel) of the projections that write back into the residual stream.
+
+    Same walk as flat_ln_slices, returning attention out-proj (`wo` / `o_proj` / `deltanet.proj`)
+    and MLP out-proj (`w3` / `down_proj`) scaled by `1/sqrt(2*effective_layers)`.
     """
+    if _is_v17_config(cfg):
+        return [(off, n) for off, n, kind, _ in _v17_param_layout(cfg) if kind == "res"]
     d = cfg["dim"]; h = cfg.get("mlpHidden", 4 * d)
     hd = cfg["headDim"]; nh = cfg["nHeads"]; nkv = cfg["nKvHeads"]
     out = []
@@ -634,26 +816,37 @@ def flat_residual_out_slices(cfg: dict):
     return out
 
 
+def flat_extra_scaled_slices(cfg: dict):
+    """(offset, numel, gain) of non-residual projections with custom init std (e.g. v1.7 engram.proj std=0.01)."""
+    if _is_v17_config(cfg):
+        return [(off, n, val) for off, n, kind, val in _v17_param_layout(cfg) if kind == "eng_proj"]
+    return []
+
+
 def residual_init_gain(cfg: dict) -> float:
-    """1/sqrt(2*n_layers): the residual-output scale that keeps ||x|| flat across depth."""
-    return 1.0 / math.sqrt(2.0 * cfg["nLayers"])
+    """1/sqrt(2*effective_layers): the residual-output scale that keeps ||x|| flat across depth."""
+    eff_layers = _v17_effective_layers(cfg) if _is_v17_config(cfg) else cfg["nLayers"]
+    return 1.0 / math.sqrt(2.0 * max(1, eff_layers))
 
 
 def expected_init_norm(cfg: dict, mode: Optional[str] = None) -> float:
     """‖W‖ a fresh run should report from its initialisation (G0)."""
     mode = (mode or INIT_MODE)
-    slices = flat_ln_slices(cfg)
-    ones = sum(n for _o, n, f in slices if f == 1.0)
     total = calculate_model_size(cfg)
     if mode == "flat":
         return math.sqrt(4e-4 * total)
-    var = 4e-4 * (total - 2 * ones)
+    slices = flat_ln_slices(cfg)
+    const_n = sum(n for _o, n, _f in slices)
+    const_sq = sum(n * (float(f) * float(f)) for _o, n, f in slices)
+    var = 4e-4 * (total - const_n)
     if mode == "ln_identity":
         # the residual out-projections no longer carry the full 4e-4 variance
         g = residual_init_gain(cfg)
         scaled = sum(n for _o, n in flat_residual_out_slices(cfg))
         var += 4e-4 * (g * g - 1.0) * scaled
-    return math.sqrt(var + ones)
+        for _o, n, eg in flat_extra_scaled_slices(cfg):
+            var += 4e-4 * (eg * eg - 1.0) * n
+    return math.sqrt(var + const_sq)
 
 
 _WN_CACHE = {"step": None, "t": 0.0, "v": 0.0}
@@ -714,6 +907,8 @@ def build_init_weights(cfg: Optional[dict] = None, mode: Optional[str] = None):
         g = residual_init_gain(cfg)
         for off, n in flat_residual_out_slices(cfg):
             w[off:off + n] *= g
+        for off, n, eg in flat_extra_scaled_slices(cfg):
+            w[off:off + n] *= eg
         for off, n, fill in flat_ln_slices(cfg):
             w[off:off + n] = fill
     return w
@@ -1502,11 +1697,12 @@ def load_delta_from_disk(filepath):
             offset += read_params
         eng_count = struct.unpack('<I', f.read(4))[0]
         if eng_count > 0:
+            _eng_dim = int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"]))
             idx_bytes = f.read(eng_count * 4)
-            val_bytes = f.read(eng_count * MODEL_CONFIG["dim"] * 2)
+            val_bytes = f.read(eng_count * _eng_dim * 2)
             engram_indices = np.frombuffer(bytearray(idx_bytes), dtype=np.uint32)
             val_buf = bytearray(val_bytes)
-            engram_values = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.bfloat16).reshape(-1, MODEL_CONFIG["dim"]).clone()
+            engram_values = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.bfloat16).reshape(-1, _eng_dim).clone()
         else:
             engram_indices = None; engram_values = None
     return metadata, delta, engram_indices, engram_values
@@ -3304,6 +3500,48 @@ def _engram_codec_gate(request: Request):
         status_code=426, media_type="application/json",
         headers={"X-Status": "update", "X-Required-Engram-Codec": "q4"})
 
+
+def _parse_client_model_versions(raw: Optional[str]) -> set:
+    if not raw:
+        return set()
+    out = set()
+    for part in str(raw).split(","):
+        p = part.strip().lower()
+        if p in ("1.6", "v1.6"):
+            out.add("v1.6")
+        elif p in ("1.7", "v1.7"):
+            out.add("v1.7")
+        elif p:
+            out.add(p)
+    return out
+
+
+def _model_version_gate(request: Request):
+    """Refuse clients that do not advertise support for the active model architecture.
+
+    Completely dormant on v1.6 (returns None immediately). When CROWDGPT_MODEL_VERSION=v1.7
+    is enabled, requires ``v1.7`` in ``X-Client-Model-Versions`` so pre-4.36 v1.6-only clients
+    receive HTTP 426 and auto-update cleanly instead of crashing on a CrowdV17 checkpoint.
+    """
+    active = globals().get("MODEL_VERSION", "v1.6")
+    if active == "v1.6":
+        return None
+    supported = _parse_client_model_versions(request.headers.get("X-Client-Model-Versions"))
+    if active in supported:
+        return None
+    try: client_key = get_client_key(request)
+    except Exception: client_key = ""
+    log.info(f"🚫 refusing {client_key or 'a client'} without {active} model support "
+             f"(X-Client-Model-Versions={request.headers.get('X-Client-Model-Versions') or 'absent'})")
+    return Response(content=json.dumps({
+        "status": "update_required",
+        "reason": "model_version_required",
+        "detail": (f"This deployment is training Crowd-{active}: update client.py to 4.36+, "
+                   f"which advertises {active} in X-Client-Model-Versions."),
+        "requires": {"modelVersion": active}}).encode(),
+        status_code=426, media_type="application/json",
+        headers={"X-Status": "update", "X-Required-Model-Version": active})
+
 # ============ SUBNET HELPERS ============
 def get_subnet(ip: str) -> str:
     if not ip or ip == "unknown": return "unknown"
@@ -3668,7 +3906,11 @@ def _hw_signature(client_key: str) -> tuple:
         cc = ""
     else:
         arch, card = _gpu_arch_class(gpu), _gpu_card_class(gpu)
-    return (backend, bucket, autocast, optim, arch, card, cc, engram, compiled)
+    sig = (backend, bucket, autocast, optim, arch, card, cc, engram, compiled)
+    if globals().get("MODEL_VERSION") == "v1.7":
+        dn_kernel = (hw.get("deltanet_kernel") or "").strip().lower() or None
+        return sig + (dn_kernel,)
+    return sig
 
 def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: bool = False) -> bool:
     """v2.3 ASYMMETRIC matching — backend exact, optimizer normalize+wildcard,
@@ -3703,6 +3945,14 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: boo
     c_comp = client_sig[8] if len(client_sig) > 8 else None
     p_comp = pool_sig[8] if len(pool_sig) > 8 else None
     if not allow_fallback and c_comp is not None and p_comp is not None and c_comp != p_comp:
+        return False
+
+    # Crowd-v1.7 DeltaNet kernel cohorting (10th element, present only when MODEL_VERSION == "v1.7"):
+    # Keep fla-core Triton peers and pure-PyTorch peers in separate pools under strict matching;
+    # under starvation fallback, allow pairing and force targetDeltaNetKernel='torch' for parity.
+    c_dn = client_sig[9] if len(client_sig) > 9 else None
+    p_dn = pool_sig[9] if len(pool_sig) > 9 else None
+    if not allow_fallback and c_dn is not None and p_dn is not None and c_dn != p_dn:
         return False
 
     def _norm_opt(s):
@@ -3773,6 +4023,24 @@ def _pool_target_autocast(pool: dict) -> str:
     pool_ac = str((pool["hardware_sig"][2] if len(pool["hardware_sig"]) > 2 else "any") or "any").lower()
     if pool_ac in ("fp32", "bf16"): return pool_ac
     return "bf16"   # unknown native → safe default for homogeneous pools
+
+
+def _pool_target_deltanet_kernel(pool: dict) -> Optional[str]:
+    """Pool-wide DeltaNet kernel for Crowd-v1.7 ('fla' or 'torch'), or None on v1.6.
+
+    When every member natively supports 'fla' (fla-core Triton), the pool runs 'fla'.
+    If any member only supports pure-PyTorch ('torch' or absent), every member is aligned
+    on deterministic 'torch' so mandatory cross-check compares identical math.
+    """
+    if globals().get("MODEL_VERSION") != "v1.7":
+        return None
+    kernels = []
+    for c in pool.get("clients", []):
+        k = str((client_hardware.get(c) or {}).get("deltanet_kernel") or "").strip().lower()
+        kernels.append(k if k in ("fla", "torch") else "torch")
+    if kernels and all(k == "fla" for k in kernels):
+        return "fla"
+    return "torch"
 
 def _measured_tok_s(hw, precision: Optional[str] = None) -> Optional[float]:
     """Measured training throughput for one member in `precision` ('bf16' or 'fp32'), or None.
@@ -3941,10 +4209,14 @@ def _activate_pool(pool: dict):
     pool_optimizer = _pool_target_optimizer(pool)
     pool_warmup = _pool_target_warmup_steps(pool)
     pool_lr = _pool_target_lr(pool)
+    _dn_fn = globals().get("_pool_target_deltanet_kernel")
+    pool_dn_kernel = _dn_fn(pool) if callable(_dn_fn) else None
     pool["target_autocast"] = pool_autocast
     pool["target_optimizer"] = pool_optimizer
     pool["target_lr"] = pool_lr
     pool["target_warmup_steps"] = pool_warmup
+    if pool_dn_kernel is not None:
+        pool["target_deltanet_kernel"] = pool_dn_kernel
     _gs = globals().get("global_step")
     if _gs is not None:
         pool["base_step"] = int(_gs)
@@ -3968,6 +4240,7 @@ def _activate_pool(pool: dict):
         "targetOptimizer": pool_optimizer,
         "targetLr": pool_lr,
         "targetWarmupSteps": pool_warmup,
+        **({"targetDeltaNetKernel": pool_dn_kernel} if pool_dn_kernel is not None else {}),
         **({"baseStep": int(_gs)} if _gs is not None else {}),
     }
     with shard_lock:
@@ -4121,7 +4394,7 @@ def _merge_pool_deltas_locked(pool_id: str, survivors: list, chunk_size: int) ->
                     sum_chunk += arr * w
                 out_f.write(sum_chunk.to(torch.bfloat16).view(torch.uint16).numpy().tobytes())
                 norm_sq += float((sum_chunk * sum_chunk).sum().item())
-            _merge_engram_tails_streaming(fds, dfs, weights, MODEL_CONFIG["dim"], ENG_NUM_BUCKETS, out_f)
+            _merge_engram_tails_streaming(fds, dfs, weights, int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"])), ENG_NUM_BUCKETS, out_f)
             out_f.seek(0)       # real header (same fixed length) now that the norm is known
             out_f.write(struct.pack('<I', _MERGE_META_PAD))
             out_f.write(_merge_meta_bytes({"delta_norm": math.sqrt(norm_sq), **meta_common}))
@@ -4385,10 +4658,15 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     _prev_ws = pool.get("weight_step")
     pool["weight_step"] = min(int(_prev_ws), _reported_step) if _prev_ws is not None else _reported_step
     if pool["weight_step"] != _prev_ws: _persist_pool_weight_step(pool)
+    _dn_kernel = pool.get("target_deltanet_kernel") or _task_meta.get("targetDeltaNetKernel")
+    if _dn_kernel is None and globals().get("MODEL_VERSION") == "v1.7":
+        _dn_fn = globals().get("_pool_target_deltanet_kernel")
+        _dn_kernel = _dn_fn(pool) if callable(_dn_fn) else None
     metadata = {
         "taskId": pool["task_id"], "globalStep": _reported_step,
         "currentRound": round_state["current_round"],
         "createdAt": _created_ms,
+        "modelVersion": globals().get("MODEL_VERSION", "v1.6"),
         "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS, "modelConfig": MODEL_CONFIG,
         "weightFormat": "bf16",
         "datasetConfig": {"repoId": DATASET_CONFIG["repoId"], "chunkIdx": pool["chunk_idx"],
@@ -4409,6 +4687,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             "targetOptimizer": pool.get("target_optimizer") or CROSS_CHECK["TARGET_OPTIMIZER"],
             "targetLr": pool.get("target_lr") if pool.get("target_lr") is not None else LEGACY_CLIENT_LR,
             "targetWarmupSteps": int(pool.get("target_warmup_steps")) if pool.get("target_warmup_steps") is not None else 0,
+            **({"targetDeltaNetKernel": _dn_kernel} if _dn_kernel is not None else {}),
             # Seconds left until the coordinator stops waiting for this pool (relative, so the
             # client's clock does not matter).  A client that can't make it can hand the task
             # back with POST /fl/task/release.
@@ -5421,7 +5700,8 @@ def initialize_model():
     # Distinct seed from build_init_weights() (seed 42) so the first 151,669 engram
     # rows do not start bit-for-bit identical to wte.weight.
     torch.manual_seed(43)
-    global_engram_weights = (torch.randn(ENG_PARAMS) * 0.02).float()
+    engram_init_std = 0.01 if _is_v17_config(MODEL_CONFIG) else 0.02
+    global_engram_weights = (torch.randn(ENG_PARAMS) * engram_init_std).float()
     wn = flat_norm(global_weights)
     exp = expected_init_norm(MODEL_CONFIG)
     log.info(f"🎲 initialized {MODEL_SIZE:,} base + {ENG_PARAMS:,} engram weights (FP32 master), "
@@ -5871,11 +6151,23 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                             _save_flat_safetensors_from_f32_file(temp_dir / fn, EMA_ENGRAM_FILE, int(global_engram_weights.numel()), dtype)
                         _drop_page_cache(temp_dir / fn, sync=True)
                         gc.collect(); _trim_heap()
-                config_data = {"architecture": MODEL_CONFIG["architecture"], "vocabSize": MODEL_CONFIG["vocabSize"],
+                config_data = {"modelVersion": MODEL_VERSION,
+                    "architecture": MODEL_CONFIG["architecture"], "vocabSize": MODEL_CONFIG["vocabSize"],
                     "dim": MODEL_CONFIG["dim"], "nLayers": MODEL_CONFIG["nLayers"],
                     "nHeads": MODEL_CONFIG["nHeads"], "nKvHeads": MODEL_CONFIG["nKvHeads"],
                     "headDim": MODEL_CONFIG["headDim"], "maxSeqLen": MODEL_CONFIG["maxSeqLen"],
                     "mlpHidden": MODEL_CONFIG["mlpHidden"], "weightTying": MODEL_CONFIG["weightTying"],
+                    "engramBuckets": ENG_NUM_BUCKETS, "engramDim": ENG_DIM,
+                    **({"numEntryLayers": MODEL_CONFIG["numEntryLayers"],
+                        "numCoreLayers": MODEL_CONFIG["numCoreLayers"],
+                        "numExitLayers": MODEL_CONFIG["numExitLayers"],
+                        "numLoops": MODEL_CONFIG["numLoops"],
+                        "maxLoops": MODEL_CONFIG["maxLoops"],
+                        "effectiveLayers": MODEL_CONFIG["effectiveLayers"],
+                        "engramLayer": MODEL_CONFIG["engramLayer"],
+                        "mtpWeight": MODEL_CONFIG["mtpWeight"],
+                        "zLossWeight": MODEL_CONFIG["zLossWeight"],
+                        "embShared": MODEL_CONFIG["embShared"]} if _is_v17_config(MODEL_CONFIG) else {}),
                     "globalStep": step_snap, "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
                     "weightEmaUpdates": int(_EMA.get("updates", 0)),
                     "uploadedAt": datetime.now(timezone.utc).isoformat()}
@@ -6817,7 +7109,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 # instead of holding raw bytes + bytearray + bf16 + fp32 (~2.8 GB per upload!).
                 with tempfile.NamedTemporaryFile(delete=False, suffix=".engram", dir=str(WORK_TMP)) as tef:
                     temp_engram_path = tef.name
-                dim = MODEL_CONFIG["dim"]
+                dim = int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"]))
                 _lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
                 clipped_rows = 0
                 done_rows = 0
@@ -7033,7 +7325,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                     mb = json.dumps(delta_metadata).encode('utf-8')
                     out_f.write(struct.pack('<I', len(mb))); out_f.write(mb)
                     out_f.write(sparse_block)
-                    _write_engram_tail_from_file(out_f, engram_indices, temp_engram_path, MODEL_CONFIG["dim"], _scale)
+                    _write_engram_tail_from_file(out_f, engram_indices, temp_engram_path, int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"])), _scale)
                 del sparse_block, sparse_idx, sparse_vals
             elif delta_norm > max_allowed:
                 scale_factor = max_allowed / delta_norm
@@ -7050,7 +7342,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                         if not cb or len(cb) < rp * bpp: raise HTTPException(status_code=400, detail="Incomplete delta during normalization")
                         ct = _decode_delta_chunk(bytearray(cb), fmt); ct.mul_(scale_factor)
                         out_f.write(_encode_float32_to_bf16_bytes(ct)); offset += rp; del ct
-                    _write_engram_tail_from_file(out_f, engram_indices, temp_engram_path, MODEL_CONFIG["dim"], scale_factor)
+                    _write_engram_tail_from_file(out_f, engram_indices, temp_engram_path, int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"])), scale_factor)
             else:
                 with open(temp_delta_path, 'rb') as in_f, open(final_delta_path, 'wb') as out_f:
                     mb = json.dumps(delta_metadata).encode('utf-8')
@@ -7065,7 +7357,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                             ct = _decode_delta_chunk(bytearray(cb), fmt)
                             out_f.write(_encode_float32_to_bf16_bytes(ct)); del ct
                         offset += rp
-                    _write_engram_tail_from_file(out_f, engram_indices, temp_engram_path, MODEL_CONFIG["dim"])
+                    _write_engram_tail_from_file(out_f, engram_indices, temp_engram_path, int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"])))
             if temp_engram_path and os.path.exists(temp_engram_path):
                 try: os.unlink(temp_engram_path)
                 except Exception: pass
@@ -8654,7 +8946,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             if engram_specs and global_engram_weights is not None:
                 _t_eng0 = time.monotonic()
                 _apply_engram_tails_streaming(
-                    engram_specs, MODEL_CONFIG["dim"], ENG_NUM_BUCKETS,
+                    engram_specs, int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"])), ENG_NUM_BUCKETS,
                     row_lim, lr, HARDEN["ENGRAM_FULL_TRUST_WEIGHT"], global_engram_weights,
                 )
                 t_eng = time.monotonic() - _t_eng0
@@ -8987,7 +9279,7 @@ def get_round_status(request: Request):
         "max_round_hours": client_max_round, "round_duration_hours": round_state["round_duration_hours"],
         "clients_in_round": len(round_state["participating_clients"]),
         "submitted_clients": sum(1 for c in round_state["participating_clients"].values() if c["submitted"]),
-        "in_cooldown": in_cooldown, "global_step": global_step,
+        "in_cooldown": in_cooldown, "global_step": global_step, "modelVersion": MODEL_VERSION,
         "next_round_ready": not in_cooldown and round_state["last_aggregation_time"] > 0,
         "is_aggregating": round_state.get("is_aggregating", False),
         "force_end_at": round_state.get("force_end_at"),
@@ -9025,6 +9317,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     if _codec_gate is not None: return _codec_gate
     _engram_gate = _engram_codec_gate(request)
     if _engram_gate is not None: return _engram_gate
+    _model_gate = _model_version_gate(request)
+    if _model_gate is not None: return _model_gate
     client_ip = get_client_ip(request)
     client_key = get_client_key(request)
     _capture_client_key(client_key, request)
@@ -9059,6 +9353,10 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "compiled": _parse_bool_header(request.headers.get("X-Client-Compiled")),
         "supports_target_lr": _parse_bool_header(request.headers.get("X-Client-Target-Lr")) is True,
         "supports_target_warmup": _parse_bool_header(request.headers.get("X-Client-Target-Warmup")) is True,
+        "model_versions": sorted(_parse_client_model_versions(request.headers.get("X-Client-Model-Versions"))),
+        "deltanet_kernel": ((request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower()
+                            if (request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower() in ("fla", "torch")
+                            else ""),
         "last_seen": time.time(),
     }
     hw = client_hardware[client_key]
@@ -10750,7 +11048,7 @@ def get_stats(request: Request):
             "readyPools": len(ready_pools)}
         mm["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
         mm["poolTimes"] = _pool_times_summary()
-    return {"serverVersion": SERVER_VERSION,
+    return {"serverVersion": SERVER_VERSION, "modelVersion": MODEL_VERSION,
         "totalParticipants": total_users, "totalContributions": lora_stats.get("total_submissions", 0),
         "activeGpus": active_gpus, "totalTokens": global_stats["totalTokens"],
         "trainingLossChange": training_loss_change, "yourContribution": your_contribution,
@@ -10910,7 +11208,8 @@ def get_engram_checkpoint(request: Request, format: str = "bf16"):
 
 @app.get("/api/model_info")
 def get_model_info():
-    return {"architecture": MODEL_CONFIG["architecture"], "parameters": MODEL_SIZE, "engramParams": ENG_PARAMS,
+    return {"modelVersion": MODEL_VERSION, "architecture": MODEL_CONFIG["architecture"],
+        "parameters": MODEL_SIZE, "engramParams": ENG_PARAMS, "engramDim": ENG_DIM,
         "config": MODEL_CONFIG, "globalStep": global_step, "currentRound": round_state["current_round"],
         "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],

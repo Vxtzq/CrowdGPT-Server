@@ -1,0 +1,295 @@
+"""Unit tests for dormant Crowd-v1.7 server support behind CROWDGPT_MODEL_VERSION."""
+
+import ast
+import io
+import json
+import logging
+import math
+import os
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+
+SERVER = Path(__file__).resolve().parents[1] / "server.py"
+SOURCE = SERVER.read_text(encoding="utf-8")
+TREE = ast.parse(SOURCE)
+
+
+def _load(names, ns):
+    body = []
+    for node in TREE.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+            node.decorator_list = []
+            body.append(node)
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
+    return ns
+
+
+def _extract_model_presets():
+    for node in TREE.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "MODEL_PRESETS":
+                    ns = {"os": os}
+                    exec(compile(ast.Module(body=[node], type_ignores=[]), str(SERVER), "exec"), ns)
+                    return ns["MODEL_PRESETS"]
+    raise AssertionError("MODEL_PRESETS not found in server.py")
+
+
+class _FakeResponse:
+    def __init__(self, content=b"", status_code=200, media_type="application/json", headers=None):
+        self.body = content
+        self.status_code = status_code
+        self.media_type = media_type
+        self.headers = headers or {}
+
+
+class _FakeRequest:
+    def __init__(self, headers=None):
+        self.headers = headers or {}
+
+
+class CrowdV17ConfigAndInitTests(unittest.TestCase):
+    def setUp(self):
+        self.presets = _extract_model_presets()
+        self.ns = {
+            "os": os, "math": math, "torch": torch, "Optional": Optional,
+            "INIT_MODE": "ln_identity",
+            "MODEL_CONFIG": dict(self.presets["v1.6"]),
+        }
+        _load((
+            "_normalize_model_version", "_is_v17_config", "_v17_effective_layers",
+            "_v17_param_layout", "calculate_model_size", "flat_ln_slices",
+            "flat_residual_out_slices", "flat_extra_scaled_slices",
+            "residual_init_gain", "expected_init_norm", "flat_norm", "build_init_weights",
+        ), self.ns)
+
+    def test_normalize_model_version(self):
+        norm = self.ns["_normalize_model_version"]
+        self.assertEqual(norm(None), "v1.6")
+        self.assertEqual(norm(""), "v1.6")
+        self.assertEqual(norm("1.6"), "v1.6")
+        self.assertEqual(norm("V1.6"), "v1.6")
+        self.assertEqual(norm("1.7"), "v1.7")
+        self.assertEqual(norm("v1.7"), "v1.7")
+        with self.assertRaises(ValueError):
+            norm("v1.8")
+
+    def test_v16_preset_untouched(self):
+        v16 = self.presets["v1.6"]
+        self.assertEqual(v16["architecture"], "SotaGPT")
+        self.assertEqual(v16["vocabSize"], 151669)
+        self.assertEqual(v16["dim"], 1536)
+        self.assertEqual(v16["nLayers"], 24)
+        self.assertEqual(v16["mlpHidden"], 2560)
+        self.assertEqual(v16["maxSeqLen"], 2048)
+        self.assertEqual(self.ns["calculate_model_size"](v16), 657_787_392)
+        self.assertAlmostEqual(self.ns["residual_init_gain"](v16), 1.0 / math.sqrt(48.0), places=12)
+
+    def test_v17_preset_exact_spec_and_param_count(self):
+        v17 = self.presets["v1.7"]
+        self.assertEqual(v17["architecture"], "CrowdV17")
+        self.assertEqual(v17["vocabSize"], 65536)
+        self.assertEqual(v17["dim"], 1536)
+        self.assertEqual((v17["numEntryLayers"], v17["numCoreLayers"], v17["numExitLayers"]), (6, 8, 6))
+        self.assertEqual((v17["numLoops"], v17["maxLoops"], v17["effectiveLayers"]), (2, 3, 28))
+        self.assertEqual(v17["mlpHidden"], 4352)
+        self.assertEqual(v17["maxSeqLen"], 4096)
+        self.assertEqual(v17["engramBuckets"], 683593)
+        self.assertEqual(v17["engramDim"], 512)
+        self.assertEqual(v17["engramLayer"], 2)
+        self.assertAlmostEqual(v17["mtpWeight"], 0.2)
+        self.assertAlmostEqual(v17["zLossWeight"], 1e-4)
+        self.assertAlmostEqual(v17["embShared"], 0.1)
+
+        layout = self.ns["_v17_param_layout"](v17)
+        self.assertEqual(len(layout), 285)
+        self.assertEqual(self.ns["calculate_model_size"](v17), 661_049_233)
+        self.assertEqual(v17["engramBuckets"] * v17["engramDim"], 349_999_616)
+        self.assertAlmostEqual(self.ns["residual_init_gain"](v17), 1.0 / math.sqrt(56.0), places=12)
+
+    def test_v17_init_weights_exact_slices_and_g0_norm(self):
+        # Scaled-down CrowdV17 config so full build_init_weights runs in milliseconds
+        small_v17 = dict(self.presets["v1.7"])
+        small_v17.update({
+            "vocabSize": 2048, "dim": 128, "mlpHidden": 384,
+            "nHeads": 4, "nKvHeads": 2, "headDim": 32,
+            "numEntryLayers": 2, "numCoreLayers": 4, "numExitLayers": 2,
+            "numLoops": 2, "maxLoops": 3, "effectiveLayers": 12,
+            "engramBuckets": 1024, "engramDim": 64,
+        })
+        w = self.ns["build_init_weights"](small_v17, mode="ln_identity")
+        self.assertEqual(w.numel(), self.ns["calculate_model_size"](small_v17))
+
+        got_norm = self.ns["flat_norm"](w)
+        exp_norm = self.ns["expected_init_norm"](small_v17, mode="ln_identity")
+        self.assertLessEqual(abs(got_norm - exp_norm), 0.3,
+                             f"G0 norm mismatch: got={got_norm:.3f} exp={exp_norm:.3f}")
+
+        # Verify every constant slice has exact fill value
+        const_fills = set()
+        for off, n, fill in self.ns["flat_ln_slices"](small_v17):
+            const_fills.add(fill)
+            self.assertTrue(torch.equal(w[off:off + n], torch.full((n,), fill, dtype=torch.float32)))
+        self.assertEqual(const_fills, {0.0, 0.5, 0.8, 1.0, 2.8, -1.6})
+
+        # Verify engram.proj slice has std ~0.01 (not 0.02)
+        eng_proj = self.ns["flat_extra_scaled_slices"](small_v17)
+        self.assertEqual(len(eng_proj), 1)
+        off, n, gain = eng_proj[0]
+        self.assertEqual(gain, 0.5)
+        self.assertLess(abs(float(w[off:off + n].std()) - 0.01), 0.002)
+
+        # Verify flat mode expectation also matches
+        w_flat = self.ns["build_init_weights"](small_v17, mode="flat")
+        self.assertLessEqual(
+            abs(self.ns["flat_norm"](w_flat) - self.ns["expected_init_norm"](small_v17, mode="flat")),
+            0.3,
+        )
+
+
+class CrowdV17GateAndMatchmakingTests(unittest.TestCase):
+    def _make_ns(self, model_version="v1.6"):
+        log = logging.getLogger(f"test_v17_{model_version}")
+        log.addHandler(logging.NullHandler())
+        ns = {
+            "json": json, "log": log, "Optional": Optional, "Dict": Dict,
+            "Response": _FakeResponse,
+            "Request": object,
+            "MODEL_VERSION": model_version,
+            "POOL_BF16": "arch",
+            "client_hardware": {},
+            "get_client_key": lambda req: "user:test",
+        }
+        _load((
+            "_parse_client_model_versions", "_model_version_gate",
+            "_gpu_arch_class", "_gpu_card_class",
+            "_hw_signature", "_pools_compatible", "_pool_target_deltanet_kernel",
+        ), ns)
+        return ns
+
+    def test_v16_gate_is_dormant_and_hw_sig_is_9_tuple(self):
+        ns = self._make_ns("v1.6")
+        self.assertIsNone(ns["_model_version_gate"](_FakeRequest({})))
+        ns["client_hardware"]["user:a"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "gpu": "RTX 4090", "compute_cap": "sm_89", "engram": True,
+            "compiled": True, "deltanet_kernel": "fla",
+        }
+        sig = ns["_hw_signature"]("user:a")
+        self.assertEqual(len(sig), 9)
+        self.assertIsNone(ns["_pool_target_deltanet_kernel"]({"clients": ["user:a"]}))
+
+    def test_v17_gate_blocks_legacy_clients_with_426(self):
+        ns = self._make_ns("v1.7")
+        resp_missing = ns["_model_version_gate"](_FakeRequest({}))
+        self.assertIsNotNone(resp_missing)
+        self.assertEqual(resp_missing.status_code, 426)
+        self.assertEqual(resp_missing.headers.get("X-Required-Model-Version"), "v1.7")
+        self.assertEqual(json.loads(resp_missing.body)["reason"], "model_version_required")
+
+        resp_v16_only = ns["_model_version_gate"](_FakeRequest({"X-Client-Model-Versions": "v1.6"}))
+        self.assertIsNotNone(resp_v16_only)
+        self.assertEqual(resp_v16_only.status_code, 426)
+
+        self.assertIsNone(ns["_model_version_gate"](_FakeRequest({"X-Client-Model-Versions": "v1.6,v1.7"})))
+        self.assertIsNone(ns["_model_version_gate"](_FakeRequest({"X-Client-Model-Versions": "1.7"})))
+
+    def test_v17_deltanet_kernel_cohort_separation_and_fallback(self):
+        ns = self._make_ns("v1.7")
+        base = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "gpu": "RTX 4090", "compute_cap": "sm_89", "engram": True, "compiled": True,
+        }
+        ns["client_hardware"]["user:fla1"] = {**base, "deltanet_kernel": "fla"}
+        ns["client_hardware"]["user:fla2"] = {**base, "deltanet_kernel": "fla"}
+        ns["client_hardware"]["user:torch1"] = {**base, "deltanet_kernel": "torch"}
+
+        sig_fla1 = ns["_hw_signature"]("user:fla1")
+        sig_fla2 = ns["_hw_signature"]("user:fla2")
+        sig_torch1 = ns["_hw_signature"]("user:torch1")
+        self.assertEqual(len(sig_fla1), 10)
+        self.assertEqual(sig_fla1[9], "fla")
+        self.assertEqual(sig_torch1[9], "torch")
+
+        # Strict matching keeps fla and torch in separate cohorts
+        self.assertTrue(ns["_pools_compatible"](sig_fla1, sig_fla2, allow_fallback=False))
+        self.assertFalse(ns["_pools_compatible"](sig_fla1, sig_torch1, allow_fallback=False))
+        # Starvation fallback permits pairing and aligns both peers on deterministic 'torch'
+        self.assertTrue(ns["_pools_compatible"](sig_fla1, sig_torch1, allow_fallback=True))
+
+        self.assertEqual(ns["_pool_target_deltanet_kernel"]({"clients": ["user:fla1", "user:fla2"]}), "fla")
+        self.assertEqual(ns["_pool_target_deltanet_kernel"]({"clients": ["user:fla1", "user:torch1"]}), "torch")
+        self.assertEqual(ns["_pool_target_deltanet_kernel"]({"clients": ["user:torch1"]}), "torch")
+
+
+class CrowdV17Engram512PipelineTests(unittest.TestCase):
+    def test_engram_q4_and_streaming_apply_at_dim_512(self):
+        log = logging.getLogger("test_eng512")
+        log.addHandler(logging.NullHandler())
+        ns = {
+            "os": os, "struct": struct, "math": math, "np": np, "torch": torch,
+            "Optional": Optional, "Tuple": Tuple, "log": log,
+            "ENGRAM_Q4_BLOCK": 128,
+            "ENGRAM_Q4_LEVELS": 7,
+            "_ENGRAM_IO_ROWS": 64,
+            "_ENGRAM_BAND_BUCKETS": 128,
+            "MODEL_SIZE": 16,
+        }
+        _load((
+            "_engram_q4_row_bytes", "_encode_engram_q4_rows", "_decode_engram_q4_rows",
+            "_read_engram_tail_header", "_accumulate_engram_band",
+            "_merge_engram_tails_streaming", "_apply_engram_tails_streaming",
+        ), ns)
+
+        dim = 512
+        num_buckets = 2048
+        self.assertEqual(ns["_engram_q4_row_bytes"](dim), (dim // 2) + (dim // 128) * 2)  # 256 + 8 = 264 B
+
+        torch.manual_seed(7)
+        rows = torch.randn(32, dim, dtype=torch.float32) * 0.25
+        encoded = ns["_encode_engram_q4_rows"](rows)
+        self.assertEqual(len(encoded), 32 * 264)
+        decoded = ns["_decode_engram_q4_rows"](encoded, 32, dim)
+        self.assertEqual(tuple(decoded.shape), (32, dim))
+        cos = float(torch.nn.functional.cosine_similarity(rows.reshape(-1), decoded.reshape(-1), dim=0))
+        self.assertGreater(cos, 0.985)
+
+        # Streaming apply into flat 512-dim engram table
+        idx = np.array([5, 17, 1024, 2047], dtype=np.uint32)
+        vals_bf16 = rows[:4].to(torch.bfloat16)
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tmp_path = tf.name
+            # 16-param bf16 dummy base payload (32 bytes) followed by engram tail
+            tf.write(b"\x00" * 32)
+            tf.write(struct.pack("<I", len(idx)))
+            tf.write(idx.tobytes())
+            tf.write(vals_bf16.contiguous().view(torch.uint16).numpy().tobytes())
+        try:
+            target = torch.zeros(num_buckets * dim, dtype=torch.float32)
+            df = SimpleNamespace(base_offset=0, base_bytes=32)
+            updated = ns["_apply_engram_tails_streaming"](
+                [(tmp_path, df, 1.0, 1.0)], dim, num_buckets, 8.0, 0.5, 0.2, target,
+            )
+            self.assertEqual(updated, 4)
+            target_2d = target.view(num_buckets, dim)
+            for k, b in enumerate(idx):
+                expected = vals_bf16[k].float() * 0.5
+                self.assertTrue(torch.allclose(target_2d[int(b)], expected, atol=1e-5))
+            # Untouched row remains zero
+            self.assertEqual(float(target_2d[0].abs().sum()), 0.0)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    unittest.main()
