@@ -204,26 +204,55 @@ def _normalize_model_version(raw: Optional[str]) -> str:
         return "v1.7"
     raise ValueError(f"Unsupported CROWDGPT_MODEL_VERSION={raw!r} (expected 'v1.6' or 'v1.7')")
 
-def _resolve_state_dir(base_dir: Path, model_version: str, env_override: str = "") -> Path:
+def _resolve_state_dir(base_dir: Path, model_version: str, env_override: str = "", data_root: str = "") -> Path:
     """Isolate non-v1.6 training state under ``runs/<version>`` so flipping CROWDGPT_MODEL_VERSION
     never collides with existing v1.6 checkpoints, momentum, EMA, dataset state, or loss history.
     v1.6 stays on ``base_dir`` unchanged; user accounts (users.json) remain shared on ``base_dir``.
+    In Docker (where ``CROWDGPT_DATA_ROOT=/data`` is mounted on a persistent volume), non-v1.6
+    runs automatically persist under ``<data_root>/runs/<version>`` unless ``CROWDGPT_STATE_DIR``
+    explicitly overrides the directory.
     """
     override = (env_override or "").strip()
     if override:
         return Path(override)
     if model_version == "v1.6":
         return base_dir
+    root = (data_root or "").strip()
+    if root:
+        return Path(root) / "runs" / model_version
     return base_dir / "runs" / model_version
+
+
+def _resolve_orchestrator_db_path(state_dir: Path, model_version: str, env_override: str = "", data_root: str = "") -> Path:
+    """Resolve SQLite orchestrator DB path without leaking Docker's v1.6 path into non-v1.6 runs."""
+    override = (env_override or "").strip()
+    if override:
+        return Path(override)
+    root = (data_root or "").strip()
+    if model_version == "v1.6" and root:
+        return Path(root) / "orchestrator_state.sqlite3"
+    return state_dir / "orchestrator_state.sqlite3"
+
+
+def _resolve_object_dir(data_dir: Path, model_version: str, env_override: str = "", data_root: str = "") -> Path:
+    """Resolve local object store path without leaking Docker's v1.6 path into non-v1.6 runs."""
+    override = (env_override or "").strip()
+    if override:
+        return Path(override)
+    root = (data_root or "").strip()
+    if model_version == "v1.6" and root:
+        return Path(root) / "objects"
+    return data_dir / "objects"
 
 # Single server-side architecture switch. Defaults to 'v1.6' so Crowd-v1.7 stays
 # completely dormant until the operator flips CROWDGPT_MODEL_VERSION=v1.7.
 MODEL_VERSION = _normalize_model_version(os.getenv("CROWDGPT_MODEL_VERSION", "v1.6"))
+DATA_ROOT = (os.getenv("CROWDGPT_DATA_ROOT", "") or "").strip()
 
 # ============ CONFIGURATION ============
 PORT = 5006
 BASE_DIR = Path(__file__).parent
-STATE_DIR = _resolve_state_dir(BASE_DIR, MODEL_VERSION, os.getenv("CROWDGPT_STATE_DIR", ""))
+STATE_DIR = _resolve_state_dir(BASE_DIR, MODEL_VERSION, os.getenv("CROWDGPT_STATE_DIR", ""), DATA_ROOT)
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 if STATE_DIR.resolve() != BASE_DIR.resolve():
     PUB = PublicLog(STATE_DIR)
@@ -267,7 +296,9 @@ OBJECT_STORE = None
 CONTROL_PLANE = {"requests": 0, "bytesIn": 0, "bytesOut": 0, "round": 1}
 ROUND_BYTES_START = {"requests": 0, "bytesIn": 0, "bytesOut": 0}
 NODE_ID = None
-ORCH_DB_PATH = Path(os.getenv("CROWDGPT_ORCHESTRATOR_DB", str(STATE_DIR / "orchestrator_state.sqlite3")))
+ORCH_DB_PATH = _resolve_orchestrator_db_path(
+    STATE_DIR, MODEL_VERSION, os.getenv("CROWDGPT_ORCHESTRATOR_DB", ""), DATA_ROOT
+)
 
 # Password recovery mail. Fill these in on the deployed copy; leave them empty in git.
 # A value written above wins; an empty value falls back to the environment (Docker/.env).
@@ -295,7 +326,9 @@ def _open_orchestrator():
                                  identity_path=BASE_DIR / "orchestrator_node_key.pem")
         log.info(f"🗄️ Orchestrator state: {ORCH_DB_PATH} (SQLite WAL, schema {ORCH.store.schema_version()})")
         if Orchestrator is not None and "LocalObjectStore" in globals():
-            obj_dir = Path(os.getenv("CROWDGPT_OBJECT_DIR", str(DATA_DIR / "objects")))
+            obj_dir = _resolve_object_dir(
+                DATA_DIR, MODEL_VERSION, os.getenv("CROWDGPT_OBJECT_DIR", ""), DATA_ROOT
+            )
             secret_path = BASE_DIR / "orchestrator_object_secret"
             if secret_path.exists():
                 secret = secret_path.read_bytes()
@@ -631,10 +664,17 @@ LORA_CONFIG = {
                    "ultra": 512, "extreme": 1024, "max": 2048, "full": MODEL_CONFIG["dim"]},
     "DEFAULT_RANK": MODEL_CONFIG["dim"], "WEIGHT_BY_RANK": True, "LOG_EFFECTIVE_RANK": True,
 }
+_FALLBACK_CHUNKS_RAW = (os.getenv("CROWDGPT_FALLBACK_CHUNKS", "") or "").strip()
+_DEFAULT_FALLBACK_CHUNKS = (
+    int(_FALLBACK_CHUNKS_RAW) if _FALLBACK_CHUNKS_RAW.isdigit()
+    else (0 if MODEL_VERSION == "v1.7" else 5659)
+)
 DATASET_CONFIG = {
     "repoId": DATASET_REPO_ID,
-    # Conservative offline fallback only (live HF discovery picks up all uploaded chunks dynamically)
-    "totalChunks": 389 if MODEL_VERSION == "v1.7" else 5659,
+    # Offline fallback only when HF discovery, local chunks/, and cached dataset_info.json are all
+    # unavailable. For v1.7 (growing dataset), defaults to 0 so the server never fabricates guessed
+    # chunk IDs unless CROWDGPT_FALLBACK_CHUNKS is explicitly configured; v1.6 keeps 5659 unchanged.
+    "totalChunks": _DEFAULT_FALLBACK_CHUNKS,
     "subChunkMB": 10,
     "tokensPerSample": MODEL_CONFIG["maxSeqLen"] + 1,
     "tokenBytes": 2 if MODEL_VERSION == "v1.7" else 4,
@@ -3699,11 +3739,24 @@ def _reconcile_chunk_indices():
         source, indices = "cached", sorted(set(int(i) for i in old_indices))
         log.warning(f"⚠️ Live chunk discovery unavailable; preserving {len(indices)} cached chunk indices")
     else:
-        source = "config"; fallback_total = int(DATASET_CONFIG.get("totalChunks", 100))
-        indices = list(range(fallback_total))
-        log.warning(f"⚠️ Chunk discovery failed; fallback to config range(0..{fallback_total-1})")
+        fallback_total = max(0, int(DATASET_CONFIG.get("totalChunks", 0) or 0))
+        if fallback_total > 0:
+            source = "config"
+            indices = list(range(fallback_total))
+            log.warning(f"⚠️ Chunk discovery failed; fallback to config range(0..{fallback_total-1})")
+        else:
+            source = "unavailable"
+            indices = []
+            log.warning("⚠️ Chunk discovery failed and no cached/local chunks are available; "
+                        "refusing to fabricate chunk indices until HF discovery succeeds "
+                        "(set CROWDGPT_FALLBACK_CHUNKS to override)")
     dataset_info["validChunkIndices"] = indices
     dataset_info["totalChunks"] = len(indices)
+    if not indices:
+        dataset_info["initialized"] = False
+        dataset_info["lastChecked"] = datetime.now(timezone.utc).isoformat()
+        save_dataset_state()
+        return
     changed = old_total != len(indices) or (bool(old_indices) and old_indices != indices)
     if changed:
         old_perm = list(data_position.get("permutation") or [])
@@ -4085,15 +4138,28 @@ def _pool_target_autocast(pool: dict) -> str:
     return "bf16"   # unknown native → safe default for homogeneous pools
 
 
-def _pool_target_deltanet_kernel(pool: dict) -> Optional[str]:
+def _pool_target_deltanet_kernel(pool: dict, target_autocast: Optional[str] = None) -> Optional[str]:
     """Pool-wide DeltaNet kernel for Crowd-v1.7 ('fla' or 'torch'), or None on v1.6.
 
-    When every member natively supports 'fla' (fla-core Triton), the pool runs 'fla'.
-    If any member only supports pure-PyTorch ('torch' or absent), every member is aligned
-    on deterministic 'torch' so mandatory cross-check compares identical math.
+    When the pool runs in fp32 (e.g. mixed GPU compute capabilities or FP32-only GPUs),
+    always force deterministic 'torch' because fla-core's Triton kernel requires bf16/fp16
+    and strict-fla clients reject an fp32+fla assignment. Otherwise, when every member
+    natively supports 'fla' (fla-core Triton), the pool runs 'fla'; if any member only
+    supports pure-PyTorch ('torch' or absent), every member is aligned on deterministic
+    'torch' so mandatory cross-check compares identical math.
     """
     if globals().get("MODEL_VERSION") != "v1.7":
         return None
+    ac = (target_autocast or pool.get("target_autocast") or "").strip().lower()
+    if not ac:
+        _ac_fn = globals().get("_pool_target_autocast")
+        if callable(_ac_fn):
+            try:
+                ac = str(_ac_fn(pool) or "").strip().lower()
+            except Exception:
+                ac = ""
+    if ac == "fp32":
+        return "torch"
     kernels = []
     for c in pool.get("clients", []):
         k = str((client_hardware.get(c) or {}).get("deltanet_kernel") or "").strip().lower()
@@ -4262,6 +4328,10 @@ def _activate_pool(pool: dict):
         return False
     with shard_lock:
         if not dataset_info["initialized"]: initialize_dataset()
+        if not dataset_info["initialized"]:
+            log.warning(f"⚠️ Pool {pool_id}: dataset chunks unavailable (HF discovery pending); "
+                        f"not activating, clients stay waiting")
+            return False
         _ensure_permutation()
         chunk_idx = data_position["currentChunkIdx"]
         _advance_chunk_pointer()
@@ -4270,7 +4340,7 @@ def _activate_pool(pool: dict):
     pool_warmup = _pool_target_warmup_steps(pool)
     pool_lr = _pool_target_lr(pool)
     _dn_fn = globals().get("_pool_target_deltanet_kernel")
-    pool_dn_kernel = _dn_fn(pool) if callable(_dn_fn) else None
+    pool_dn_kernel = _dn_fn(pool, pool_autocast) if callable(_dn_fn) else None
     pool["target_autocast"] = pool_autocast
     pool["target_optimizer"] = pool_optimizer
     pool["target_lr"] = pool_lr
@@ -4719,9 +4789,12 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     pool["weight_step"] = min(int(_prev_ws), _reported_step) if _prev_ws is not None else _reported_step
     if pool["weight_step"] != _prev_ws: _persist_pool_weight_step(pool)
     _dn_kernel = pool.get("target_deltanet_kernel") or _task_meta.get("targetDeltaNetKernel")
+    _eff_ac = str(pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"] or "").strip().lower()
     if _dn_kernel is None and globals().get("MODEL_VERSION") == "v1.7":
         _dn_fn = globals().get("_pool_target_deltanet_kernel")
-        _dn_kernel = _dn_fn(pool) if callable(_dn_fn) else None
+        _dn_kernel = _dn_fn(pool, _eff_ac) if callable(_dn_fn) else None
+    elif _dn_kernel == "fla" and _eff_ac == "fp32":
+        _dn_kernel = "torch"
     metadata = {
         "taskId": pool["task_id"], "globalStep": _reported_step,
         "currentRound": round_state["current_round"],

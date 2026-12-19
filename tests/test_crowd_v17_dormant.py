@@ -228,6 +228,41 @@ class CrowdV17GateAndMatchmakingTests(unittest.TestCase):
         self.assertEqual(ns["_pool_target_deltanet_kernel"]({"clients": ["user:fla1", "user:torch1"]}), "torch")
         self.assertEqual(ns["_pool_target_deltanet_kernel"]({"clients": ["user:torch1"]}), "torch")
 
+    def test_v17_fp32_forces_torch_deltanet_even_when_all_clients_support_fla(self):
+        ns = self._make_ns("v1.7")
+        ns["CROSS_CHECK"] = {"TARGET_AUTOCAST": "any"}
+        _load(("_compute_cap_for", "_pool_ccs", "_pool_archs", "_pool_cards", "_pool_target_autocast"), ns)
+        ns["client_hardware"]["user:3090"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "gpu": "RTX 3090", "compute_cap": "sm_86", "engram": True, "compiled": True,
+            "deltanet_kernel": "fla",
+        }
+        ns["client_hardware"]["user:4090"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "gpu": "RTX 4090", "compute_cap": "sm_89", "engram": True, "compiled": True,
+            "deltanet_kernel": "fla",
+        }
+        ns["client_hardware"]["user:4090_b"] = dict(ns["client_hardware"]["user:4090"])
+
+        # Mixed GPU compute capabilities (sm_86 + sm_89): autocast drops to fp32 -> MUST force 'torch'
+        mixed_pool = {
+            "clients": ["user:3090", "user:4090"],
+            "hardware_sig": ns["_hw_signature"]("user:3090"),
+        }
+        self.assertEqual(ns["_pool_target_autocast"](mixed_pool), "fp32")
+        self.assertEqual(ns["_pool_target_deltanet_kernel"](mixed_pool), "torch")
+        self.assertEqual(ns["_pool_target_deltanet_kernel"](mixed_pool, "fp32"), "torch")
+
+        # Homogeneous bf16 + fla peers stay on 'fla', unless explicitly forced to fp32
+        homo_pool = {
+            "clients": ["user:4090", "user:4090_b"],
+            "hardware_sig": ns["_hw_signature"]("user:4090"),
+        }
+        self.assertEqual(ns["_pool_target_autocast"](homo_pool), "bf16")
+        self.assertEqual(ns["_pool_target_deltanet_kernel"](homo_pool, "bf16"), "fla")
+        self.assertEqual(ns["_pool_target_deltanet_kernel"](homo_pool, "fp32"), "torch")
+        self.assertEqual(ns["_pool_target_deltanet_kernel"]({**homo_pool, "target_autocast": "fp32"}), "torch")
+
 
 class CrowdV17Engram512PipelineTests(unittest.TestCase):
     def test_engram_q4_and_streaming_apply_at_dim_512(self):
@@ -294,12 +329,81 @@ class CrowdV17Engram512PipelineTests(unittest.TestCase):
 class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
     def test_state_dir_isolates_v17_while_keeping_v16_unchanged(self):
         ns = {"Path": Path}
-        _load(("_resolve_state_dir",), ns)
-        resolve = ns["_resolve_state_dir"]
+        _load(("_resolve_state_dir", "_resolve_orchestrator_db_path", "_resolve_object_dir"), ns)
+        resolve_state = ns["_resolve_state_dir"]
+        resolve_db = ns["_resolve_orchestrator_db_path"]
+        resolve_obj = ns["_resolve_object_dir"]
         base = Path("/srv/crowdgpt")
-        self.assertEqual(resolve(base, "v1.6", ""), base)
-        self.assertEqual(resolve(base, "v1.7", ""), base / "runs" / "v1.7")
-        self.assertEqual(resolve(base, "v1.7", "/custom/v17"), Path("/custom/v17"))
+
+        # Native deployment (no CROWDGPT_DATA_ROOT)
+        s16_native = resolve_state(base, "v1.6", "", "")
+        self.assertEqual(s16_native, base)
+        self.assertEqual(resolve_db(s16_native, "v1.6", "", ""), base / "orchestrator_state.sqlite3")
+        self.assertEqual(resolve_obj(s16_native / "data", "v1.6", "", ""), base / "data" / "objects")
+
+        s17_native = resolve_state(base, "v1.7", "", "")
+        self.assertEqual(s17_native, base / "runs" / "v1.7")
+        self.assertEqual(resolve_db(s17_native, "v1.7", "", ""), base / "runs" / "v1.7" / "orchestrator_state.sqlite3")
+        self.assertEqual(resolve_obj(s17_native / "data", "v1.7", "", ""), base / "runs" / "v1.7" / "data" / "objects")
+
+        # Docker deployment (CROWDGPT_DATA_ROOT=/data mounted on crowdgpt-data volume)
+        s16_docker = resolve_state(base, "v1.6", "", "/data")
+        self.assertEqual(s16_docker, base)
+        self.assertEqual(resolve_db(s16_docker, "v1.6", "", "/data"), Path("/data/orchestrator_state.sqlite3"))
+        self.assertEqual(resolve_obj(s16_docker / "data", "v1.6", "", "/data"), Path("/data/objects"))
+
+        s17_docker = resolve_state(base, "v1.7", "", "/data")
+        self.assertEqual(s17_docker, Path("/data/runs/v1.7"))
+        self.assertEqual(resolve_db(s17_docker, "v1.7", "", "/data"), Path("/data/runs/v1.7/orchestrator_state.sqlite3"))
+        self.assertEqual(resolve_obj(s17_docker / "data", "v1.7", "", "/data"), Path("/data/runs/v1.7/data/objects"))
+
+        # Explicit operator overrides always win
+        self.assertEqual(resolve_state(base, "v1.7", "/custom/v17", "/data"), Path("/custom/v17"))
+        self.assertEqual(resolve_db(s17_docker, "v1.7", "/custom/db.sqlite3", "/data"), Path("/custom/db.sqlite3"))
+        self.assertEqual(resolve_obj(s17_docker / "data", "v1.7", "/custom/objs", "/data"), Path("/custom/objs"))
+
+        # Verify Dockerfile uses CROWDGPT_DATA_ROOT instead of hardcoding v1.6 DB/object paths
+        dockerfile = (SERVER.parent / "Dockerfile").read_text(encoding="utf-8")
+        compose = (SERVER.parent / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn("CROWDGPT_DATA_ROOT=/data", dockerfile)
+        self.assertNotIn("CROWDGPT_ORCHESTRATOR_DB=/data/orchestrator_state.sqlite3", dockerfile)
+        self.assertNotIn("CROWDGPT_OBJECT_DIR=/data/objects", dockerfile)
+        self.assertIn("CROWDGPT_MODEL_VERSION", compose)
+
+    def test_offline_v17_never_fabricates_fake_chunks_and_recovers_when_hf_returns(self):
+        import random
+        from datetime import datetime, timezone
+        log = logging.getLogger("test_offline_v17")
+        log.addHandler(logging.NullHandler())
+        discovered = {"hf": None}
+        ns = {
+            "log": log, "random": random, "datetime": datetime, "timezone": timezone,
+            "FL_CONFIG": {"SHUFFLE_CHUNKS": False},
+            "DATASET_CONFIG": {"totalChunks": 0},
+            "dataset_info": {"validChunkIndices": [], "totalChunks": 0, "initialized": False},
+            "data_position": {
+                "epoch": 0, "permutation": [], "permutationPos": 0,
+                "consumed_through_pos": -1, "currentChunkIdx": 0,
+            },
+            "_discover_hf_chunk_indices": lambda: discovered["hf"],
+            "_discover_local_chunk_indices": lambda: None,
+            "save_dataset_state": lambda: None,
+        }
+        _load(("_reconcile_chunk_indices",), ns)
+
+        # Offline startup with no cache & fallback=0: must NOT fabricate chunk indices or crash
+        ns["_reconcile_chunk_indices"]()
+        self.assertEqual(ns["dataset_info"]["validChunkIndices"], [])
+        self.assertEqual(ns["dataset_info"]["totalChunks"], 0)
+        self.assertFalse(ns["dataset_info"]["initialized"])
+
+        # HF recovers with 12 live chunks -> initializes cleanly without restart
+        discovered["hf"] = list(range(12))
+        ns["_reconcile_chunk_indices"]()
+        self.assertEqual(ns["dataset_info"]["validChunkIndices"], list(range(12)))
+        self.assertEqual(ns["dataset_info"]["totalChunks"], 12)
+        self.assertTrue(ns["dataset_info"]["initialized"])
+        self.assertEqual(ns["data_position"]["currentChunkIdx"], 0)
 
     def test_growing_dataset_preserves_progress_and_splices_new_chunks(self):
         import random
@@ -311,7 +415,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         ns = {
             "log": log, "random": random, "datetime": datetime, "timezone": timezone,
             "FL_CONFIG": {"SHUFFLE_CHUNKS": False},
-            "DATASET_CONFIG": {"totalChunks": 389},
+            "DATASET_CONFIG": {"totalChunks": 0},
             "dataset_info": {"validChunkIndices": [], "totalChunks": 0, "initialized": False},
             "data_position": {
                 "epoch": 0, "permutation": [], "permutationPos": 0,

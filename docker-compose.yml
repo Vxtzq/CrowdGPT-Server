@@ -8,6 +8,9 @@ services:
       - "5006:5006"
     environment:
       CROWDGPT_ADMIN_SECRET: "${CROWDGPT_ADMIN_SECRET:?set CROWDGPT_ADMIN_SECRET}"
+      CROWDGPT_MODEL_VERSION: "${CROWDGPT_MODEL_VERSION:-v1.6}"
+      CROWDGPT_STATE_DIR: "${CROWDGPT_STATE_DIR:-}"
+      CROWDGPT_DATASET_REFRESH_S: "${CROWDGPT_DATASET_REFRESH_S:-1800}"
       HF_TOKEN: "${HF_TOKEN:-}"
       CROWDGPT_PUBLIC_URL: "${CROWDGPT_PUBLIC_URL:-http://localhost:5006}"
       CROWDGPT_TRUSTED_PROXIES: "${CROWDGPT_TRUSTED_PROXIES:-127.0.0.1/32,::1/128}"
@@ -19,7 +22,9 @@ services:
       CROWDGPT_SMTP_USERNAME: "${CROWDGPT_SMTP_USERNAME:-}"
       CROWDGPT_SMTP_PASSWORD: "${CROWDGPT_SMTP_PASSWORD:-}"
     volumes:
-      # Holds the orchestrator SQLite database and the local object store.
+      # Holds the orchestrator SQLite database, local object store, and (for non-v1.6
+      # runs such as CROWDGPT_MODEL_VERSION=v1.7) the isolated runs/<version>/ state
+      # directory (checkpoints, dataset cache, SQLite DB, objects, logs).
       # A named volume inherits the image's /data ownership (UID 10001).
       # A host bind mount must be chowned to 10001:10001 first.
       - crowdgpt-data:/data
