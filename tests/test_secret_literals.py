@@ -1,4 +1,4 @@
-"""HF_TOKEN and ADMIN_SECRET must be committed empty.
+"""HF_TOKEN, ADMIN_SECRET and CROWDGPT_SMTP_PASSWORD must be committed empty.
 
 A value written into those literals near the top of server.py still wins over the environment,
 which is handy on a deployment box, but it must never be committed. This reads server.py the
@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-NAMES = ("HF_TOKEN", "ADMIN_SECRET")
+NAMES = ("HF_TOKEN", "ADMIN_SECRET", "CROWDGPT_SMTP_PASSWORD")
 
 
 def committed_source():
@@ -47,8 +47,11 @@ class SecretLiterals(unittest.TestCase):
                              f"{name} has a value written in server.py; set it in the environment instead")
 
     def test_a_filled_literal_is_caught(self):
-        sample = 'HF_TOKEN = ""\nHF_TOKEN = "not-empty"\nADMIN_SECRET = ""\n'
-        self.assertEqual(literal_values(sample), {"HF_TOKEN": ["", "not-empty"], "ADMIN_SECRET": [""]})
+        sample = ('HF_TOKEN = ""\nHF_TOKEN = "not-empty"\nADMIN_SECRET = ""\n'
+                  'CROWDGPT_SMTP_PASSWORD = "mail-pass"\n'
+                  'CROWDGPT_SMTP_PASSWORD = CROWDGPT_SMTP_PASSWORD or ""\n')
+        self.assertEqual(literal_values(sample), {"HF_TOKEN": ["", "not-empty"], "ADMIN_SECRET": [""],
+                                                  "CROWDGPT_SMTP_PASSWORD": ["mail-pass"]})
 
 
 if __name__ == "__main__":

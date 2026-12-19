@@ -27,7 +27,7 @@ CHECKS = [
      "argv": [sys.executable, "-c", "import yaml"], "hint": "pip install pyyaml"},
     {"name": "secret_literals", "tier": "fast", "tool": None, "required": True,
      "argv": [sys.executable, "-m", "unittest", "-q", "tests/test_secret_literals.py"],
-     "hint": "HF_TOKEN / ADMIN_SECRET must be empty in what you commit; set them in the environment"},
+     "hint": "HF_TOKEN / ADMIN_SECRET / CROWDGPT_SMTP_PASSWORD must be empty in what you commit; set them in the environment"},
 ]
 if not SHELLCHECK_ABSENT:
     CHECKS.append(
