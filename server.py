@@ -51,7 +51,7 @@ import os as _dg_os
 import json as _dg_json
 from pathlib import Path as _dg_Path
 
-_DG_BASE = _dg_Path(__file__).resolve().parent
+_DG_BASE = _dg_Path.cwd()   # state lives in the directory the server is started from (see BASE_DIR)
 _DG_MODEL_VERSION = (_dg_os.getenv("CROWDGPT_MODEL_VERSION", "v1.6") or "v1.6").strip().lower()
 _DG_IS_V17 = _DG_MODEL_VERSION in ("v1.7", "1.7")
 _DG_STATE_ENV = (_dg_os.getenv("CROWDGPT_STATE_DIR") or "").strip()
@@ -251,7 +251,9 @@ DATA_ROOT = (os.getenv("CROWDGPT_DATA_ROOT", "") or "").strip()
 
 # ============ CONFIGURATION ============
 PORT = 5006
-BASE_DIR = Path(__file__).parent
+# Checkpoints, users.json, logs and the orchestrator files live in the directory the server is started
+# from (Docker WORKDIR /app, systemd WorkingDirectory=/opt/crowdgpt), never beside this source file.
+BASE_DIR = Path.cwd()
 STATE_DIR = _resolve_state_dir(BASE_DIR, MODEL_VERSION, os.getenv("CROWDGPT_STATE_DIR", ""), DATA_ROOT)
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 if STATE_DIR.resolve() != BASE_DIR.resolve():

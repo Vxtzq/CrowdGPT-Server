@@ -183,4 +183,4 @@ class PublicLog:
         return ops
 
 
-PUB = PublicLog(Path(__file__).resolve().parent)
+PUB = PublicLog(Path.cwd())   # the server's working directory holds its state (server.BASE_DIR)
