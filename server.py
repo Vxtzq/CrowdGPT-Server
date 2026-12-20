@@ -4367,14 +4367,8 @@ def _activate_pool(pool: dict):
         log.info(f"⏳ Pool {pool_id} leaves {_round_time_left_s() / 60:.0f} min in round "
                  f"{round_state['current_round']}: not activating, clients stay waiting")
         return False
-    with shard_lock:
-        _need_init = not dataset_info["initialized"]
-    if _need_init:
-        _init_fn = globals().get("_ensure_dataset_initialized")
-        if callable(_init_fn):
-            _init_fn()
-        else:
-            initialize_dataset()
+    # Matchmaking and cleanup hold pool_lock here. Only get_task (before
+    # matchmaking) or the background refresh may fetch missing indices.
     with shard_lock:
         if not dataset_info["initialized"]:
             log.warning(f"⚠️ Pool {pool_id}: dataset chunks unavailable (HF discovery pending); "
@@ -9515,6 +9509,31 @@ def _parse_client_batch_sizes(headers, model_version: str = "v1.6") -> Tuple[int
         bs_decl = 0
     return bs, bs_decl
 
+def _reconcile_training_assignment(client_key: str, reported_kernel: str) -> bool:
+    """Release an incompatible FLA task and report whether a live assignment remains."""
+    with pool_lock:
+        pid = client_pool_map.get(client_key)
+        pool = pools.get(pid) if pid else None
+        current = round_state["current_round"]
+        if not pool or pool["status"] != "training" or pool.get("round", current) != current:
+            return False
+        task_id = pool.get("task_id")
+        task = db["tasks"].get(task_id)
+        if not task or task.get("round") != current:
+            return False
+
+        # A failed /fl/task/release must not pin a Torch-only client to the
+        # same FLA task. Preserve submitted work and the other peers' kernel.
+        target = pool.get("target_deltanet_kernel") or task.get("targetDeltaNetKernel")
+        if (MODEL_VERSION != "v1.7" or reported_kernel != "torch" or target != "fla"
+                or (pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"]) == "fp32"):
+            return True
+        # pool_lock is reentrant. Check and release the same assignment atomically.
+        status, to_complete = _release_task(task_id, client_key, time.time())
+    if to_complete is not None:
+        _spawn_pool_completion(to_complete)
+    return status != "released"
+
 @app.get("/fl/task")
 def get_task(request: Request, format: str = "bf16", skip_weights: bool = False):
     if round_state.get("is_aggregating", False):
@@ -9598,15 +9617,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     # force-complete the pool at the boundary and a one-delta pool is discarded.  However, a
     # client already assigned to a live training pool MUST still be allowed to fetch its task
     # and weights so its partner is not stranded alone.
-    _in_active_training = False
-    with pool_lock:
-        _pid = client_pool_map.get(client_key)
-        _p = pools.get(_pid) if _pid else None
-        if (_p is not None and _p.get("status") == "training"
-                and _p.get("round", round_state["current_round"]) == round_state["current_round"]):
-            _tm = db["tasks"].get(_p.get("task_id") or "")
-            if _tm and _tm.get("round") == round_state["current_round"]:
-                _in_active_training = True
+    _in_active_training = _reconcile_training_assignment(client_key, hw["deltanet_kernel"])
     _left = _round_time_left_s()
     if not _in_active_training and _left < ROUND_END_MIN_TRAIN_S + ROUND_END_MARGIN_S:
         return Response(content=json.dumps({
@@ -9614,8 +9625,9 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             "message": f"Round {round_state['current_round']} closes in {max(0, int(_left))}s, too "
                        f"short for a task; waiting for the next round"}).encode(),
             media_type="application/json", headers={"X-Status": "wait"})
-    if not dataset_info.get("initialized"):
-        _ensure_dataset_initialized()
+    if not _in_active_training and not dataset_info.get("initialized") and not _ensure_dataset_initialized():
+        return Response(content=json.dumps({"status": "wait", "message": "Waiting for dataset chunks"}).encode(),
+                        media_type="application/json", headers={"X-Status": "wait"})
     if _is_power_client(client_key):
         with pool_lock:      # atomic: nobody can slip into the pool between creation and solo activation
             pool = _power_solo_start(client_key, _matchmake(client_key, power=True))

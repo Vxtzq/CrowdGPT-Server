@@ -715,7 +715,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         # Falls back to standard headers if v1.7 headers are absent
         self.assertEqual(parse_bs({"X-Client-Batch-Size": "2", "X-Client-Batch-Size-Declared": "2"}, "v1.7"), (2, 2))
 
-    def test_activate_pool_cold_start_discovers_chunks_outside_shard_lock(self):
+    def test_cold_start_and_offline_retry_discover_outside_both_locks(self):
         log = logging.getLogger("test_cold_start_lock")
         log.addHandler(logging.NullHandler())
 
@@ -727,17 +727,18 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             def __exit__(self, *a):
                 self.held = False
 
-        lock = _TrackingLock()
+        lock, pool_lock = _TrackingLock(), _TrackingLock()
+        hf_results = iter([None, [0, 1]])
         events = []
         dataset_info = {"initialized": False, "totalChunks": 0, "validChunkIndices": [], "lastChecked": None}
         data_position = {"currentChunkIdx": 0, "epoch": 0, "permutation": [], "permutationPos": 0, "consumed_through_pos": -1}
 
         def _fake_hf():
-            events.append(("hf", lock.held))
-            return [0, 1]
+            events.append(("hf", lock.held, pool_lock.held))
+            return next(hf_results)
 
         def _fake_local():
-            events.append(("local", lock.held))
+            events.append(("local", lock.held, pool_lock.held))
             return None
 
         ns = {
@@ -778,12 +779,49 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         }
         _load(("_reconcile_chunk_indices", "_ensure_dataset_initialized", "_activate_pool"), ns)
         pool = {"pool_id": "p_cold", "clients": ["u1"], "status": "forming", "deltas": {}}
-        ok = ns["_activate_pool"](pool)
-        self.assertTrue(ok)
+        # A failed preflight must not cause another lookup during activation,
+        # even when the cleanup loop tries to activate an existing pool.
+        self.assertFalse(ns["_ensure_dataset_initialized"]())
+        with pool_lock:
+            self.assertFalse(ns["_activate_pool"](pool))
+        self.assertEqual(pool["status"], "forming")
+        self.assertEqual(ns["db"]["tasks"], {})
+        self.assertTrue(ns["_ensure_dataset_initialized"]())
+        with pool_lock:
+            self.assertTrue(ns["_activate_pool"](pool))
         self.assertTrue(dataset_info["initialized"])
         self.assertEqual(pool["status"], "training")
-        self.assertEqual(events, [("hf", False), ("local", False)])
+        self.assertEqual(events, [("hf", False, False), ("local", False, False)] * 2)
         self.assertFalse(lock.held)
+
+    def test_torch_poll_recovers_lost_fla_release_only_for_unsubmitted_work(self):
+        import threading
+        pool = dict(pool_id="p", task_id="t", round=1, status="training",
+                    target_autocast="bf16", target_deltanet_kernel="fla",
+                    clients=["a", "b"], deltas={"b": "delivered"})
+        completed = []
+        ns = dict(time=time, log=logging.getLogger(__name__), Optional=Optional, Tuple=Tuple,
+                  MODEL_VERSION="v1.7", ORCH=None, pool_lock=threading.RLock(),
+                  client_pool_map={"a": "p", "b": "p"}, pools={"p": pool},
+                  round_state={"current_round": 1}, db={"tasks": {"t": {"poolId": "p", "round": 1}}},
+                  _after_member_left=lambda *a: True, _spawn_pool_completion=completed.append)
+        _load(("_release_task", "_reconcile_training_assignment"), ns)
+        active = ns["_reconcile_training_assignment"]
+        self.assertTrue(active("a", "fla"))
+        self.assertTrue(active("a", ""))
+        self.assertTrue(active("b", "torch"))
+        ns["MODEL_VERSION"] = "v1.6"
+        self.assertTrue(active("a", "torch"))
+        ns["MODEL_VERSION"] = "v1.7"
+        pool["target_autocast"] = "fp32"  # already served as torch
+        self.assertTrue(active("a", "torch"))
+        pool["target_autocast"] = "bf16"
+        self.assertFalse(active("a", "torch"))
+        self.assertFalse(active("a", "torch"))
+        self.assertEqual(ns["client_pool_map"], {"b": "p"})
+        self.assertEqual(pool["clients"], ["b"])
+        self.assertEqual(pool["deltas"], {"b": "delivered"})
+        self.assertEqual(completed, [pool])
 
     def test_v17_fla_release_allows_rejoin_as_torch_without_removing_peer(self):
         import threading
