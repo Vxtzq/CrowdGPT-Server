@@ -3732,9 +3732,10 @@ def _discover_local_chunk_indices() -> Optional[List[int]]:
         if m: indices.append(int(m.group(1)))
     return sorted(indices) if indices else None
 
-def _reconcile_chunk_indices():
-    hf_indices = _discover_hf_chunk_indices()
-    local_indices = _discover_local_chunk_indices()
+def _reconcile_chunk_indices(hf_indices=None, local_indices=None, *, pre_fetched: bool = False):
+    if not pre_fetched:
+        hf_indices = _discover_hf_chunk_indices()
+        local_indices = _discover_local_chunk_indices()
     old_total = int(dataset_info.get("totalChunks", 0) or 0)
     old_indices = list(dataset_info.get("validChunkIndices") or [])
     if hf_indices is not None:
@@ -3797,16 +3798,25 @@ def _reconcile_chunk_indices():
 def initialize_dataset(): _reconcile_chunk_indices()
 
 def dataset_refresh_loop():
-    """Periodically poll HF for newly uploaded chunks so growing datasets are scheduled
-    automatically without restarting or resetting epoch progress."""
+    """Periodically poll HF for newly uploaded chunks on growing datasets (v1.7+)
+    without restarting or resetting epoch progress.
+
+    Network/disk discovery runs outside ``shard_lock`` so ``/fl/task`` and pool
+    activation never block while waiting on Hugging Face; the lock is only held
+    briefly to apply the discovered list.
+    """
+    if globals().get("MODEL_VERSION", "v1.6") != "v1.7":
+        return
     interval = int(globals().get("DATASET_REFRESH_INTERVAL_S", 1800) or 0)
     if interval <= 0:
         return
     while True:
         time.sleep(max(60, interval))
         try:
+            hf_indices = _discover_hf_chunk_indices()
+            local_indices = _discover_local_chunk_indices()
             with shard_lock:
-                _reconcile_chunk_indices()
+                _reconcile_chunk_indices(hf_indices=hf_indices, local_indices=local_indices, pre_fetched=True)
         except Exception as e:
             log.warning(f"⚠️ Periodic dataset refresh failed: {e}")
 
@@ -7041,7 +7051,7 @@ threading.Thread(target=cleanup_loop, daemon=True).start()
 threading.Thread(target=round_watchdog, daemon=True).start()
 threading.Thread(target=hf_status_loop, daemon=True).start()
 threading.Thread(target=status_writer_loop, daemon=True).start()
-if DATASET_REFRESH_INTERVAL_S > 0:
+if MODEL_VERSION == "v1.7" and DATASET_REFRESH_INTERVAL_S > 0:
     threading.Thread(target=dataset_refresh_loop, daemon=True).start()
 
 # ============ SUBMISSION PROCESSING ============
@@ -9453,6 +9463,32 @@ def get_round_status(request: Request):
         "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
         "objectiveGate": objective_gate_state(), "anchor": anchor_state_now()}
 
+def _parse_client_batch_sizes(headers, model_version: str = "v1.6") -> Tuple[int, int]:
+    """Return ``(bs, bs_declared)`` from client headers.
+
+    On v1.7 (4096-token context), prefer ``X-Client-Batch-Size-V17`` /
+    ``X-Client-Batch-Size-Declared-V17`` when supplied so 2048-token v1.6 sizing
+    does not over-size borderline GPUs; v1.6 always reads the standard headers.
+    """
+    raw_bs = headers.get("X-Client-Batch-Size")
+    raw_decl = headers.get("X-Client-Batch-Size-Declared")
+    if model_version == "v1.7":
+        v17_bs = headers.get("X-Client-Batch-Size-V17")
+        v17_decl = headers.get("X-Client-Batch-Size-Declared-V17")
+        if v17_bs:
+            raw_bs = v17_bs
+        if v17_decl:
+            raw_decl = v17_decl
+    try:
+        bs = max(0, int(raw_bs or 0))
+    except (TypeError, ValueError):
+        bs = 0
+    try:
+        bs_decl = max(0, int(raw_decl or 0))
+    except (TypeError, ValueError):
+        bs_decl = 0
+    return bs, bs_decl
+
 @app.get("/fl/task")
 def get_task(request: Request, format: str = "bf16", skip_weights: bool = False):
     if round_state.get("is_aggregating", False):
@@ -9473,12 +9509,13 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     _capture_client_key(client_key, request)
     active_clients[client_key] = time.time()
     _note_task_ask(client_key)
+    _cli_bs, _cli_bs_decl = _parse_client_batch_sizes(request.headers, globals().get("MODEL_VERSION", "v1.6"))
     client_hardware[client_key] = {
         "backend":  (request.headers.get("X-Client-Backend")    or "").upper(),
-        "bs":        int(request.headers.get("X-Client-Batch-Size") or 0),
+        "bs":        _cli_bs,
         # Declared at startup; an OOM downscale lowers "bs" but not this, so a
         # volunteer that runs out of VRAM keeps one identity for its whole life.
-        "bs_declared": int(request.headers.get("X-Client-Batch-Size-Declared") or 0),
+        "bs_declared": _cli_bs_decl,
         "oom_downscales": int(request.headers.get("X-Client-Oom-Downscales") or 0),
         "vram_gb":   float(request.headers.get("X-Client-Vram-Gb")   or 0.0),
         # Measured training throughput; None from clients that do not send it (or send junk).

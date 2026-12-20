@@ -625,6 +625,95 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_dataset_refresh_loop_is_v17_only_and_fetches_outside_shard_lock(self):
+        log = logging.getLogger("test_refresh_lock")
+        log.addHandler(logging.NullHandler())
+
+        class _TrackingLock:
+            def __init__(self):
+                self.held = False
+                self.enter_count = 0
+            def __enter__(self):
+                self.held = True
+                self.enter_count += 1
+            def __exit__(self, *a):
+                self.held = False
+
+        # 1. v1.6 must return immediately without sleeping or hitting HF
+        slept_v16 = []
+        hf_calls_v16 = []
+        ns16 = {
+            "MODEL_VERSION": "v1.6", "DATASET_REFRESH_INTERVAL_S": 60,
+            "time": SimpleNamespace(sleep=lambda s: slept_v16.append(s)),
+            "shard_lock": _TrackingLock(), "log": log,
+            "_discover_hf_chunk_indices": lambda: hf_calls_v16.append(True),
+            "_discover_local_chunk_indices": lambda: None,
+            "_reconcile_chunk_indices": lambda **kw: None,
+        }
+        _load(("dataset_refresh_loop",), ns16)
+        ns16["dataset_refresh_loop"]()
+        self.assertEqual(slept_v16, [])
+        self.assertEqual(hf_calls_v16, [])
+
+        # 2. v1.7 must fetch HF & local indices OUTSIDE shard_lock, then acquire lock to reconcile
+        lock = _TrackingLock()
+        events = []
+
+        class _StopLoop(BaseException):
+            pass
+
+        ticks = {"n": 0}
+        def _fake_sleep(s):
+            ticks["n"] += 1
+            if ticks["n"] > 1:
+                raise _StopLoop()
+
+        def _fake_hf():
+            events.append(("hf", lock.held))
+            return [0, 1, 2]
+
+        def _fake_local():
+            events.append(("local", lock.held))
+            return None
+
+        def _fake_reconcile(hf_indices=None, local_indices=None, *, pre_fetched=False):
+            events.append(("reconcile", lock.held, hf_indices, local_indices, pre_fetched))
+
+        ns17 = {
+            "MODEL_VERSION": "v1.7", "DATASET_REFRESH_INTERVAL_S": 60,
+            "time": SimpleNamespace(sleep=_fake_sleep),
+            "shard_lock": lock, "log": log,
+            "_discover_hf_chunk_indices": _fake_hf,
+            "_discover_local_chunk_indices": _fake_local,
+            "_reconcile_chunk_indices": _fake_reconcile,
+        }
+        _load(("dataset_refresh_loop",), ns17)
+        with self.assertRaises(_StopLoop):
+            ns17["dataset_refresh_loop"]()
+        self.assertEqual(events, [
+            ("hf", False),
+            ("local", False),
+            ("reconcile", True, [0, 1, 2], None, True),
+        ])
+        self.assertFalse(lock.held)
+        self.assertEqual(lock.enter_count, 1)
+
+    def test_v17_batch_size_headers_override_v16_sizing_only_on_v17(self):
+        ns = {"Tuple": Tuple}
+        _load(("_parse_client_batch_sizes",), ns)
+        parse_bs = ns["_parse_client_batch_sizes"]
+
+        hdrs = {
+            "X-Client-Batch-Size": "4",
+            "X-Client-Batch-Size-Declared": "4",
+            "X-Client-Batch-Size-V17": "2",
+            "X-Client-Batch-Size-Declared-V17": "2",
+        }
+        self.assertEqual(parse_bs(hdrs, "v1.6"), (4, 4))
+        self.assertEqual(parse_bs(hdrs, "v1.7"), (2, 2))
+        # Falls back to standard headers if v1.7 headers are absent
+        self.assertEqual(parse_bs({"X-Client-Batch-Size": "2", "X-Client-Batch-Size-Declared": "2"}, "v1.7"), (2, 2))
+
 
 if __name__ == "__main__":
     unittest.main()
