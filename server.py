@@ -4439,9 +4439,9 @@ def _activate_pool(pool: dict):
 #     the group counts once, scaled by POWER_SOLO_WEIGHT (default 0.5 = half a cross-checked pool).
 POWER = {
     "SOLO_WEIGHT": min(1.0, max(0.05, _env_float("CROWDGPT_POWER_SOLO_WEIGHT", 1.0))),
-    # Solo is a one-delta pool: no second opinion, so it is discarded at completion.
-    # Off by default; a power user waits for a compatible pool like everybody else.
-    "SOLO_ENABLED": os.getenv("CROWDGPT_POWER_SOLO_ENABLED", "0") == "1",
+    # Solo has no cross-check partner, so it is accepted after the finite/norm sanity check.
+    # On by default; set CROWDGPT_POWER_SOLO_ENABLED=0 to require a peer.
+    "SOLO_ENABLED": os.getenv("CROWDGPT_POWER_SOLO_ENABLED", "1") == "1",
     # 1 (default): a power user joins ANY compatible forming pool that already has someone in it.
     # 0: only join a pool that their arrival completes; otherwise train solo right away (never waits).
     "JOIN_ANY_POOL": os.getenv("CROWDGPT_POWER_JOIN_ANY_POOL", "0") == "1",
@@ -5340,11 +5340,7 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
     client_paths = list(pool["deltas"].items())
 
     if pool.get("power") and len(pool["clients"]) == 1:
-        log.error(f"🚫 Pool {pool_id}: power-solo has a single delta — never merged, DISCARDING")
-        for _, p in client_paths:
-            try: os.remove(p)
-            except Exception: pass
-        return None
+        return _run_power_solo_check(pool)
     # ── Mandatory: a single delta has no second opinion and is never merged ──
     if len(client_paths) < 2:
         log.error(f"🚫 Pool {pool_id}: {len(client_paths)} delta(s) — a single delta is never "
