@@ -21,9 +21,7 @@ except ImportError as _missing:  # pragma: no cover
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from outer_step import (  # noqa: E402
+from crowdgpt_server.outer_step import (  # noqa: E402
     DEFAULT_MOMENTUM,
     MAX_MOMENTUM,
     buffer_bytes,

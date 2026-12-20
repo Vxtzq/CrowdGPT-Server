@@ -16,12 +16,11 @@ from unittest import mock
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
 
-from orchestrator import Orchestrator  # noqa: E402
+from crowdgpt_server.orchestrator import Orchestrator  # noqa: E402
 
-TREE = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
+from server_source import SERVER_PY
+TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
 FUNCS = ("_protect_agg_deltas", "_release_agg_deltas", "_persist_agg_queued", "_persist_agg_started",
          "_persist_agg_finished", "_restore_agg_queue", "_clear_pending_deltas",
          "_drain_online_agg_queue", "_drain_restored_agg_queue", "_complete_pool_sync")

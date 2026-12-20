@@ -10,7 +10,7 @@ import unittest
 
 try:  # the CI job is standard-library only
     import torch  # noqa: F401
-    import server
+    from crowdgpt_server import server
     from starlette.testclient import TestClient
 except ImportError as _missing:  # pragma: no cover
     raise unittest.SkipTest(f"needs torch, httpx and server: {_missing}")

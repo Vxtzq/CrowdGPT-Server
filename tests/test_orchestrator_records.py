@@ -2,11 +2,11 @@ import time
 
 import pytest
 
-from orchestrator.identity import NodeIdentity
-from orchestrator.nodes import NodeRegistry, local_node_record, node_id_for
-from orchestrator.records import (ZERO_ROOT, build_round_record, merkle_root,
+from crowdgpt_server.orchestrator.identity import NodeIdentity
+from crowdgpt_server.orchestrator.nodes import NodeRegistry, local_node_record, node_id_for
+from crowdgpt_server.orchestrator.records import (ZERO_ROOT, build_round_record, merkle_root,
                                   record_hash, sign_record, verify_certificate)
-from orchestrator.state import StateStore
+from crowdgpt_server.orchestrator.state import StateStore
 
 
 def _record(leader="node-aaaaaaaaaaaaaaaa"):

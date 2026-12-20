@@ -20,12 +20,13 @@ The model and the client are described in the [client repository](https://github
 git clone https://github.com/Vxtzq/CrowdGPT-Server.git
 cd CrowdGPT-Server
 pip install -r requirements.txt
+pip install -e .
 export CROWDGPT_ADMIN_SECRET=$(openssl rand -hex 32)
 export HF_TOKEN=...               # Hugging Face write token, needed to publish the weights
-python server.py                  # listens on 0.0.0.0:5006
+crowdgpt-server                   # listens on 0.0.0.0:5006; state is kept in the current directory
 ```
 
-Without `CROWDGPT_ADMIN_SECRET` the `/api/admin/*` routes refuse every call, and without `HF_TOKEN` the weights are not published. A value written into `ADMIN_SECRET`, `HF_TOKEN` or `CROWDGPT_SMTP_PASSWORD` near the top of `server.py` takes precedence over the environment. Keep it out of commits: the CI tests and the pre-commit hook fail when any of them has a value.
+Without `CROWDGPT_ADMIN_SECRET` the `/api/admin/*` routes refuse every call, and without `HF_TOKEN` the weights are not published. A value written into `ADMIN_SECRET`, `HF_TOKEN` or `CROWDGPT_SMTP_PASSWORD` near the top of `src/crowdgpt_server/server.py` takes precedence over the environment. Keep it out of commits: the CI tests and the pre-commit hook fail when any of them has a value.
 
 With Docker:
 
@@ -65,7 +66,7 @@ Routes used by the client:
 
 ## Versions
 
-The server has its own version, `SERVER_VERSION` in `server.py`, shown in `/health` and in `/api/stats` as `serverVersion`. Every merge into main bumps it and adds an entry at the top of [CHANGELOG.md](CHANGELOG.md), and a test fails if the two don't match.
+The server has its own version, `SERVER_VERSION` in `src/crowdgpt_server/server.py`, shown in `/health` and in `/api/stats` as `serverVersion`. Every merge into main bumps it and adds an entry at the top of [CHANGELOG.md](CHANGELOG.md), and a test fails if the two don't match.
 
 ## Data on disk
 
@@ -84,14 +85,15 @@ The open round, its training pools and the pools waiting to be applied are kept 
 
 | Path | Contents |
 |---|---|
-| `server.py` | The coordinator: HTTP API, matchmaking, verification, aggregation and publishing |
-| `orchestrator/` | Persistent state, admission, scheduling and audit records |
-| `pool_policy.py` | Pool size and matchmaking policy |
-| `solo_check.py` | Acceptance of a submission by its effect on the loss |
-| `krum_stream.py` | Streaming delta aggregation and Krum (reference implementation; a deployment can replace it) |
-| `outer_step.py`, `anchor_step.py`, `anchor_runtime.py` | Outer optimizer step and the optional server-side anchor step |
-| `public_log.py` | Public event log and loss history |
-| `password_recovery.py`, `password_recovery.html` | Password reset by e-mail |
+| `src/crowdgpt_server/` | The `crowdgpt_server` package (installed with `pip install -e .`, run with `crowdgpt-server`) |
+| `src/crowdgpt_server/server.py` | The coordinator: HTTP API, matchmaking, verification, aggregation and publishing |
+| `src/crowdgpt_server/orchestrator/` | Persistent state, admission, scheduling and audit records |
+| `src/crowdgpt_server/pool_policy.py` | Pool size and matchmaking policy |
+| `src/crowdgpt_server/solo_check.py` | Acceptance of a submission by its effect on the loss |
+| `src/crowdgpt_server/krum_stream.py` | Streaming delta aggregation and Krum (reference implementation; a deployment can replace it) |
+| `src/crowdgpt_server/outer_step.py`, `anchor_step.py`, `anchor_runtime.py` | Outer optimizer step and the optional server-side anchor step |
+| `src/crowdgpt_server/public_log.py` | Public event log and loss history |
+| `src/crowdgpt_server/password_recovery.py`, `password_recovery.html` | Password reset by e-mail |
 | `deploy/` | systemd unit |
 | `docs/` | Deployment guide and design notes |
 | `tools/` | Evaluation service and helper scripts |
@@ -100,11 +102,12 @@ The open round, its training pools and the pools waiting to be applied are kept 
 ## Testing
 
 ```bash
-pip install -r requirements.txt pytest httpx
-python -m pytest tests
+pip install -r requirements.txt
+pip install -e ".[test]"
+python -m pytest
 ```
 
-CI compiles `server.py` and runs the tests on every push and pull request.
+CI compiles `src/crowdgpt_server/server.py` and runs the tests on every push and pull request.
 
 ## Security
 
@@ -137,7 +140,7 @@ python scripts\check.py --install-hooks
 Cross-platform direct form: `python scripts/check.py [--fast|--fix|--list|--tests]`
 (`--list` prints every check and exits without running them).
 
-Fast tier: `py_compile` (`server.py`), `yaml_parse` (workflows +
+Fast tier: `py_compile` (`src/crowdgpt_server/server.py`), `yaml_parse` (workflows +
 `renovate.json`), `secret_literals` (`HF_TOKEN`, `ADMIN_SECRET` and `CROWDGPT_SMTP_PASSWORD` are empty in
 what you commit), `shellcheck` (only if `*.sh` files exist in the repo root; listed as
 `absent` when none do).

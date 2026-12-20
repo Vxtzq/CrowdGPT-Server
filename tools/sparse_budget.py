@@ -27,9 +27,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-import server  # noqa: E402
+from crowdgpt_server import server
 
 PROD_MODEL_SIZE = 657_787_392
 PROD_ENG_PARAMS = 350_000_640
@@ -119,7 +117,7 @@ def _reset_pool():
 
 
 def _submit(blob):
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".bin.gz", dir=str(ROOT / "work_tmp")) as f:
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".bin.gz", dir=str(server.WORK_TMP)) as f:
         f.write(blob)
         p = f.name
     try:

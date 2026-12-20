@@ -10,7 +10,7 @@ import unittest
 
 try:  # the repo CI job is stdlib-only
     import torch  # noqa: F401
-    import server
+    from crowdgpt_server import server
 except ImportError as _missing:  # pragma: no cover - environment dependent
     raise unittest.SkipTest(f"needs torch and server: {_missing}")
 

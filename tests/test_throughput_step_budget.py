@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-SERVER = Path(__file__).resolve().parents[1] / "server.py"
+from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 NAMES = ("_parse_tokens_per_sec", "_measured_tok_s", "_effective_tok_s", "_throughput_step_cap", "_round_time_left_s", "_round_step_cap", "_activate_pool",
          "_pool_target_warmup_steps", "_pool_target_lr")

@@ -3,6 +3,8 @@
 The HTTP layer in `server.py` is now a transport adapter over a small,
 HTTP-free package:
 
+Paths are relative to `src/crowdgpt_server/`.
+
 | Module | Responsibility |
 |---|---|
 | `orchestrator/state.py` | SQLite connection, WAL mode, schema, transactions, event log |
@@ -19,7 +21,7 @@ service directly.
 
 ## Storage
 
-Default path: `orchestrator_state.sqlite3` beside `server.py`; override with
+Default path: `orchestrator_state.sqlite3` in the server's working directory; override with
 `CROWDGPT_ORCHESTRATOR_DB`. The database runs in WAL mode with
 `synchronous=NORMAL` and a 5 s busy timeout. One connection is shared through a
 re-entrant lock, which is sufficient for the current single-process

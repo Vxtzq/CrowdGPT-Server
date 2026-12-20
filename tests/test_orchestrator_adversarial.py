@@ -1,11 +1,11 @@
 import hashlib
 
-from orchestrator.adversarial import plausible_loss, same_origin
-from orchestrator.identity import NodeIdentity
-from orchestrator.records import build_round_record, sign_record, verify_certificate
-from orchestrator.state import StateStore
-from orchestrator.admission import AdmissionService
-from orchestrator.submission import SubmissionService
+from crowdgpt_server.orchestrator.adversarial import plausible_loss, same_origin
+from crowdgpt_server.orchestrator.identity import NodeIdentity
+from crowdgpt_server.orchestrator.records import build_round_record, sign_record, verify_certificate
+from crowdgpt_server.orchestrator.state import StateStore
+from crowdgpt_server.orchestrator.admission import AdmissionService
+from crowdgpt_server.orchestrator.submission import SubmissionService
 
 
 def test_fake_loss_is_rejected():

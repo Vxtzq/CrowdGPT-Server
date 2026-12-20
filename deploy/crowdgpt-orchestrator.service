@@ -10,7 +10,7 @@ Group=crowdgpt
 WorkingDirectory=/opt/crowdgpt
 EnvironmentFile=/etc/crowdgpt/orchestrator.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/crowdgpt/.venv/bin/python /opt/crowdgpt/server.py
+ExecStart=/opt/crowdgpt/.venv/bin/crowdgpt-server
 Restart=always
 RestartSec=5
 TimeoutStopSec=30

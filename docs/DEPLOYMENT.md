@@ -73,6 +73,7 @@ sudo rsync -a --exclude .git --exclude checkpoints --exclude data \
   --exclude pending_uploads --exclude work_tmp ./ /opt/crowdgpt/
 sudo python3.12 -m venv /opt/crowdgpt/.venv
 sudo /opt/crowdgpt/.venv/bin/pip install -r /opt/crowdgpt/requirements.txt
+sudo /opt/crowdgpt/.venv/bin/pip install --no-deps /opt/crowdgpt
 sudo cp deploy/crowdgpt-orchestrator.service /etc/systemd/system/
 sudo tee /etc/crowdgpt/orchestrator.env >/dev/null <<'ENV'
 CROWDGPT_ADMIN_SECRET=change-me
@@ -93,7 +94,7 @@ covers both `/opt/crowdgpt` (checkpoints, `users.json`, logs) and
 that list.
 
 Upgrades: stop the service, `rsync` the new tree over `/opt/crowdgpt` (with the
-same excludes), reinstall requirements, start it again. The database migrates
+same excludes), reinstall requirements and the package (`pip install --no-deps /opt/crowdgpt`), start it again. The database migrates
 in place.
 
 ## Reachability

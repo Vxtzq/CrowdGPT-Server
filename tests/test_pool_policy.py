@@ -2,7 +2,7 @@
 
 import unittest
 
-import pool_policy as P
+from crowdgpt_server import pool_policy as P
 
 
 class ResolveOverflowMaxTest(unittest.TestCase):

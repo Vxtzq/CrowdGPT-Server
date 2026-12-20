@@ -17,3 +17,5 @@ orchestrator_node_key.pem
 orchestrator_object_secret
 *.log
 .pytest_cache
+*.egg-info/
+build/

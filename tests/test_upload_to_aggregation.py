@@ -24,10 +24,8 @@ from pathlib import Path
 
 import numpy as np
 import torch
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "CrowdGPT"))
-import server  # noqa: E402
+from crowdgpt_server import server  # noqa: E402
 
 MODEL_SIZE = 8
 ENG_DIM = 2

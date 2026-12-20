@@ -1,6 +1,6 @@
 import numpy as np
 
-from orchestrator.fingerprints import (BLOCK, block_fingerprint, compare_blocks,
+from crowdgpt_server.orchestrator.fingerprints import (BLOCK, block_fingerprint, compare_blocks,
                                        fingerprint_root, simhash64, verify_root)
 
 

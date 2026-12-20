@@ -1,9 +1,9 @@
 import hashlib
 
-from orchestrator.identity import NodeIdentity
-from orchestrator.records import canonical_json
-from orchestrator.state import StateStore
-from orchestrator.receipts import ReceiptService
+from crowdgpt_server.orchestrator.identity import NodeIdentity
+from crowdgpt_server.orchestrator.records import canonical_json
+from crowdgpt_server.orchestrator.state import StateStore
+from crowdgpt_server.orchestrator.receipts import ReceiptService
 
 
 def _receipt():

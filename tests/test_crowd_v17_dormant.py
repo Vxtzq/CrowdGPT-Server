@@ -17,7 +17,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 
-SERVER = Path(__file__).resolve().parents[1] / "server.py"
+from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
 
@@ -364,8 +364,8 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         self.assertEqual(resolve_obj(s17_docker / "data", "v1.7", "/custom/objs", "/data"), Path("/custom/objs"))
 
         # Verify Dockerfile uses CROWDGPT_DATA_ROOT instead of hardcoding v1.6 DB/object paths
-        dockerfile = (SERVER.parent / "Dockerfile").read_text(encoding="utf-8")
-        compose = (SERVER.parent / "docker-compose.yml").read_text(encoding="utf-8")
+        dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text(encoding="utf-8")
+        compose = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text(encoding="utf-8")
         self.assertIn("CROWDGPT_DATA_ROOT=/data", dockerfile)
         self.assertNotIn("CROWDGPT_ORCHESTRATOR_DB=/data/orchestrator_state.sqlite3", dockerfile)
         self.assertNotIn("CROWDGPT_OBJECT_DIR=/data/objects", dockerfile)
@@ -515,32 +515,9 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         import time
         import types
 
-        def _load_orch_scheduling():
-            try:
-                from orchestrator.scheduling import SchedulingService
-                from orchestrator.state import StateStore
-                return StateStore, SchedulingService
-            except ModuleNotFoundError:
-                orch_dir = SERVER.parent / "orchestrator"
-                pkg_name = "_orch_v17_test"
-                if pkg_name not in sys.modules:
-                    pkg = types.ModuleType(pkg_name)
-                    pkg.__path__ = [str(orch_dir)]
-                    sys.modules[pkg_name] = pkg
-                loaded = {}
-                for mod in ("domain", "state", "scheduling"):
-                    full = f"{pkg_name}.{mod}"
-                    if full in sys.modules:
-                        loaded[mod] = sys.modules[full]
-                        continue
-                    spec = importlib.util.spec_from_file_location(full, orch_dir / f"{mod}.py")
-                    module = importlib.util.module_from_spec(spec)
-                    sys.modules[full] = module
-                    spec.loader.exec_module(module)
-                    loaded[mod] = module
-                return loaded["state"].StateStore, loaded["scheduling"].SchedulingService
+        from crowdgpt_server.orchestrator.scheduling import SchedulingService
+        from crowdgpt_server.orchestrator.state import StateStore
 
-        StateStore, SchedulingService = _load_orch_scheduling()
         log = logging.getLogger("test_dn_persist")
         log.addHandler(logging.NullHandler())
 

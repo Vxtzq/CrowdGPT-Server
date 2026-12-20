@@ -20,7 +20,7 @@ except ImportError as _missing:  # pragma: no cover
 
 import numpy as np
 
-import krum_stream as K
+from crowdgpt_server import krum_stream as K
 
 MODEL_SIZE = 8
 DIM = 2

@@ -34,17 +34,14 @@ from typing import Dict, Optional
 
 import numpy as np
 
-SERVER_DIR = Path(__file__).resolve().parents[1]
-SERVER_PY = SERVER_DIR / "server.py"
+from server_source import SERVER_PY
 SOURCE = SERVER_PY.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
 
-if str(SERVER_DIR) not in sys.path:
-    sys.path.insert(0, str(SERVER_DIR))
 
 try:
     import torch
-    import krum_stream
+    from crowdgpt_server import krum_stream
     HAS_TORCH = True
 except ImportError:
     HAS_TORCH = False

@@ -8,20 +8,17 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
-from orchestrator import Orchestrator, StateStore
+from crowdgpt_server.orchestrator import Orchestrator, StateStore
 
 
 def test_services_import_without_http():
     code = (
-        "import sys; import orchestrator; "
+        "import sys; from crowdgpt_server import orchestrator; "
         "assert 'fastapi' not in sys.modules, 'orchestrator must not import fastapi'; "
         "print(orchestrator.SCHEMA_VERSION)"
     )
-    out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "1"
 
