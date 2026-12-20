@@ -23,24 +23,24 @@ ENV/
 !.env.example
 
 # Runtime data and generated server outputs
-/checkpoints/
-/data/
-/chunks/
-/pending_uploads/
-/work_tmp/
+checkpoints/
+data/
+chunks/
+pending_uploads/
+work_tmp/
 # Runtime state created by importing/starting server.py (orchestrator node identity et al.)
-/orchestrator_state.sqlite3*
-/orchestrator_node_key.pem
-/orchestrator_object_secret
-/public_log_salt.txt
-/users.json
-/status.json
-/leaderboard.json
-/badge_tokens.json
-/public_events.jsonl*
-/public_log.json
-/loss_history.json
-/server.log*
-/hf_status_*/
+orchestrator_state.sqlite3*
+orchestrator_node_key.pem
+orchestrator_object_secret
+public_log_salt.txt
+users.json
+status.json
+leaderboard.json
+badge_tokens.json
+public_events.jsonl*
+public_log.json
+loss_history.json
+server.log*
+hf_status_*/
 *.egg-info/
 build/

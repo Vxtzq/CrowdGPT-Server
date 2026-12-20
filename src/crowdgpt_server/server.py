@@ -51,7 +51,8 @@ import os as _dg_os
 import json as _dg_json
 from pathlib import Path as _dg_Path
 
-_DG_BASE = _dg_Path.cwd()   # state lives in the directory the server is started from (see BASE_DIR)
+from crowdgpt_server.paths import home as _dg_home
+_DG_BASE = _dg_home()   # the server's state directory (see BASE_DIR)
 _DG_MODEL_VERSION = (_dg_os.getenv("CROWDGPT_MODEL_VERSION", "v1.6") or "v1.6").strip().lower()
 _DG_IS_V17 = _DG_MODEL_VERSION in ("v1.7", "1.7")
 _DG_STATE_ENV = (_dg_os.getenv("CROWDGPT_STATE_DIR") or "").strip()
@@ -251,9 +252,9 @@ DATA_ROOT = (os.getenv("CROWDGPT_DATA_ROOT", "") or "").strip()
 
 # ============ CONFIGURATION ============
 PORT = 5006
-# Checkpoints, users.json, logs and the orchestrator files live in the directory the server is started
-# from (Docker WORKDIR /app, systemd WorkingDirectory=/opt/crowdgpt), never beside this source file.
-BASE_DIR = Path.cwd()
+# Checkpoints, users.json, logs and the orchestrator files: CROWDGPT_HOME, else the working directory
+# (crowdgpt_server.paths). Never beside this source file.
+BASE_DIR = _dg_home()
 STATE_DIR = _resolve_state_dir(BASE_DIR, MODEL_VERSION, os.getenv("CROWDGPT_STATE_DIR", ""), DATA_ROOT)
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 if STATE_DIR.resolve() != BASE_DIR.resolve():
@@ -11661,6 +11662,7 @@ def _bind_host():
 def main():
     """Run the coordinator (the `crowdgpt-server` command)."""
     import uvicorn
+    log.info(f"📁 State directory: {BASE_DIR}")
     wire_anchor_from_env()
     from logging.handlers import RotatingFileHandler
     log_file = BASE_DIR / "server.log"

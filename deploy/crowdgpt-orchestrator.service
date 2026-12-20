@@ -10,6 +10,8 @@ Group=crowdgpt
 WorkingDirectory=/opt/crowdgpt
 EnvironmentFile=/etc/crowdgpt/orchestrator.env
 Environment=PYTHONUNBUFFERED=1
+# Deployment modules kept here (e.g. CROWDGPT_ANCHOR_FACTORY) stay importable.
+Environment=PYTHONPATH=/opt/crowdgpt
 ExecStart=/opt/crowdgpt/.venv/bin/crowdgpt-server
 Restart=always
 RestartSec=5

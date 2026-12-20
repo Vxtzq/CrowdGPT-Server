@@ -2,8 +2,8 @@
 
 ## What lives where
 
-The server derives every path from the directory it is started from (its
-working directory): the SQLite database, the node key, checkpoints, in-progress
+The server derives every path from `CROWDGPT_HOME`, or, when that is unset,
+from the directory it is started from (its working directory): the SQLite database, the node key, checkpoints, in-progress
 uploads, `users.json` and `server.log` are created there. Docker starts it in
 `/app` and the systemd unit in `/opt/crowdgpt`. `CROWDGPT_ORCHESTRATOR_DB` and `CROWDGPT_OBJECT_DIR`
 can move the database and the local object store elsewhere; nothing else is
@@ -94,8 +94,36 @@ covers both `/opt/crowdgpt` (checkpoints, `users.json`, logs) and
 that list.
 
 Upgrades: stop the service, `rsync` the new tree over `/opt/crowdgpt` (with the
-same excludes), reinstall requirements and the package (`pip install --no-deps /opt/crowdgpt`), start it again. The database migrates
-in place.
+same excludes), reinstall requirements and the package
+(`pip install --no-deps /opt/crowdgpt`), copy the unit again and reload systemd,
+then start it. The database migrates in place.
+
+```bash
+sudo systemctl stop crowdgpt-orchestrator
+sudo rsync -a --exclude .git --exclude checkpoints --exclude data \
+  --exclude pending_uploads --exclude work_tmp ./ /opt/crowdgpt/
+sudo /opt/crowdgpt/.venv/bin/pip install -r /opt/crowdgpt/requirements.txt
+sudo /opt/crowdgpt/.venv/bin/pip install --no-deps /opt/crowdgpt
+sudo cp deploy/crowdgpt-orchestrator.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start crowdgpt-orchestrator
+```
+
+**Upgrading from a version before the `crowdgpt_server` package** (the unit ran
+`python /opt/crowdgpt/server.py`): do the steps above, then delete the old
+top-level modules, which `rsync` leaves behind and nothing uses any more:
+
+```bash
+cd /opt/crowdgpt && sudo rm -f server.py krum_stream.py anchor_runtime.py anchor_step.py \
+  outer_step.py pool_policy.py public_log.py solo_check.py password_recovery.py \
+  password_recovery.html && sudo rm -rf orchestrator
+```
+
+The state files in `/opt/crowdgpt` (`users.json`, `checkpoints/`, the node key)
+stay where they are; the new unit runs the server from the same directory.
+Set `CROWDGPT_HOME` to keep state somewhere else; the server logs the directory
+it uses at startup. Deployment modules such as a `CROWDGPT_ANCHOR_FACTORY` kept in
+`/opt/crowdgpt` stay importable through the unit's `PYTHONPATH`.
 
 ## Reachability
 

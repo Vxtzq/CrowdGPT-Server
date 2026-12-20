@@ -17,6 +17,8 @@ import json, os, re, secrets, threading, time, hashlib, collections
 from datetime import datetime, timezone
 from pathlib import Path
 
+from crowdgpt_server.paths import home
+
 _IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?\b")
 _IPV6 = re.compile(r"\b(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b")
 _BAD_KEYS = ("ip", "key", "secret", "token", "email", "password", "subnet", "client")
@@ -183,4 +185,4 @@ class PublicLog:
         return ops
 
 
-PUB = PublicLog(Path.cwd())   # the server's working directory holds its state (server.BASE_DIR)
+PUB = PublicLog(home())   # the server's state directory (crowdgpt_server.paths, server.BASE_DIR)
