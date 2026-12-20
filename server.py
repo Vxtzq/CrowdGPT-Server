@@ -134,7 +134,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.3"
+SERVER_VERSION = "3.4"
 
 import numpy as np
 import torch
@@ -3797,6 +3797,23 @@ def _reconcile_chunk_indices(hf_indices=None, local_indices=None, *, pre_fetched
 
 def initialize_dataset(): _reconcile_chunk_indices()
 
+def _ensure_dataset_initialized() -> bool:
+    """Initialize dataset chunk indices without holding ``shard_lock`` during
+    HF network or disk discovery."""
+    with shard_lock:
+        if dataset_info["initialized"]:
+            return True
+    hf_indices = _discover_hf_chunk_indices()
+    local_indices = _discover_local_chunk_indices()
+    with shard_lock:
+        if not dataset_info["initialized"]:
+            _reconcile_chunk_indices(
+                hf_indices=hf_indices,
+                local_indices=local_indices,
+                pre_fetched=True,
+            )
+        return bool(dataset_info["initialized"])
+
 def dataset_refresh_loop():
     """Periodically poll HF for newly uploaded chunks on growing datasets (v1.7+)
     without restarting or resetting epoch progress.
@@ -4351,7 +4368,14 @@ def _activate_pool(pool: dict):
                  f"{round_state['current_round']}: not activating, clients stay waiting")
         return False
     with shard_lock:
-        if not dataset_info["initialized"]: initialize_dataset()
+        _need_init = not dataset_info["initialized"]
+    if _need_init:
+        _init_fn = globals().get("_ensure_dataset_initialized")
+        if callable(_init_fn):
+            _init_fn()
+        else:
+            initialize_dataset()
+    with shard_lock:
         if not dataset_info["initialized"]:
             log.warning(f"⚠️ Pool {pool_id}: dataset chunks unavailable (HF discovery pending); "
                         f"not activating, clients stay waiting")
@@ -5275,6 +5299,8 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
         return False
     if _pool_contains_same_actor(pool, client_key): return False
     hw = client_hardware.get(client_key) or {}
+    if pool.get("target_deltanet_kernel") == "fla" and (hw.get("deltanet_kernel") or "").strip().lower() != "fla":
+        return False
     # The pool's LR schedule was negotiated with its members (_pool_target_lr/_warmup_steps): an
     # older client that can't follow it would train a different schedule than its partner.
     if int(pool.get("target_warmup_steps") or 0) > 0 and not hw.get("supports_target_warmup"):
@@ -9588,6 +9614,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             "message": f"Round {round_state['current_round']} closes in {max(0, int(_left))}s, too "
                        f"short for a task; waiting for the next round"}).encode(),
             media_type="application/json", headers={"X-Status": "wait"})
+    if not dataset_info.get("initialized"):
+        _ensure_dataset_initialized()
     if _is_power_client(client_key):
         with pool_lock:      # atomic: nobody can slip into the pool between creation and solo activation
             pool = _power_solo_start(client_key, _matchmake(client_key, power=True))

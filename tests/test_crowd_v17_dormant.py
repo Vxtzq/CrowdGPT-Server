@@ -8,6 +8,7 @@ import math
 import os
 import struct
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -713,6 +714,161 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         self.assertEqual(parse_bs(hdrs, "v1.7"), (2, 2))
         # Falls back to standard headers if v1.7 headers are absent
         self.assertEqual(parse_bs({"X-Client-Batch-Size": "2", "X-Client-Batch-Size-Declared": "2"}, "v1.7"), (2, 2))
+
+    def test_activate_pool_cold_start_discovers_chunks_outside_shard_lock(self):
+        log = logging.getLogger("test_cold_start_lock")
+        log.addHandler(logging.NullHandler())
+
+        class _TrackingLock:
+            def __init__(self):
+                self.held = False
+            def __enter__(self):
+                self.held = True
+            def __exit__(self, *a):
+                self.held = False
+
+        lock = _TrackingLock()
+        events = []
+        dataset_info = {"initialized": False, "totalChunks": 0, "validChunkIndices": [], "lastChecked": None}
+        data_position = {"currentChunkIdx": 0, "epoch": 0, "permutation": [], "permutationPos": 0, "consumed_through_pos": -1}
+
+        def _fake_hf():
+            events.append(("hf", lock.held))
+            return [0, 1]
+
+        def _fake_local():
+            events.append(("local", lock.held))
+            return None
+
+        ns = {
+            "time": time, "log": log, "random": __import__("random"),
+            "datetime": __import__("datetime").datetime,
+            "timezone": __import__("datetime").timezone,
+            "Optional": Optional, "Tuple": Tuple, "List": List, "Dict": Dict,
+            "shard_lock": lock,
+            "dataset_info": dataset_info,
+            "data_position": data_position,
+            "DATASET_CONFIG": {"totalChunks": 0},
+            "FL_CONFIG": {"SHUFFLE_CHUNKS": False},
+            "MODEL_VERSION": "v1.7",
+            "POOL_BF16": "strict",
+            "MODEL_CONFIG": {"maxSeqLen": 4096},
+            "CROSS_CHECK": {"TARGET_LOCAL_STEPS": 100, "TARGET_BATCH_SIZE": 2, "TARGET_ACCUM_STEPS": 8},
+            "MATCHMAKING": {"POOL_COMPLETE_S": 3600},
+            "round_state": {"current_round": 1},
+            "client_hardware": {"u1": {"vram_gb": 24.0, "bs": 2, "deltanet_kernel": "fla"}},
+            "db": {"tasks": {}},
+            "current_data_shard": {},
+            "PUB": SimpleNamespace(event=lambda *a, **kw: None),
+            "_discover_hf_chunk_indices": _fake_hf,
+            "_discover_local_chunk_indices": _fake_local,
+            "save_dataset_state": lambda: None,
+            "_ensure_permutation": lambda: data_position.update({"permutation": [0, 1], "currentChunkIdx": 0}),
+            "_advance_chunk_pointer": lambda: None,
+            "_cohort_seed": lambda pid: 42,
+            "_pool_target_autocast": lambda pool: "bf16",
+            "_pool_target_optimizer": lambda pool: "adamw8bit",
+            "_pool_target_warmup_steps": lambda pool: 0,
+            "_pool_target_lr": lambda pool: 3e-4,
+            "_pool_target_deltanet_kernel": lambda pool, ac=None: "fla",
+            "_throughput_step_cap": lambda pid, clients, steps, precision=None: (steps, 4000.0, False, ""),
+            "_round_step_cap": lambda pid, clients, steps, precision=None: (steps, ""),
+            "_round_time_left_s": lambda: 3600.0,
+            "_persist_pool_activated": lambda pool: None,
+        }
+        _load(("_reconcile_chunk_indices", "_ensure_dataset_initialized", "_activate_pool"), ns)
+        pool = {"pool_id": "p_cold", "clients": ["u1"], "status": "forming", "deltas": {}}
+        ok = ns["_activate_pool"](pool)
+        self.assertTrue(ok)
+        self.assertTrue(dataset_info["initialized"])
+        self.assertEqual(pool["status"], "training")
+        self.assertEqual(events, [("hf", False), ("local", False)])
+        self.assertFalse(lock.held)
+
+    def test_v17_fla_release_allows_rejoin_as_torch_without_removing_peer(self):
+        import threading
+        log = logging.getLogger("test_fla_release")
+        log.addHandler(logging.NullHandler())
+
+        pools = {
+            "p_fla": {
+                "pool_id": "p_fla",
+                "clients": ["user:a", "user:b"],
+                "hardware_sig": ("ROCM", 32, "bf16", "adamw8bit", "rdna4", "r9700", "gfx1201", True, False, "fla"),
+                "status": "training",
+                "round": 1,
+                "task_id": "round_1_p_fla",
+                "activated_at": time.time(),
+                "target_autocast": "bf16",
+                "target_optimizer": "adamw8bit",
+                "target_deltanet_kernel": "fla",
+                "target_steps": 64,
+                "base_step": 10,
+                "deltas": {},
+                "rescue": {"open": True, "deadline": time.time() + 1800},
+            }
+        }
+        client_pool_map = {"user:a": "p_fla", "user:b": "p_fla"}
+        client_hardware = {
+            "user:a": {"backend": "ROCM", "autocast": "bf16", "optim": "adamw8bit",
+                       "optim_can_fp32": True, "optim_can_8bit": True,
+                       "gpu": "Radeon AI PRO R9700", "compute_cap": "gfx1201",
+                       "vram_gb": 32.0, "bs": 2, "deltanet_kernel": "torch", "engram": True, "compiled": False},
+            "user:b": {"backend": "ROCM", "autocast": "bf16", "optim": "adamw8bit",
+                       "optim_can_fp32": True, "optim_can_8bit": True,
+                       "gpu": "Radeon AI PRO R9700", "compute_cap": "gfx1201",
+                       "vram_gb": 32.0, "bs": 2, "deltanet_kernel": "fla", "engram": True, "compiled": False},
+            "user:c": {"backend": "ROCM", "autocast": "bf16", "optim": "adamw8bit",
+                       "optim_can_fp32": True, "optim_can_8bit": True,
+                       "gpu": "Radeon AI PRO R9700", "compute_cap": "gfx1201",
+                       "vram_gb": 32.0, "bs": 2, "deltanet_kernel": "torch", "engram": True, "compiled": False},
+        }
+        ns = {
+            "time": time, "log": log,
+            "Optional": Optional, "Tuple": Tuple, "List": List, "Dict": Dict,
+            "MODEL_VERSION": "v1.7",
+            "POOL_BF16": "strict",
+            "MODEL_CONFIG": {"maxSeqLen": 4096},
+            "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2},
+            "MATCHMAKING": {"RESCUE_DL_MARGIN_S": 300},
+            "CROWDGPT_MAX_STALE_STEPS": 10,
+            "LEGACY_CLIENT_LR": 1e-4,
+            "global_step": 10,
+            "pool_lock": threading.RLock(),
+            "pools": pools,
+            "client_pool_map": client_pool_map,
+            "client_hardware": client_hardware,
+            "round_state": {"current_round": 1},
+            "db": {"tasks": {"round_1_p_fla": {"poolId": "p_fla", "round": 1}}},
+            "ORCH": None,
+            "_note_pool_end": lambda *a, **kw: None,
+            "_persist_pool_removed": lambda *a, **kw: None,
+            "_after_member_left": lambda pool, why, now: False,
+            "_client_opt_caps": lambda ck: (True, True),
+            "_norm_opt": lambda s: s,
+            "_pool_contains_same_actor": lambda pool, ck: False,
+            "_measured_tok_s": lambda hw, ac=None: 4000.0,
+        }
+        _load(("_pools_compatible", "_release_task", "_rescue_seat_fits"), ns)
+
+        # 1. user:a releases the incompatible fla task after CohortKernelAbort
+        status, to_complete = ns["_release_task"]("round_1_p_fla", "user:a", time.time())
+        self.assertEqual(status, "released")
+        self.assertIsNone(to_complete)
+        # user:a is detached; peer user:b stays intact in p_fla
+        self.assertNotIn("user:a", client_pool_map)
+        self.assertEqual(client_pool_map.get("user:b"), "p_fla")
+        self.assertEqual(pools["p_fla"]["clients"], ["user:b"])
+        self.assertIn("user:a", pools["p_fla"]["left"])
+
+        # 2. Neither user:a (left) nor another torch peer (user:c) may rescue-rejoin the fla pool
+        torch_sig = ("ROCM", 32, "bf16", "adamw8bit", "rdna4", "r9700", "gfx1201", True, False, "torch")
+        self.assertFalse(ns["_rescue_seat_fits"](pools["p_fla"], "user:a", torch_sig, time.time()))
+        self.assertFalse(ns["_rescue_seat_fits"](pools["p_fla"], "user:c", torch_sig, time.time()))
+        # A fla peer (user:d) CAN rescue it
+        client_hardware["user:d"] = dict(client_hardware["user:b"])
+        fla_sig = ("ROCM", 32, "bf16", "adamw8bit", "rdna4", "r9700", "gfx1201", True, False, "fla")
+        self.assertTrue(ns["_rescue_seat_fits"](pools["p_fla"], "user:d", fla_sig, time.time()))
 
 
 if __name__ == "__main__":
