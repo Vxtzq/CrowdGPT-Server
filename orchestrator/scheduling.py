@@ -106,6 +106,7 @@ class SchedulingService:
                       target_steps: Optional[int] = None,
                       target_lr: Optional[float] = None,
                       target_warmup_steps: Optional[int] = None,
+                      target_deltanet_kernel: Optional[str] = None,
                       base_step: Optional[int] = None) -> None:
         now = time.time()
         with self.store.transaction() as conn:
@@ -113,10 +114,10 @@ class SchedulingService:
                 "UPDATE pools SET status='training', activated_at=?, last_activity=?, "
                 "chunk_idx=?, task_id=?, target_seed=?, target_autocast=?, "
                 "target_optimizer=?, target_steps=?, target_lr=?, target_warmup_steps=?, "
-                "base_step=?, updated_at=? WHERE pool_id=?",
+                "target_deltanet_kernel=?, base_step=?, updated_at=? WHERE pool_id=?",
                 (now, now, chunk_idx, task_id, target_seed, target_autocast,
-                 target_optimizer, target_steps, target_lr, target_warmup_steps, base_step, now,
-                 pool_id),
+                 target_optimizer, target_steps, target_lr, target_warmup_steps,
+                 target_deltanet_kernel, base_step, now, pool_id),
             )
 
     def set_pool_weight_step(self, pool_id: str, weight_step: int) -> None:
@@ -213,6 +214,7 @@ class SchedulingService:
             target_optimizer=row["target_optimizer"], target_steps=row["target_steps"],
             target_lr=row["target_lr"],
             target_warmup_steps=row["target_warmup_steps"],
+            target_deltanet_kernel=row["target_deltanet_kernel"],
             base_step=row["base_step"], weight_step=row["weight_step"],
             power=bool(row["power"]),
             deltas={s["client_key"]: s["delta_path"] for s in submissions},

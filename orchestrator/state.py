@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS pools (
     target_steps INTEGER,
     target_lr REAL,
     target_warmup_steps INTEGER,
+    target_deltanet_kernel TEXT,
     base_step INTEGER,
     weight_step INTEGER,
     power INTEGER NOT NULL DEFAULT 0,
@@ -217,6 +218,7 @@ class StateStore:
         """Add columns introduced after the first deployment."""
         wanted = {
             "pools": {"target_lr": "REAL", "target_warmup_steps": "INTEGER",
+                      "target_deltanet_kernel": "TEXT",
                       "base_step": "INTEGER", "weight_step": "INTEGER"},
             "tickets": {"base_weights": "TEXT", "signature": "TEXT", "public_key": "TEXT"},
             "uploads": {"result": "TEXT"},
