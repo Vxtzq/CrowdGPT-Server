@@ -8,6 +8,8 @@ A client calls `GET /fl/task` and joins a pool of two (`CROWDGPT_POOL_SIZE`) wit
 
 The model and the client are described in the [client repository](https://github.com/Vxtzq/CrowdGPT). The server side is explained on [Inside the server](https://crowdgpt.net/docs/inside-the-server/) and [Merging](https://crowdgpt.net/docs/merging/).
 
+To compare a published v1.6 model with its exponential moving average on the same text, see the [offline CPU evaluation guide](docs/PAIRED_EMA_EVAL.md).
+
 ## Requirements
 
 - Python 3.11 or 3.12 (the Docker image uses `python:3.12-slim`).
