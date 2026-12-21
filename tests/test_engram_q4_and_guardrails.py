@@ -347,6 +347,7 @@ class StreamingEngramSubmitTests(unittest.TestCase):
             "FL_CONFIG": {"DELTA_NORM_ABSOLUTE_MAX": 1e6},
             "LORA_CONFIG": {"FULL_RANK": dim},
             "CLIENT_CODEC": "off",
+            "USE_SPK3": False,
             "CLIENT_SPARSE_FRAC": 0.03125,
             "DENSE_DELTA_POLICY": "deprecated",
             "CLIENT_ENGRAM_CODEC": "q4",
