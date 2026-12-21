@@ -589,6 +589,36 @@ class UploadToAggregationTest(unittest.TestCase):
             f.write(gzip.compress(raw) if compress else raw)
         return server.process_compressed_payload(path, "127.0.0.1", CLIENT_KEY, _Req(), None)
 
+    def test_spk3_requires_capability_and_preserves_a_small_gate(self):
+        from unittest.mock import patch
+        import spk3
+
+        # A single 4096-element matrix chunk with one protected scalar in its middle.
+        layout = struct.pack("<II", 2000, 1)
+        chunk = np.arange(256, dtype="<u2").tobytes() + bytes(64) + struct.pack("<4e", .01, 0, 0, 0)
+        matrix = struct.pack("<4sIIIII", b"SPK2", 4096, 1, 4096, 256, 256) + chunk
+        with patch.multiple(spk3, MODEL=4097, COMPACT=4096, CONTROLS=1, SPAN_BYTES=8,
+                            PREFIX=20, LAYOUT=hashlib.sha256(layout).hexdigest()), patch.multiple(
+                server, USE_SPK3=True, MODEL_SIZE=4097, CLIENT_CODEC="sparse"):
+            with self.assertRaises(server.HTTPException) as exc:
+                server.get_task(_ReqSparse())
+            self.assertEqual(exc.exception.status_code, 426)
+            gate = np.array([1.25e-8], dtype="<f4")
+            raw = spk3.pack([(2000, 1)], [gate], matrix)
+            meta = dict(deltaCodec="sparse", baseCodec="sparse", baseBytes=len(raw),
+                        baseCount=257, controlCodec=spk3.TAG)
+            for block, overrides in [(raw, {"controlCodec": None}), (spk3.clip(raw, .5), {}),
+                                     (matrix, {"baseBytes": len(matrix)})]:
+                with self.assertRaises(server.HTTPException) as exc:
+                    self._submit_raw({**meta, **overrides}, block)
+                self.assertEqual(exc.exception.status_code, 400)
+            self._submit_raw(meta, raw)
+            df = server.open_delta(server.pools["p1"]["deltas"][CLIENT_KEY], 4097)
+            self.assertEqual(df.base_bytes, spk3.block_bytes())
+            from krum_stream import load_sparse_vec
+            indices, values = load_sparse_vec(df)
+            self.assertEqual(values[indices == 2000].item(), gate.item())
+
     def test_sparse_upload_is_stored_sparse(self):
         """The SPK1 block is kept, not expanded: that is the whole disk win.
 

@@ -1,5 +1,29 @@
 # Sparse deltas end to end
 
+## Optional v1.7 control updates (SPK3)
+
+Use the paired client and server on a test coordinator first. Set
+`CROWDGPT_MODEL_VERSION=v1.7` and `CROWDGPT_V17_SPK3=1` on the coordinator
+and keep the stock 1/16 sparse fraction. On clients use the default SK2 writer
+and leave `CROWDGPT_DELTA_CODEC` unset. Deploy clients first. Drain outstanding
+tasks before enabling or disabling SPK3, since in-flight submissions must
+match the active format. v1.6 ignores the flag.
+
+The client advertises `X-Client-SPK3: v17-fp32-1`. The coordinator requires
+this capability before assigning work and selects it in `crossCheck.controlCodec`.
+The client echoes the tag as `controlCodec` in the upload. A coordinator
+with SPK3 disabled never requests this format.
+
+Each protected block contains the magic `SPK3`, an FP32 scale initially set
+to one, 124 pairs of uint32 offsets and lengths, 151,441 FP32 deltas and an
+ordinary SPK2 block for the other 660,897,792 coordinates. All fields are
+little-endian. The server verifies the layout against the pinned model and
+restores original indices for cross-checks and aggregation. Only the server
+can apply clipping through the scale. The separate Engram table is unchanged.
+The base block grows from 94,251,185 to 94,836,356 bytes before compression.
+
+## Original sparse protocol
+
 A dense bf16 delta for this model is `657,787,392 × 2 = 1.26 GB`, and the coordinator used to
 write it **twice** per submission: once as a dense temp expansion of the incoming `SPK1` block,
 then again as the stored delta. At 100 clients that is **367 GB of in-flight disk per round**
