@@ -12,6 +12,7 @@ from unittest import mock
 try:  # the CI job is standard-library only
     import torch  # noqa: F401
     from crowdgpt_server import server
+    from crowdgpt_server.accounts import session_key
     from fastapi import HTTPException
     from starlette.requests import Request
 except ImportError as _missing:  # pragma: no cover
@@ -77,7 +78,7 @@ class DirectSubmitAdmission(unittest.TestCase):
     def test_devices_of_one_account_share_the_same_allowance(self):
         token = "tok-" + "a" * 40
         uid = "3f2b8c1e-9a4d-4e7b-8f10-2c6d5e4a1b90"
-        with mock.patch.dict(server.users_db["tokens"], {server._session_key(token): uid}):
+        with mock.patch.dict(server.USERS.db["tokens"], {session_key(token): uid}):
             server._DIRECT_UPLOADS[uid] = server.HARDEN["DIRECT_UPLOADS_PER_SENDER"]
             body = _Body()
             with self.assertRaises(HTTPException) as cm:

@@ -13,7 +13,8 @@ from unittest import mock
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from crowdgpt_server import server
+from crowdgpt_server import accounts, server
+from crowdgpt_server.accounts import UserStore
 from crowdgpt_server.password_recovery import RESET_PATH, ResetMailer, mailbox
 
 EMAIL = "Alice@example.test"
@@ -27,7 +28,7 @@ class PasswordRecoveryTests(unittest.TestCase):
         self.mailer = mock.Mock(spec=ResetMailer)
         self.mail_worker = ThreadPoolExecutor(max_workers=1)
         self.enterContext(mock.patch.multiple(
-            server, USERS_DB_FILE=path, users_db={"users": {}, "tokens": {}},
+            server, USERS=UserStore(path),
             banned_users={}, _register_attempts={}, _login_attempts={},
             _reset_requests={}, _reset_attempts={}, _reset_mailer=self.mailer,
             _reset_mail_executor=self.mail_worker, _reset_mail_slots=threading.BoundedSemaphore(4),
@@ -70,7 +71,7 @@ class PasswordRecoveryTests(unittest.TestCase):
         self.mailer.send.assert_called_once()
         recipient, token = self.mailer.send.call_args.args
         self.assertEqual(recipient.addr_spec, EMAIL)
-        on_disk = server.USERS_DB_FILE.read_text(encoding="utf-8")
+        on_disk = server.USERS.path.read_text(encoding="utf-8")
         self.assertNotIn(token, on_disk)
         self.assertEqual(json.loads(on_disk)["users"][self.uid]["password_reset"]["digest"],
                          hashlib.sha256(token.encode("ascii")).hexdigest())
@@ -97,15 +98,15 @@ class PasswordRecoveryTests(unittest.TestCase):
         other = self.client.post("/auth/register", json={
             "username": "Bob", "email": "bob@example.test", "password": OLD_PASSWORD,
         }).json()["token"]
-        server.users_db["users"][self.uid]["stats"]["totalTokens"] = 123
+        server.USERS.db["users"][self.uid]["stats"]["totalTokens"] = 123
         token = self.reset_token()
-        server.load_users_db()
+        server.USERS.load()
         page = self.client.get(RESET_PATH)
         self.assertEqual(page.status_code, 200)
         self.assertEqual(page.headers["cache-control"], "no-store")
         self.assertEqual(page.headers["referrer-policy"], "no-referrer")
         self.assertEqual(self.confirm(token).status_code, 200)
-        server.load_users_db()
+        server.USERS.load()
         self.assertEqual(self.confirm(token).status_code, 400)
         self.assertEqual(self.me(self.session).status_code, 401)
         self.assertEqual(self.me(second_session).status_code, 401)
@@ -117,7 +118,7 @@ class PasswordRecoveryTests(unittest.TestCase):
 
     def test_expired_link_is_rejected_and_can_be_replaced(self):
         token = self.reset_token()
-        server.users_db["users"][self.uid]["password_reset"]["expires_at"] = 0
+        server.USERS.db["users"][self.uid]["password_reset"]["expires_at"] = 0
         self.assertEqual(self.confirm(token).status_code, 400)
         fresh = self.reset_token()
         self.assertNotEqual(fresh, token)
@@ -135,13 +136,13 @@ class PasswordRecoveryTests(unittest.TestCase):
         with self.assertLogs(server.log, logging.WARNING) as logs:
             self.assertEqual(self.request_reset().status_code, 202)
         self.assertNotIn(EMAIL, "\n".join(logs.output))
-        self.assertNotIn("password_reset", server.users_db["users"][self.uid])
+        self.assertNotIn("password_reset", server.USERS.db["users"][self.uid])
         self.mailer.send.side_effect = None
         self.assertEqual(self.confirm(self.reset_token()).status_code, 200)
 
     def test_failed_save_preserves_password_sessions_and_reset_link(self):
         token = self.reset_token()
-        with mock.patch.object(server, "_write_json_atomic", side_effect=OSError):
+        with mock.patch.object(accounts, "write_json_atomic", side_effect=OSError):
             self.assertEqual(self.confirm(token).status_code, 503)
         self.assertEqual(self.me(self.session).status_code, 200)
         self.assertEqual(self.login(OLD_PASSWORD).status_code, 200)
@@ -170,7 +171,7 @@ class PasswordRecoveryTests(unittest.TestCase):
                 with self.assertRaises(HTTPException) as raised:
                     login.result(timeout=5)
                 self.assertEqual(raised.exception.status_code, 401)
-        self.assertEqual(server.users_db["tokens"], {})
+        self.assertEqual(server.USERS.db["tokens"], {})
 
     def test_rate_and_payload_limits(self):
         self.assertEqual(self.client.post("/auth/forgot-password", json=[]).status_code, 400)

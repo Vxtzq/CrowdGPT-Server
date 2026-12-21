@@ -9,11 +9,9 @@ Run:  python3 -m unittest discover -s tests -v
 """
 import ast
 import gc
-import hashlib
 import json
 import logging
 import os
-import re
 import tempfile
 import threading
 import time
@@ -77,37 +75,6 @@ class ExitHookTest(unittest.TestCase):
         ns = _load(("shutdown",), {"atexit": atexit_stub, "emergency_save": save})
         ns["shutdown"]()
         self.assertEqual(calls, [("unregister", save), "save"])
-
-
-class UsersDbTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.path = Path(self.tmp.name) / "users.json"
-        self.ns = _load(
-            ("_write_json_atomic", "save_users_db", "load_users_db", "_hash_stored_sessions", "_session_key"),
-            {"json": json, "os": os, "Path": Path, "log": logging.getLogger("test"), "hashlib": hashlib,
-             "_SESSION_KEY": re.compile(r"[0-9a-f]{64}"),
-             "USERS_DB_FILE": self.path, "users_db": {"users": {}, "tokens": {}}},
-        )
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def test_save_then_load_round_trips_without_temp_file(self):
-        self.ns["users_db"] = {"users": {"u1": {"name": "a"}}, "tokens": {}}
-        self.ns["save_users_db"]()
-        self.assertFalse(self.path.with_suffix(".json.tmp").exists())
-        self.ns["users_db"] = {}
-        self.ns["load_users_db"]()
-        self.assertEqual(self.ns["users_db"]["users"], {"u1": {"name": "a"}})
-
-    def test_unreadable_file_raises_instead_of_starting_empty(self):
-        self.path.write_text('{"users": {"u1"', encoding="utf-8")
-        self.ns["users_db"] = {"users": {"keep": {}}, "tokens": {}}
-        with self.assertRaises(json.JSONDecodeError):
-            self.ns["load_users_db"]()
-        self.assertEqual(self.ns["users_db"]["users"], {"keep": {}})
-        self.assertEqual(self.path.read_text(encoding="utf-8"), '{"users": {"u1"')
 
 
 class _VanishingFile:

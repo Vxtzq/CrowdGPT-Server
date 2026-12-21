@@ -4,12 +4,15 @@ New passwords need 8 characters and are hashed with 600k PBKDF2 rounds; older ac
 to the new count the next time they sign in. A suspended account is only reported as such to
 someone who knows its password, and an unknown name costs the same hash as a known one.
 """
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 try:  # the CI job is standard-library only
     import torch  # noqa: F401
     from crowdgpt_server import server
+    from crowdgpt_server.accounts import UserStore
     from fastapi import HTTPException
 except ImportError as _missing:  # pragma: no cover
     raise unittest.SkipTest(f"needs torch and server: {_missing}")
@@ -17,9 +20,8 @@ except ImportError as _missing:  # pragma: no cover
 
 class LoginChecks(unittest.TestCase):
     def setUp(self):
-        self.db = {"users": {}, "tokens": {}}
-        for p in (mock.patch.object(server, "users_db", self.db),
-                  mock.patch.object(server, "save_users_db", lambda: None),
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        for p in (mock.patch.object(server, "USERS", UserStore(Path(tmp.name) / "users.json")),
                   mock.patch.object(server, "banned_users", {}),
                   mock.patch.object(server, "banned_client_keys", {})):
             p.start(); self.addCleanup(p.stop)
@@ -42,14 +44,14 @@ class LoginChecks(unittest.TestCase):
 
     def test_new_accounts_use_the_current_hash_cost(self):
         uid = self._register()["uuid"]
-        user = server.users_db["users"][uid]
+        user = server.USERS.db["users"][uid]
         self.assertEqual(user["pbkdf2_iterations"], server.PBKDF2_ITERATIONS)
         self.assertEqual(server.PBKDF2_ITERATIONS, 600_000)
         self.assertEqual(user["password_hash"], server.hash_password("correct horse", user["salt"], 600_000))
 
     def test_an_older_account_is_upgraded_when_it_signs_in(self):
         uid = self._register()["uuid"]
-        user = server.users_db["users"][uid]
+        user = server.USERS.db["users"][uid]
         user["password_hash"] = server.hash_password("correct horse", user["salt"], 100_000)
         del user["pbkdf2_iterations"]                                   # what an older server wrote
         self.assertTrue(self._login()["token"])
@@ -59,7 +61,7 @@ class LoginChecks(unittest.TestCase):
 
     def test_a_wrong_password_on_an_older_account_changes_nothing(self):
         uid = self._register()["uuid"]
-        user = server.users_db["users"][uid]
+        user = server.USERS.db["users"][uid]
         old = server.hash_password("correct horse", user["salt"], 100_000)
         user["password_hash"] = old; del user["pbkdf2_iterations"]
         self.assertEqual(self._rejects(self._login, "tester_one", "wrong").status_code, 401)
