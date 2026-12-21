@@ -23,6 +23,7 @@ from crowdgpt_server.auth.store import (
 
 log = logging.getLogger(__name__)
 
+# TODO: Should be replaced with a more comprehensive dictionary
 BAD_WORDS = ["fuck", "shit", "ass", "bitch", "dick", "cock", "pussy", "cunt", "bastard", "damn", "piss", "crap", "twat",
     "nigger", "nigga", "faggot", "fag", "retard", "tranny", "whore", "slut", "rape", "pedo", "nazi", "hitler",
     "porn", "xxx", "hentai", "admin", "administrator", "root", "system", "moderator", "mod", "staff", "official"]
