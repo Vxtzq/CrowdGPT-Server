@@ -4026,6 +4026,11 @@ def _force_fp32_arch(gpu_name: str) -> bool:
     a = _gpu_arch_class(gpu_name)
     return a in ("pascal", "turing", "volta", "hopper", "blackwell_dc", "unknown")
 
+def _backend_forces_fp32(backend: str) -> bool:
+    """Backends whose pools always train in fp32 regardless of what the client asks for.
+    WebGPU has no bf16 type; DirectML already forced fp32 via its display-only card name."""
+    return (backend or "").strip().upper() in ("DIRECTML", "WEBGPU")
+
 # ============ MATCHMAKING (STRICT, FP32-FIRST, v2.3) ============
 def _hw_signature(client_key: str) -> tuple:
     hw = client_hardware.get(client_key) or {}
@@ -9587,9 +9592,15 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "last_seen": time.time(),
     }
     hw = client_hardware[client_key]
-    # ── Force fp32 for legacy/divergent archs ──
+    # ── Force fp32 for legacy/divergent archs and WebGPU ──
     # DirectML always (its reported name is display-only and must not un-force fp32; see _hw_signature).
-    if (hw.get("backend") or "").upper() == "DIRECTML" or _force_fp32_arch(hw.get("gpu") or ""):
+    # WebGPU has no bf16 type in WGSL, so browser pools are always fp32 and AdamW fp32.
+    _backend = (hw.get("backend") or "").upper()
+    if _backend == "WEBGPU":
+        hw["optim"] = "adamw_fp32"
+        hw["optim_can_fp32"] = True
+        hw["optim_can_8bit"] = False
+    if _backend_forces_fp32(_backend) or _force_fp32_arch(hw.get("gpu") or ""):
         native_ac = hw["autocast"]
         hw["autocast"] = "fp32"
         # Only when it actually changes something: a client that is already fp32 (MPS, CPU, a
