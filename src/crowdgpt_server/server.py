@@ -149,7 +149,6 @@ from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, HTM
 import anyio
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
-import ipaddress
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -194,6 +193,8 @@ from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_
                         check_round_paradigms, gate_state, select_by_objective,
                         summarise, verdict_by_replay)
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
+from crowdgpt_server.bans import banned_client_keys, banned_users, expire as expire_bans, is_client_banned, is_user_banned
+from crowdgpt_server.client_ip import TRUSTED_PROXY_NETS, get_client_ip, peer_in_trusted
 from crowdgpt_server.accounts import (
     PASSWORD_MIN_LEN, LEGACY_PBKDF2_ITERATIONS, PBKDF2_ITERATIONS, UserStore, generate_token, hash_password,
     session_key, write_json_atomic)
@@ -1808,8 +1809,6 @@ active_clients: Dict[str, float] = {}
 blacklisted_subnets: Dict[str, float] = {}
 byzantine_flag_counts: Dict[str, int] = {}
 client_hardware: Dict[str, dict] = {}
-banned_users: Dict[str, dict] = {}
-banned_client_keys: Dict[str, float] = {}
 
 global_weights: Optional[torch.Tensor] = None
 global_engram_weights: Optional[torch.Tensor] = None
@@ -2255,19 +2254,9 @@ STALE_DAMP_HALF_STEPS = _env_float("CROWDGPT_STALE_DAMP_HALF_STEPS", 32.0)
 FL_CONFIG["MAX_DELTA_APPLY_NORM"] = _env_float("CROWDGPT_MAX_DELTA_APPLY_NORM",
                                                FL_CONFIG["MAX_DELTA_APPLY_NORM"])
 FL_CONFIG["SERVER_LR"] = _env_float("CROWDGPT_SERVER_LR", FL_CONFIG["SERVER_LR"])
-def _parse_cidrs(raw):
-    nets = []
-    for part in (raw or "").split(","):
-        part = part.strip()
-        if not part: continue
-        try: nets.append(ipaddress.ip_network(part, strict=False))
-        except Exception: pass
-    return nets
-
 HARDEN = {
     "MIN_TRAIN_TIME_S": _env_int("CROWDGPT_MIN_TRAIN_TIME_S", 900),
     "MIN_SUBMIT_INTERVAL_S": _env_int("CROWDGPT_MIN_SUBMIT_INTERVAL_S", 0),
-    "TRUSTED_PROXY_NETS": _parse_cidrs(os.getenv("CROWDGPT_TRUSTED_PROXIES", "")),
     "MAX_SUBMISSIONS_PER_CLIENT_ROUND": _env_int("CROWDGPT_MAX_SUBMISSIONS_PER_CLIENT_ROUND", 0),
     "MAX_SUBMISSIONS_PER_SUBNET_ROUND": _env_int("CROWDGPT_MAX_SUBMISSIONS_PER_SUBNET_ROUND", 500),
     "MAX_LOCAL_STEPS": _env_int("CROWDGPT_MAX_LOCAL_STEPS", 200_000),
@@ -2845,19 +2834,6 @@ def contains_bad_word(text: str) -> bool:
         if word in lower or word in normalized: return True
     return any(c in text for c in ['\n', '\r', '\t'])
 
-def _is_user_banned(user_uuid: str) -> bool:
-    b = banned_users.get(user_uuid)
-    if not b: return False
-    exp = b.get("until", 0)
-    if exp and time.time() > exp:
-        banned_users.pop(user_uuid, None); return False
-    return True
-def _is_client_banned(client_key: str) -> bool:
-    if client_key not in banned_client_keys: return False
-    exp = banned_client_keys[client_key]
-    if exp and time.time() > exp:
-        banned_client_keys.pop(client_key, None); return False
-    return True
 
 def _session_token(request: Request) -> str:
     auth_header = request.headers.get("authorization") or ""
@@ -2869,7 +2845,7 @@ def get_current_user(request: Request) -> Optional[dict]:
     with USERS.lock:
         user_uuid = USERS.session_owner(token)
         if not user_uuid: return None
-        if _is_user_banned(user_uuid): return None
+        if is_user_banned(user_uuid): return None
         return USERS.db["users"].get(user_uuid)
 
 def compute_trust_score(stats: dict) -> float:
@@ -3055,12 +3031,6 @@ def _pool_target_lr(pool: dict) -> float:
     return configured
 
 # ============ CLIENT IDENTITY ============
-def _peer_in_trusted(request: Request) -> bool:
-    peer = request.client.host if request.client else ""
-    try: a = ipaddress.ip_address(peer)
-    except Exception: return False
-    return any(a in n for n in HARDEN["TRUSTED_PROXY_NETS"])
-
 # ════════════════════════════════════════════════════════════════════
 # DROP-IN: country detection from Cloudflare CF-IPCountry
 # ════════════════════════════════════════════════════════════════════
@@ -3196,7 +3166,7 @@ def get_client_country(request: Request) -> Optional[str]:
     if raw:
         cc = raw.strip().upper()
         if len(cc) == 2 and cc != "XX":
-            if _peer_in_trusted(request):
+            if peer_in_trusted(request):
                 return cc
     return _lookup_country_by_ip(get_client_ip(request))
 
@@ -3253,20 +3223,6 @@ def stamp_client_country(request: Request) -> Optional[str]:
     except Exception:
         return None
 
-def get_client_ip(request: Request) -> str:
-    # Forwarding headers are only believed from a trusted proxy; anyone else could forge them.
-    nets = HARDEN["TRUSTED_PROXY_NETS"]
-    if _peer_in_trusted(request):
-        cf = request.headers.get("cf-connecting-ip")
-        if cf: return cf.strip()
-        fwd = request.headers.get("x-forwarded-for")
-        if fwd:
-            for hop in reversed([h.strip() for h in fwd.split(",") if h.strip()]):
-                try:
-                    if not any(ipaddress.ip_address(hop) in n for n in nets): return hop
-                except Exception: continue
-    return request.client.host if request.client else "unknown"
-
 # ============ v2.4: MULTI-DEVICE ============
 # A single account can run training on multiple devices. Each device sends a
 # stable X-Client-Device header (persisted client-side as device_id.json). The
@@ -3306,9 +3262,9 @@ def get_client_key(request: Request) -> str:
 
 def _banned_reason(request: Request) -> Optional[str]:
     ck = get_client_key(request)
-    if _is_client_banned(ck): return f"client banned ({ck})"
+    if is_client_banned(ck): return f"client banned ({ck})"
     uid = _user_id_from_key(ck)
-    if uid and _is_user_banned(uid): return f"account suspended ({uid})"
+    if uid and is_user_banned(uid): return f"account suspended ({uid})"
     if is_blacklisted(get_client_ip(request)): return "subnet temporarily blacklisted"
     return None
 
@@ -6789,10 +6745,7 @@ def _cleanup_tick():
         if now - client_last_submit[k] > 24 * 3600: del client_last_submit[k]
     for sn in list(blacklisted_subnets.keys()):
         if now > blacklisted_subnets[sn]: del blacklisted_subnets[sn]
-    for k in list(banned_client_keys.keys()):
-        if banned_client_keys[k] and banned_client_keys[k] < now: del banned_client_keys[k]
-    for k, ban in list(banned_users.items()):
-        if ban.get("until") and ban["until"] < now: banned_users.pop(k, None)
+    expire_bans(now)
     task_timeout_ms = 72 * 60 * 60 * 1000
     expired_tasks = [tid for tid, meta in list(db["tasks"].items()) if now_ms - meta.get("createdAt", now_ms) > task_timeout_ms]
     _tbt = globals().get("tickets_by_task")
@@ -7723,12 +7676,12 @@ def _stream_f32_file(path, n_params: int, fmt: str, piece: int = 10_000_000):
 def _log_hardening_summary():
     log.info("🛡️ Hardening: proxies=%s | quota client/subnet=%s/%s | krum f=%s ram=%dMB | "
              "slots=%s | loss=%s | cross-check=%s" % (
-        [str(n) for n in HARDEN["TRUSTED_PROXY_NETS"]] or "NONE (headers ignored)",
+        [str(n) for n in TRUSTED_PROXY_NETS] or "NONE (headers ignored)",
         HARDEN["MAX_SUBMISSIONS_PER_CLIENT_ROUND"], HARDEN["MAX_SUBMISSIONS_PER_SUBNET_ROUND"],
         HARDEN["KRUM_F"], HARDEN["KRUM_RAM_BYTES"] // (1024 * 1024),
         HARDEN["MAX_CONCURRENT_UPLOADS"], HARDEN["LOSS_CHECK_MODE"],
         "ON" if CROSS_CHECK["ENABLED"] else "OFF"))
-    if not HARDEN["TRUSTED_PROXY_NETS"]: log.warning("⚠️ CROWDGPT_TRUSTED_PROXIES is empty: forwarding headers are ignored and every client is identified by its socket address.")
+    if not TRUSTED_PROXY_NETS: log.warning("⚠️ CROWDGPT_TRUSTED_PROXIES is empty: forwarding headers are ignored and every client is identified by its socket address.")
 def _log_cross_check_summary():
     if not CROSS_CHECK["ENABLED"]: log.info(f"🔍 Cross-check: DISABLED"); return
     log.info(f"🔍 Cross-check: ENABLED — pool={MATCHMAKING['POOL_SIZE']} (MANDATORY)")
@@ -9286,8 +9239,8 @@ def admin_geo_debug(request: Request, secret: str = ""):
         "backend": _GEOIP_BACKEND or "disabled",
         "self": {
             "peer_ip":          peer,
-            "is_trusted":       _peer_in_trusted(request),
-            "trusted_nets":     [str(n) for n in HARDEN["TRUSTED_PROXY_NETS"]],
+            "is_trusted":       peer_in_trusted(request),
+            "trusted_nets":     [str(n) for n in TRUSTED_PROXY_NETS],
             "cf_ipcountry":     request.headers.get("cf-ipcountry"),
             "cf_connecting":    request.headers.get("cf-connecting-ip"),
             "resolved_ip":      get_client_ip(request),
@@ -10207,7 +10160,7 @@ def _register_user(data: dict):
     with USERS.lock:
         for u in USERS.db["users"].values():
             if u["username_lower"] == username.lower():
-                if _is_user_banned(u["uuid"]): raise HTTPException(403, "Username belongs to a suspended account")
+                if is_user_banned(u["uuid"]): raise HTTPException(403, "Username belongs to a suspended account")
                 raise HTTPException(400, "Username taken")
             if u.get("email", "").lower() == email.lower(): raise HTTPException(400, "Email registered")
         user_uuid = str(uuid.uuid4()); token = generate_token()
@@ -10254,7 +10207,7 @@ def _login_user(data: dict):
         if not user or (user["salt"], user["password_hash"]) != (salt, password_hash):
             raise HTTPException(401, "Invalid credentials")
         # Checked after the password, so only the owner learns the account is suspended.
-        if _is_user_banned(user_uuid): raise HTTPException(403, "Account suspended")
+        if is_user_banned(user_uuid): raise HTTPException(403, "Account suspended")
         if upgraded:
             user["password_hash"], user["pbkdf2_iterations"] = upgraded, PBKDF2_ITERATIONS
         token = generate_token(); USERS.add_session(token, user_uuid); USERS.save()
@@ -10282,7 +10235,7 @@ def _deliver_reset_link(mailer, email):
         if len(matches) != 1:
             return
         uid, user = matches[0]
-        if _is_user_banned(uid) or _live_reset(user):
+        if is_user_banned(uid) or _live_reset(user):
             return
         recipient = mailbox(user.get("email"))
         if recipient is None:
@@ -10365,7 +10318,7 @@ def _confirm_password_reset(token, password):
         uid = next((uid for uid, user in USERS.db["users"].items()
                     if (reset := user.get("password_reset")) and reset["expires_at"] > now
                     and secrets.compare_digest(reset["digest"], digest)), None)
-        if uid is None or _is_user_banned(uid):
+        if uid is None or is_user_banned(uid):
             raise HTTPException(400, "Invalid or expired reset link")
     salt = secrets.token_hex(16)
     try:
@@ -10375,7 +10328,7 @@ def _confirm_password_reset(token, password):
     with USERS.lock:
         user = USERS.db["users"].get(uid)
         reset = _live_reset(user) if user else None
-        if not reset or not secrets.compare_digest(reset["digest"], digest) or _is_user_banned(uid):
+        if not reset or not secrets.compare_digest(reset["digest"], digest) or is_user_banned(uid):
             raise HTTPException(400, "Invalid or expired reset link")
         updated = {**user, "salt": salt, "password_hash": password_hash, "pbkdf2_iterations": PBKDF2_ITERATIONS}
         del updated["password_reset"]
@@ -10781,7 +10734,7 @@ def admin_password_reset(request: Request = None, secret: str = "", email: str =
         if not matches: raise HTTPException(404, "Account not found")
         if len(matches) > 1: raise HTTPException(409, "More than one account matches")
         uid, user = matches[0]
-        if _is_user_banned(uid): raise HTTPException(403, "Account suspended")
+        if is_user_banned(uid): raise HTTPException(403, "Account suspended")
         token = generate_token()
         reset = {"digest": hashlib.sha256(token.encode("ascii")).hexdigest(),
                  "expires_at": time.time() + RESET_SECONDS}

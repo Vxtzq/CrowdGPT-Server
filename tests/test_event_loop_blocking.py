@@ -119,7 +119,7 @@ class LoginTest(unittest.TestCase):
         self.ns = _load(("_login_user",), {
             "secrets": secrets, "HTTPException": _HTTPException, "hash_password": hash_password,
             "LEGACY_PBKDF2_ITERATIONS": 100000, "PBKDF2_ITERATIONS": 600000, "_UNKNOWN_USER_SALT": "cd" * 8,
-            "USERS": self.users, "_is_user_banned": lambda uid: False, "generate_token": lambda: "tok",
+            "USERS": self.users, "is_user_banned": lambda uid: False, "generate_token": lambda: "tok",
             "log": type("L", (), {"info": staticmethod(lambda *a: None)})})
 
     def test_good_password_issues_token(self):

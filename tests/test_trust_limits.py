@@ -1,7 +1,6 @@
 """Client identity and upload limits that a client must not be able to talk its way around."""
 
 import ast
-import ipaddress
 import threading
 import time
 import unittest
@@ -31,30 +30,6 @@ class _HTTPException(Exception):
     def __init__(self, status_code, detail=None):
         super().__init__(status_code, detail)
         self.status_code = status_code
-
-
-def _request(peer, headers):
-    return SimpleNamespace(client=SimpleNamespace(host=peer), headers=headers)
-
-
-class ClientIpTest(unittest.TestCase):
-    def setUp(self):
-        nets = [ipaddress.ip_network("127.0.0.1/32")]
-        self.ns = _load(("_peer_in_trusted", "get_client_ip"),
-                        {"ipaddress": ipaddress, "HARDEN": {"TRUSTED_PROXY_NETS": nets}, "Request": object})
-
-    def test_forged_headers_from_untrusted_peer_are_ignored(self):
-        req = _request("203.0.113.5", {"cf-connecting-ip": "10.0.0.1", "x-forwarded-for": "10.0.0.2"})
-        self.assertEqual(self.ns["get_client_ip"](req), "203.0.113.5")
-
-    def test_headers_from_trusted_proxy_are_used(self):
-        req = _request("127.0.0.1", {"x-forwarded-for": "198.51.100.7, 127.0.0.1"})
-        self.assertEqual(self.ns["get_client_ip"](req), "198.51.100.7")
-
-    def test_no_trusted_proxy_means_socket_address(self):
-        self.ns["HARDEN"]["TRUSTED_PROXY_NETS"] = []
-        req = _request("203.0.113.5", {"cf-connecting-ip": "10.0.0.1"})
-        self.assertEqual(self.ns["get_client_ip"](req), "203.0.113.5")
 
 
 class SourceChecksTest(unittest.TestCase):

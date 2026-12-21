@@ -110,7 +110,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             "_reset_requests": {}, "_reset_attempts": {},
             "active_clients": {}, "_WAITERS": {},
             "client_hardware": {}, "client_last_submit": {},
-            "blacklisted_subnets": {}, "banned_client_keys": {}, "banned_users": {},
+            "blacklisted_subnets": {}, "expire_bans": lambda now: None,
             "db": {"tasks": {}, "shardMeta": {}, "pendingSubmissions": {}},
             "FL_CONFIG": {"IP_TIMEOUT_S": 900, "SHARD_TIMEOUT_S": 1800},
             "HARDEN": {"MIN_FREE_DISK_TASK_BYTES": 1},

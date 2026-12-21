@@ -13,7 +13,7 @@ from unittest import mock
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from crowdgpt_server import accounts, server
+from crowdgpt_server import accounts, bans, server
 from crowdgpt_server.accounts import UserStore
 from crowdgpt_server.password_recovery import RESET_PATH, ResetMailer, mailbox
 
@@ -27,9 +27,10 @@ class PasswordRecoveryTests(unittest.TestCase):
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "users.json"
         self.mailer = mock.Mock(spec=ResetMailer)
         self.mail_worker = ThreadPoolExecutor(max_workers=1)
+        self.enterContext(mock.patch.dict(bans.banned_users, clear=True))
         self.enterContext(mock.patch.multiple(
             server, USERS=UserStore(path),
-            banned_users={}, _register_attempts={}, _login_attempts={},
+            _register_attempts={}, _login_attempts={},
             _reset_requests={}, _reset_attempts={}, _reset_mailer=self.mailer,
             _reset_mail_executor=self.mail_worker, _reset_mail_slots=threading.BoundedSemaphore(4),
         ))
@@ -126,7 +127,7 @@ class PasswordRecoveryTests(unittest.TestCase):
 
     def test_account_suspended_after_link_was_issued_cannot_reset(self):
         token = self.reset_token()
-        server.banned_users[self.uid] = {"until": 0}
+        bans.banned_users[self.uid] = {"until": 0}
         self.assertEqual(self.confirm(token).status_code, 400)
         self.assertEqual(self.login(NEW_PASSWORD).status_code, 401)   # the reset was not applied
         self.assertEqual(self.login(OLD_PASSWORD).status_code, 403)

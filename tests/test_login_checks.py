@@ -11,7 +11,7 @@ from unittest import mock
 
 try:  # the CI job is standard-library only
     import torch  # noqa: F401
-    from crowdgpt_server import server
+    from crowdgpt_server import bans, server
     from crowdgpt_server.accounts import UserStore
     from fastapi import HTTPException
 except ImportError as _missing:  # pragma: no cover
@@ -22,8 +22,8 @@ class LoginChecks(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
         for p in (mock.patch.object(server, "USERS", UserStore(Path(tmp.name) / "users.json")),
-                  mock.patch.object(server, "banned_users", {}),
-                  mock.patch.object(server, "banned_client_keys", {})):
+                  mock.patch.dict(bans.banned_users, clear=True),
+                  mock.patch.dict(bans.banned_client_keys, clear=True)):
             p.start(); self.addCleanup(p.stop)
 
     def _register(self, name="tester_one", password="correct horse"):
@@ -70,7 +70,7 @@ class LoginChecks(unittest.TestCase):
 
     def test_suspension_is_only_reported_with_the_right_password(self):
         uid = self._register()["uuid"]
-        server.banned_users[uid] = {"until": 0}
+        bans.banned_users[uid] = {"until": 0}
         self.assertEqual(self._rejects(self._login, "tester_one", "wrong").status_code, 401)
         self.assertEqual(self._rejects(self._login, "tester_one", "correct horse").status_code, 403)
 

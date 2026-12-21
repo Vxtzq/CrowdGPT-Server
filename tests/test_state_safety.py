@@ -92,6 +92,7 @@ class _DeltaDir:
 
 class CleanupTest(unittest.TestCase):
     def _ns(self):
+        self.expired = []
         noop = lambda *a, **k: None  # noqa: E731
         return _load(("cleanup_loop", "_cleanup_tick"), {
             "time": time, "_trim_heap": noop, "gc": type("G", (), {"collect": staticmethod(noop)}),
@@ -99,7 +100,7 @@ class CleanupTest(unittest.TestCase):
             "_register_attempts": {}, "_login_attempts": {}, "_reset_requests": {}, "_reset_attempts": {},
             "active_clients": {}, "_WAITERS": {},
             "client_hardware": {}, "client_last_submit": {}, "blacklisted_subnets": {},
-            "banned_client_keys": {}, "banned_users": {"old": {"until": 1.0}, "live": {"until": None}},
+            "expire_bans": lambda now: self.expired.append(now),
             "db": {"tasks": {}, "shardMeta": {}, "pendingSubmissions": {}},
             "FL_CONFIG": {"IP_TIMEOUT_S": 60, "SHARD_TIMEOUT_S": 60, "CLEANUP_INTERVAL_S": 0},
             "DELTA_TEMP_DIR": _DeltaDir(), "_cleanup_expired_uploads": noop,
@@ -111,7 +112,7 @@ class CleanupTest(unittest.TestCase):
     def test_tick_survives_delta_file_vanishing_and_expires_bans(self):
         ns = self._ns()
         ns["_cleanup_tick"]()
-        self.assertEqual(set(ns["banned_users"]), {"live"})
+        self.assertEqual(len(self.expired), 1)
 
     def test_loop_keeps_running_after_a_failed_tick(self):
         ns = self._ns()
