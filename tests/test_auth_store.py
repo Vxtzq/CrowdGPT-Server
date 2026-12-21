@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from crowdgpt_server.accounts import (
-    LEGACY_PBKDF2_ITERATIONS, PBKDF2_ITERATIONS, UserStore, hash_password, session_key)
+from crowdgpt_server.auth.store import (
+    LEGACY_PBKDF2_ITERATIONS, PBKDF2_ITERATIONS, UserStore, hash_password, session_key, trust_score)
 
 
 def _sha(token):
@@ -62,6 +62,22 @@ class StoreTest(unittest.TestCase):
         self.assertIs(self.store.db, before)
 
 
+    def test_replace_user_swaps_in_one_account_and_optionally_the_sessions(self):
+        self.store.db = {"users": {"u1": {"n": 1}, "u2": {"n": 2}}, "tokens": {"k": "u1"}}
+        before = self.store.db
+        self.store.replace_user("u1", {"n": 10})
+        self.assertEqual(self.store.db["users"], {"u1": {"n": 10}, "u2": {"n": 2}})
+        self.assertEqual(self.store.db["tokens"], {"k": "u1"})
+        self.assertEqual(before["users"]["u1"], {"n": 1})          # the old dict was not mutated
+        self.store.replace_user("u2", {"n": 20}, tokens={})
+        self.assertEqual(self.store.db["tokens"], {})
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["users"]["u2"], {"n": 20})
+
+    def test_global_rank_orders_by_tokens(self):
+        self.store.db["users"] = {u: {"uuid": u, "stats": {"totalTokens": t}} for u, t in (("a", 5), ("b", 50), ("c", 1))}
+        self.assertEqual([self.store.global_rank(u) for u in ("b", "a", "c", "nobody")], [1, 2, 3, 0])
+
+
 class SessionTest(unittest.TestCase):
     def setUp(self):
         self.store = UserStore(Path("unused.json"), sessions_per_account=3)
@@ -87,6 +103,15 @@ class SessionTest(unittest.TestCase):
         for i in range(10):
             self.store.add_session(f"t{i}", "u1")
         self.assertEqual(len(self.store.db["tokens"]), 10)
+
+
+class TrustScoreTest(unittest.TestCase):
+    def test_grows_with_contributions_and_drops_with_flags(self):
+        self.assertEqual(trust_score({}), 0.5)
+        self.assertEqual(trust_score({"contributions": 100}), 1.0)
+        self.assertEqual(trust_score({"contributions": 500}), 1.0)
+        self.assertEqual(trust_score({"contributions": 100, "byzantine_flags": 2}), 0.8)
+        self.assertEqual(trust_score({"byzantine_flags": 9}), 0.0)
 
 
 class PasswordTest(unittest.TestCase):

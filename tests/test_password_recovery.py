@@ -13,8 +13,10 @@ from unittest import mock
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from crowdgpt_server import accounts, bans, server
-from crowdgpt_server.accounts import UserStore
+from crowdgpt_server import bans, server
+from crowdgpt_server.auth import service, store
+from crowdgpt_server.auth.dependencies import get_auth_limits, get_reset_mail
+from crowdgpt_server.auth.service import AuthLimits, ResetMail
 from crowdgpt_server.password_recovery import RESET_PATH, ResetMailer, mailbox
 
 EMAIL = "Alice@example.test"
@@ -28,13 +30,12 @@ class PasswordRecoveryTests(unittest.TestCase):
         self.mailer = mock.Mock(spec=ResetMailer)
         self.mail_worker = ThreadPoolExecutor(max_workers=1)
         self.enterContext(mock.patch.dict(bans.banned_users, clear=True))
-        self.enterContext(mock.patch.multiple(
-            server, USERS=UserStore(path),
-            _register_attempts={}, _login_attempts={},
-            _reset_requests={}, _reset_attempts={}, _reset_mailer=self.mailer,
-            _reset_mail_executor=self.mail_worker, _reset_mail_slots=threading.BoundedSemaphore(4),
-        ))
+        self.enterContext(mock.patch.multiple(server.USERS, path=path, db={"users": {}, "tokens": {}}))
         self.addCleanup(self.mail_worker.shutdown)
+        self.use_mail(ResetMail(self.mailer, executor=self.mail_worker))
+        limits = AuthLimits()
+        server.app.dependency_overrides[get_auth_limits] = lambda: limits
+        self.addCleanup(server.app.dependency_overrides.clear)
         # Avoid the model and dataset startup hooks. The registered HTTP routes are unchanged.
         self.client = TestClient(server.app)
         response = self.client.post("/auth/register", json={
@@ -43,6 +44,9 @@ class PasswordRecoveryTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.uid = response.json()["uuid"]
         self.session = response.json()["token"]
+
+    def use_mail(self, mail):
+        server.app.dependency_overrides[get_reset_mail] = lambda: mail
 
     def request_reset(self, email=EMAIL):
         response = self.client.post("/auth/forgot-password", json={"email": email})
@@ -134,7 +138,7 @@ class PasswordRecoveryTests(unittest.TestCase):
 
     def test_failed_delivery_allows_a_new_request(self):
         self.mailer.send.side_effect = OSError(EMAIL)
-        with self.assertLogs(server.log, logging.WARNING) as logs:
+        with self.assertLogs(service.log, logging.WARNING) as logs:
             self.assertEqual(self.request_reset().status_code, 202)
         self.assertNotIn(EMAIL, "\n".join(logs.output))
         self.assertNotIn("password_reset", server.USERS.db["users"][self.uid])
@@ -143,7 +147,7 @@ class PasswordRecoveryTests(unittest.TestCase):
 
     def test_failed_save_preserves_password_sessions_and_reset_link(self):
         token = self.reset_token()
-        with mock.patch.object(accounts, "write_json_atomic", side_effect=OSError):
+        with mock.patch.object(store, "write_json_atomic", side_effect=OSError):
             self.assertEqual(self.confirm(token).status_code, 503)
         self.assertEqual(self.me(self.session).status_code, 200)
         self.assertEqual(self.login(OLD_PASSWORD).status_code, 200)
@@ -153,7 +157,7 @@ class PasswordRecoveryTests(unittest.TestCase):
         token = self.reset_token()
         hashing = threading.Event()
         finish = threading.Event()
-        original = server.hash_password
+        original = service.hash_password
 
         def hash_password(password, salt, *iterations):
             if password == OLD_PASSWORD:
@@ -161,9 +165,9 @@ class PasswordRecoveryTests(unittest.TestCase):
                 self.assertTrue(finish.wait(timeout=5))
             return original(password, salt, *iterations)
 
-        with mock.patch.object(server, "hash_password", side_effect=hash_password):
+        with mock.patch.object(service, "hash_password", side_effect=hash_password):
             with ThreadPoolExecutor(max_workers=1) as worker:
-                login = worker.submit(server._login_user, {"username": "Alice", "password": OLD_PASSWORD})
+                login = worker.submit(service.login_user, server.USERS, {"username": "Alice", "password": OLD_PASSWORD})
                 try:
                     self.assertTrue(hashing.wait(timeout=5))
                     self.assertEqual(self.confirm(token).status_code, 200)
@@ -183,16 +187,16 @@ class PasswordRecoveryTests(unittest.TestCase):
         self.assertEqual(self.request_reset().status_code, 429)
 
     def test_recovery_is_opt_in(self):
-        with mock.patch.object(server, "_reset_mailer", None):
-            self.assertEqual(self.client.post("/auth/forgot-password", json={"email": EMAIL}).status_code, 503)
-            page = self.client.get(RESET_PATH).text
-            self.assertIn('data-enabled="true"', page)
-            self.assertIn('data-mail-enabled="false"', page)
-            self.assertEqual(self.login(OLD_PASSWORD).status_code, 200)
+        self.use_mail(None)
+        self.assertEqual(self.client.post("/auth/forgot-password", json={"email": EMAIL}).status_code, 503)
+        page = self.client.get(RESET_PATH).text
+        self.assertIn('data-enabled="true"', page)
+        self.assertIn('data-mail-enabled="false"', page)
+        self.assertEqual(self.login(OLD_PASSWORD).status_code, 200)
 
     def test_admin_password_reset_works_without_mailer(self):
-        with mock.patch.object(server, "_reset_mailer", None), \
-             mock.patch.object(server, "ADMIN_SECRET", "test-secret"):
+        self.use_mail(None)
+        with mock.patch.object(server, "ADMIN_SECRET", "test-secret"):
             self.assertEqual(self.client.get("/api/admin/password_reset", params={"username": "Alice"}).status_code, 403)
             first = self.client.get("/api/admin/password_reset",
                                     params={"secret": "test-secret", "username": "Alice"})

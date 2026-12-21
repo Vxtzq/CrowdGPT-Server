@@ -86,7 +86,9 @@ The open round, its training pools and the pools waiting to be applied are kept 
 | Path | Contents |
 |---|---|
 | `src/crowdgpt_server/` | The `crowdgpt_server` package (installed with `pip install -e .`, run with `crowdgpt-server`) |
-| `src/crowdgpt_server/server.py` | The coordinator: HTTP API, matchmaking, verification, aggregation and publishing |
+| `src/crowdgpt_server/server.py` | The coordinator: HTTP API, matchmaking, verification, aggregation and publishing. Creates the app, puts its services on `app.state` and includes the routers |
+| `src/crowdgpt_server/auth/` | Accounts and `/auth` routes: `store.py` (users.json, sessions, password hashing), `service.py` (registration, login, recovery, logout), `dependencies.py` (`Depends` providers such as `get_users` and `get_current_user`), `router.py` |
+| `src/crowdgpt_server/bans.py`, `client_ip.py` | Banned accounts and clients; the client address behind a trusted proxy |
 | `src/crowdgpt_server/orchestrator/` | Persistent state, admission, scheduling and audit records |
 | `src/crowdgpt_server/pool_policy.py` | Pool size and matchmaking policy |
 | `src/crowdgpt_server/solo_check.py` | Acceptance of a submission by its effect on the loss |

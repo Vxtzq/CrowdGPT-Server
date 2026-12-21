@@ -1,27 +1,33 @@
 """Slow work and threading locks must stay off the event loop, or one upload stalls every client."""
 
 import ast
-import secrets
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
-from crowdgpt_server.accounts import hash_password
+from fastapi import HTTPException
 
-from server_source import SERVER_PY as SERVER
+from crowdgpt_server.auth import service
+from crowdgpt_server.auth.store import hash_password
+
+from server_source import PACKAGE_DIR, SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-THREAD_LOCKS = {"pool_lock", "uploads_lock", "USERS.lock", "shard_lock", "stats_lock"}
+# Modules with route handlers. Each one is held to the same rules as server.py.
+HANDLER_TREES = [TREE, ast.parse((PACKAGE_DIR / "auth" / "router.py").read_text(encoding="utf-8"))]
+THREAD_LOCKS = {"pool_lock", "uploads_lock", "USERS.lock", "users.lock", "shard_lock", "stats_lock"}
 # submit_chunk only updates byte counters under uploads_lock, and no holder of that lock does large IO.
 # startup runs once before the server accepts requests.
 ALLOWED = {"submit_chunk": {"uploads_lock"}, "startup": THREAD_LOCKS}
 
 
 def _function(name):
-    for node in TREE.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            return node
-    raise AssertionError(f"{name} not found in server.py")
+    for tree in HANDLER_TREES:
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+                return node
+    raise AssertionError(f"{name} not found in server.py or a router")
 
 
 def _locks_taken(node):
@@ -44,15 +50,9 @@ def _load(names, ns):
     return ns
 
 
-class _HTTPException(Exception):
-    def __init__(self, status_code, detail=None):
-        super().__init__(status_code, detail)
-        self.status_code = status_code
-
-
 class AsyncHandlerTest(unittest.TestCase):
     def test_no_threading_lock_inside_async_handlers(self):
-        for node in TREE.body:
+        for node in (n for tree in HANDLER_TREES for n in tree.body):
             if isinstance(node, ast.AsyncFunctionDef):
                 self.assertEqual(_locks_taken(node) - ALLOWED.get(node.name, set()), set(), node.name)
 
@@ -116,21 +116,17 @@ class LoginTest(unittest.TestCase):
                 "uuid": "u1", "username": "Ann", "username_lower": "ann", "salt": salt,
                 "password_hash": hash_password("pw123456", salt)}}})
         self.users.add_session = lambda token, uid: self.users.db["tokens"].__setitem__(token, uid)
-        self.ns = _load(("_login_user",), {
-            "secrets": secrets, "HTTPException": _HTTPException, "hash_password": hash_password,
-            "LEGACY_PBKDF2_ITERATIONS": 100000, "PBKDF2_ITERATIONS": 600000, "_UNKNOWN_USER_SALT": "cd" * 8,
-            "USERS": self.users, "is_user_banned": lambda uid: False, "generate_token": lambda: "tok",
-            "log": type("L", (), {"info": staticmethod(lambda *a: None)})})
+        p = mock.patch.object(service, "generate_token", lambda: "tok"); p.start(); self.addCleanup(p.stop)
 
     def test_good_password_issues_token(self):
-        out = self.ns["_login_user"]({"username": "ann", "password": "pw123456"})
+        out = service.login_user(self.users, {"username": "ann", "password": "pw123456"})
         self.assertEqual(out["token"], "tok")
         self.assertEqual(self.users.db["tokens"], {"tok": "u1"})
         self.assertEqual(self.saves, [1])
 
     def test_bad_password_rejected_without_save(self):
-        with self.assertRaises(_HTTPException) as cm:
-            self.ns["_login_user"]({"username": "ann", "password": "wrong"})
+        with self.assertRaises(HTTPException) as cm:
+            service.login_user(self.users, {"username": "ann", "password": "wrong"})
         self.assertEqual(cm.exception.status_code, 401)
         self.assertEqual(self.saves, [])
 

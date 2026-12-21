@@ -1,4 +1,4 @@
-"""Accounts: users.json, its sessions and password hashing.
+"""Account storage: users.json, its sessions and password hashing.
 
 users.json keeps a SHA-256 of each session token, never the token itself, so a copy of the file (a
 backup, a support dump) can't be used to sign in. Tokens are 256-bit random, so a plain hash is
@@ -53,6 +53,14 @@ def _hash_stored_sessions(db: dict) -> int:
     return legacy
 
 
+def trust_score(stats: dict) -> float:
+    contributions = stats.get("contributions", 0)
+    flags = stats.get("byzantine_flags", 0)
+    base = min(1.0, 0.5 + (contributions / 200.0))
+    penalty = min(0.5, flags * 0.1)
+    return round(max(0.0, base - penalty), 2)
+
+
 class UserStore:
     """users.json in memory. Hold ``lock`` while reading or changing ``db``.
 
@@ -85,6 +93,19 @@ class UserStore:
         """Write ``db`` to disk, then make it current. On a failed write the old db stays and the error propagates."""
         write_json_atomic(self.path, db)
         self.db = db
+
+    def replace_user(self, user_uuid: str, user: dict, *, tokens=None) -> None:
+        """Save one account (and, if given, the whole session table) as a single commit. Hold the lock."""
+        updated = {**self.db, "users": {**self.db["users"], user_uuid: user}}
+        if tokens is not None:
+            updated["tokens"] = tokens
+        self.commit(updated)
+
+    def global_rank(self, user_uuid: str) -> int:
+        """1-based rank by total tokens, 0 for an unknown account. Takes the lock."""
+        with self.lock:
+            ranked = sorted(self.db["users"].values(), key=lambda u: u["stats"].get("totalTokens", 0), reverse=True)
+        return next((i + 1 for i, u in enumerate(ranked) if u["uuid"] == user_uuid), 0)
 
     def session_owner(self, token: str):
         return self.db["tokens"].get(session_key(token)) if token else None

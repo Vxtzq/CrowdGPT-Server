@@ -114,7 +114,7 @@ class UploadToAggregationTest(unittest.TestCase):
         server.global_weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
         server.global_engram_weights = torch.zeros(ENG_BUCKETS * ENG_DIM, dtype=torch.float32)
         server.global_step = 0
-        server.get_current_user = lambda req: None
+        server.get_current_user = lambda req, users=None: None
         server.handle_checkpoints = lambda: None
         server.load_model_weights = lambda: None
         server.load_engram_weights = lambda: None

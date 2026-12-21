@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -96,8 +97,7 @@ class CleanupTest(unittest.TestCase):
         noop = lambda *a, **k: None  # noqa: E731
         return _load(("cleanup_loop", "_cleanup_tick"), {
             "time": time, "_trim_heap": noop, "gc": type("G", (), {"collect": staticmethod(noop)}),
-            "log": logging.getLogger("test"), "_auth_rate_lock": threading.Lock(),
-            "_register_attempts": {}, "_login_attempts": {}, "_reset_requests": {}, "_reset_attempts": {},
+            "log": logging.getLogger("test"), "AUTH_LIMITS": SimpleNamespace(prune=lambda now: None),
             "active_clients": {}, "_WAITERS": {},
             "client_hardware": {}, "client_last_submit": {}, "blacklisted_subnets": {},
             "expire_bans": lambda now: self.expired.append(now),

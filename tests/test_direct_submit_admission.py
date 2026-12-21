@@ -12,7 +12,7 @@ from unittest import mock
 try:  # the CI job is standard-library only
     import torch  # noqa: F401
     from crowdgpt_server import server
-    from crowdgpt_server.accounts import session_key
+    from crowdgpt_server.auth.store import session_key
     from fastapi import HTTPException
     from starlette.requests import Request
 except ImportError as _missing:  # pragma: no cover
