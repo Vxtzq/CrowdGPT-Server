@@ -134,7 +134,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.4"
+SERVER_VERSION = "3.5"
 
 import numpy as np
 import torch
@@ -175,6 +175,7 @@ def read_exact(file_obj, num_bytes):
         data.extend(chunk)
     return bytes(data)
 
+import spk3
 from krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
                           read_engram_tail, open_delta, streaming_pairwise_sq_l2,
                           _parse_sparse as _parse_sparse_block)
@@ -811,6 +812,12 @@ def calculate_model_size(cfg: dict) -> int:
     return size
 
 MODEL_SIZE = calculate_model_size(MODEL_CONFIG)
+
+USE_SPK3 = MODEL_VERSION == "v1.7" and os.getenv("CROWDGPT_V17_SPK3") == "1"
+if USE_SPK3:
+    if MODEL_SIZE != spk3.MODEL or CLIENT_SPARSE_FRAC != 0.0625:
+        raise ValueError("SPK3 requires the pinned v1.7 layout and 1/16 density")
+    spk3.layout_bytes((o, n) for o, n, *_ in _v17_param_layout(MODEL_CONFIG) if n <= spk3.MAX_CONTROL_SIZE)
 log.info(f"🧮 {MODEL_CONFIG['architecture']} ({MODEL_VERSION}) size: {MODEL_SIZE:,} params (~{MODEL_SIZE*4/1024/1024:.2f} MB FP32)")
 ENG_NUM_BUCKETS = int(MODEL_CONFIG.get("engramBuckets", 227865))
 ENG_DIM = int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG["dim"]))
@@ -4876,6 +4883,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             # without a per-machine env var. The server accepts both encodings either way.
             "targetDeltaCodec": CLIENT_CODEC,
             "targetSparseFrac": CLIENT_SPARSE_FRAC,
+            **({"controlCodec": spk3.TAG} if USE_SPK3 else {}),
             "targetEngramCodec": CLIENT_ENGRAM_CODEC,
             "harmonizeMode": "strict" if CROSS_CHECK["TARGET_BATCH_SIZE"] > 0 else "per_client_bs",
             "instruction": ("Train on the assigned shard with EXACTLY: "
@@ -4886,9 +4894,10 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
                 "the submit body. "
                 "If targetOptimizer is set (adamw_fp32/adamw8bit), use that optimizer. "
                 "Report actualOptimizer in submit body. "
-                "If targetDeltaCodec is 'sparse', send the base delta as a top-k SPK1 block "
-                "(crowd_sparse) at targetSparseFrac of the coordinates, with error feedback; "
-                "omit the field to keep the local codec.")},
+                + ("Send SPK3 with all v1.7 control deltas as FP32 and apply targetSparseFrac "
+                   "to the remaining coordinates." if USE_SPK3 else
+                   "If targetDeltaCodec is 'sparse', send a supported sparse block "
+                   "at targetSparseFrac of the coordinates."))},
     }
     ticket = _ticket_info(client_key, pool["task_id"])
     if ticket: metadata["ticket"] = ticket
@@ -7170,6 +7179,8 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 # Rejected before any norm check so an unreadable codec is never mistaken for a huge delta.
                 raise HTTPException(status_code=400, detail=f"Unsupported delta codec: {delta_codec}/{base_codec}")
             dense_deprecated = False
+            if USE_SPK3 and (base_codec != "sparse" or body.get("controlCodec") != spk3.TAG):
+                raise HTTPException(status_code=400, detail="SPK3 required")
             if CLIENT_CODEC == "sparse" and base_codec != "sparse":
                 if DENSE_DELTA_POLICY == "reject":
                     # Authoritative refusal: /fl/task already tells an un-updated client this is
@@ -7209,7 +7220,15 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 if base_bytes < SPARSE_HEADER_BYTES or base_bytes > SPARSE_HEADER_BYTES + MODEL_SIZE * SPARSE_ENTRY_BYTES:
                     raise HTTPException(status_code=400, detail="Invalid baseBytes")
                 try:
+                    if USE_SPK3 and base_bytes != spk3.block_bytes():
+                        raise ValueError("wrong SPK3 block size")
                     sparse_block = bytes(read_exact(dec_f, base_bytes))
+                    if len(sparse_block) != base_bytes:
+                        raise ValueError("truncated sparse block")
+                    if (sparse_block[:4] == spk3.MAGIC) != USE_SPK3:
+                        raise ValueError("wrong sparse container for this server")
+                    if USE_SPK3 and spk3.META.unpack_from(sparse_block)[1] != 1.0:
+                        raise ValueError("client-side SPK3 scale must be one")
                     sparse_idx, sparse_vals = _parse_sparse_block(sparse_block, MODEL_SIZE)
                 except ValueError as e: raise HTTPException(status_code=400, detail=f"Invalid sparse delta: {e}")
                 if sparse_idx.numel() and (int(sparse_idx.min()) < 0 or int(sparse_idx.max()) >= MODEL_SIZE):
@@ -7498,7 +7517,8 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                     log.warning(f"⚠️ {client_key}: sparse delta ‖δ‖={delta_norm:.1f} > "
                                 f"{max_allowed:.1f}; rescaling entry values by {_scale:.4f}")
                     sparse_vals = sparse_vals.mul(_scale)
-                    sparse_block = _encode_sparse_block(sparse_idx, sparse_vals, MODEL_SIZE)
+                    sparse_block = (spk3.clip(sparse_block, _scale) if USE_SPK3 else
+                                    _encode_sparse_block(sparse_idx, sparse_vals, MODEL_SIZE))
                 delta_metadata.update({"baseCodec": "sparse", "baseBytes": len(sparse_block),
                                        "baseCount": int(sparse_idx.numel())})
                 with open(final_delta_path, 'wb') as out_f:
@@ -9537,6 +9557,8 @@ def _reconcile_training_assignment(client_key: str, reported_kernel: str) -> boo
 
 @app.get("/fl/task")
 def get_task(request: Request, format: str = "bf16", skip_weights: bool = False):
+    if USE_SPK3 and request.headers.get("X-Client-SPK3") != spk3.TAG:
+        raise HTTPException(status_code=426, detail="This coordinator requires Crowd v1.7 SPK3 support")
     if round_state.get("is_aggregating", False):
         return Response(content=json.dumps({"status": "wait", "message": "Server aggregating"}).encode(),
                         media_type="application/json", headers={"X-Status": "wait"})

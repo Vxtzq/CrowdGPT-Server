@@ -12,6 +12,7 @@ import math
 import struct
 import torch
 import numpy as np
+import spk3
 
 class DeltaFile:
     def __init__(self, path, model_size):
@@ -163,6 +164,78 @@ def _parse_spk2(raw, model_size):
     return torch.from_numpy(idx_out), torch.from_numpy(val_out)
 
 
+def _spk3_geometry(hdr, nbytes):
+    g = _parse_spk2_header(hdr, spk3.COMPACT)
+    if g[0] != 4096 or g[3:5] != (256, 256) or nbytes != spk3.PREFIX + g[-1]:
+        raise ValueError("invalid SPK3 geometry or length")
+    return g
+
+
+def _spk3_stream(f, df):
+    f.seek(df.base_offset)
+    spans, controls, scale = spk3.unpack(f.read(spk3.PREFIX), df.model_size)
+    hdr = f.read(SPK2_HEADER_BYTES)
+    geometry = _spk3_geometry(hdr, df.base_bytes)
+    return spans, controls, scale, hdr, geometry
+
+
+def _parse_spk3(raw, model_size):
+    spans, controls, scale = spk3.unpack(raw, model_size)
+    compact = memoryview(raw)[spk3.PREFIX:]
+    _spk3_geometry(compact, len(raw))
+    indices, values = _parse_spk2(compact, spk3.COMPACT)
+    ix = indices.numpy()
+    val = values.numpy()
+    out_i = np.empty(ix.size + controls.size, dtype=np.int64)
+    out_v = np.empty(out_i.size, dtype=np.float32)
+    pos = 0
+    for start, end, src, dense in spk3.segments(spans):
+        n = end - start
+        if dense:
+            out_i[pos:pos+n] = np.arange(start, end)
+            out_v[pos:pos+n] = controls[src:src+n]
+        else:
+            lo, hi = ix.searchsorted([src, src + n])
+            n = hi - lo
+            np.add(ix[lo:hi], start - src, out=out_i[pos:pos+n])
+            out_v[pos:pos+n] = val[lo:hi]
+        pos += n
+    if pos != out_i.size or not np.isfinite(out_v).all():
+        raise ValueError("invalid SPK3 entries")
+    if scale != 1.:
+        out_v *= scale
+    return torch.from_numpy(out_i), torch.from_numpy(out_v)
+
+
+class _Spk3BandReader:
+    def __init__(self, f, df):
+        from types import SimpleNamespace
+        spans, controls, self.scale, hdr, _ = _spk3_stream(f, df)
+        self.segments = tuple(spk3.segments(spans))
+        self.controls = torch.from_numpy(controls)
+        sub = SimpleNamespace(base_offset=df.base_offset + spk3.PREFIX,
+                              base_bytes=df.base_bytes - spk3.PREFIX, model_size=spk3.COMPACT)
+        self.compact = _Spk2BandReader(f, sub, hdr)
+
+    def accumulate_band(self, b0, b1, acc, scale):
+        scale *= self.scale
+        for start, end, src, dense in self.segments:
+            if start >= b1:
+                break
+            if end <= b0:
+                continue
+            lo, hi = max(b0, start), min(b1, end)
+            dest = acc[lo-b0:hi-b0]
+            a, b = src + lo - start, src + hi - start
+            if dense:
+                dest.add_(self.controls[a:b], alpha=scale)
+            else:
+                self.compact.accumulate_band(a, b, dest, scale)
+
+    def close(self):
+        self.compact.close()
+
+
 def sparse_norm_and_validate(path, df, model_size):
     """Streaming L2 norm + structural/finiteness validation of a sparse delta block.
 
@@ -178,13 +251,20 @@ def sparse_norm_and_validate(path, df, model_size):
             if len(hdr) < SPARSE_HEADER_BYTES:
                 return 0.0
             magic = hdr[:4]
+            initial_sq, clip_scale = 0.0, 1.0
+            if magic == spk3.MAGIC:
+                if df.model_size != model_size:
+                    return 0.0
+                _, controls, clip_scale, hdr, _ = _spk3_stream(f, df)
+                initial_sq = float(np.sum(np.square(controls, dtype=np.float64)))
+                magic, model_size = SPK2_MAGIC, spk3.COMPACT
             if magic == SPK2_MAGIC:
                 (chunk, n_chunks, total, m_full, m_last, n_full, last_clen,
                  full_off_b, full_code_b, full_stride, last_off_b, last_code_b, last_stride,
                  need_total) = _parse_spk2_header(hdr, model_size)
                 if df.base_bytes < need_total:
                     return 0.0
-                total_sq = 0.0
+                total_sq = initial_sq
                 if n_full > 0:
                     for c0 in range(0, n_full, _SPK2_DECODE_BATCH):
                         n_rows = min(_SPK2_DECODE_BATCH, n_full - c0)
@@ -216,7 +296,7 @@ def sparse_norm_and_validate(path, df, model_size):
                         if not math.isfinite(float(cents_f64[k])):
                             return 0.0
                         total_sq += cnt_k * float(cents_f64[k] * cents_f64[k])
-                return math.sqrt(max(0.0, total_sq))
+                return clip_scale * math.sqrt(max(0.0, total_sq))
 
             if magic == SPARSE_MAGIC:
                 count, total = struct.unpack("<II", hdr[4:SPARSE_HEADER_BYTES])
@@ -419,12 +499,14 @@ class _DenseBandReader:
 
 
 def open_base_delta_band_reader(df):
-    """Open a streaming sequential band reader for a validated dense, SPK1, or SPK2 delta."""
+    """Open a streaming sequential band reader for a validated dense or sparse delta."""
     f = open(df.path, "rb")
     try:
         if getattr(df, "base_codec", "dense") == "sparse":
             f.seek(df.base_offset)
             hdr = f.read(SPK2_HEADER_BYTES)
+            if hdr[:4] == spk3.MAGIC:
+                return _Spk3BandReader(f, df)
             if len(hdr) >= 4 and hdr[:4] == SPK2_MAGIC:
                 return _Spk2BandReader(f, df, hdr)
             if len(hdr) >= SPARSE_HEADER_BYTES and hdr[:4] == SPARSE_MAGIC:
@@ -450,13 +532,11 @@ def _read_block(df):
 def _parse_sparse(raw, model_size):
     """Decode a sparse base block to (int64 indices, float32 values).
 
-    Two containers answer to `baseCodec: "sparse"`: SPK1 (global top-k, bf16 values) and
-    SPK2 (chunk-wise top-k, 2-bit values). The magic selects the decoder, so the wire
-    needs no version negotiation — a client upgrade and a coordinator upgrade can land in
-    either order. Shared by every reader so the format has one implementation: a sparse delta
-    must be usable by the merge path *and* by the norm/distance helpers, otherwise a round
-    would aggregate correctly and still be sanity-checked wrong.
+    Magic selects SPK1, SPK2, or the negotiated v1.7 SPK3 container. All
+    readers use full model coordinates for validation and aggregation.
     """
+    if raw[:4] == spk3.MAGIC:
+        return _parse_spk3(raw, model_size)
     if raw[:4] == SPK2_MAGIC:
         return _parse_spk2(raw, model_size)
     if raw[:4] != SPARSE_MAGIC:
@@ -492,6 +572,9 @@ def _sparse_entry_count(df):
     with open(df.path, "rb") as f:
         f.seek(df.base_offset)
         hdr = f.read(SPK2_HEADER_BYTES)
+        if hdr[:4] == spk3.MAGIC:
+            g = _spk3_stream(f, df)[-1]
+            return spk3.CONTROLS + g[5] * g[3] + g[4]
     if hdr[:4] == SPK2_MAGIC:
         geometry = _parse_spk2_header(hdr, df.model_size)
         m_full, m_last, n_full = geometry[3], geometry[4], geometry[5]
