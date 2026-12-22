@@ -44,82 +44,6 @@ if _cap_os.environ.get("CROWDGPT_MALLOC_TUNE", "1") != "0":
     except Exception:
         pass   # musl / non-Linux: nothing to tune
 
-# ==================================================================
-# VOCAB DIAGNOSTIC — read-only. Remove after diagnosis.
-# ==================================================================
-import os as _dg_os
-import json as _dg_json
-from pathlib import Path as _dg_Path
-
-_DG_BASE = _dg_Path(__file__).resolve().parent
-_DG_MODEL_VERSION = _dg_os.getenv("CROWDGPT_MODEL_VERSION", "").strip().lower() or "v1.7"
-_DG_IS_V17 = _DG_MODEL_VERSION in ("v1.7", "1.7")
-_DG_STATE_ENV = (_dg_os.getenv("CROWDGPT_STATE_DIR") or "").strip()
-_DG_STATE = _dg_Path(_DG_STATE_ENV) if _DG_STATE_ENV else ((_DG_BASE / "runs" / "v1.7") if _DG_IS_V17 else _DG_BASE)
-_DG_CKPT = _DG_STATE / "checkpoints"
-_DG_DIM = 1536
-_DG_N_LAYERS = 24
-_DG_N_HEADS = 16
-_DG_N_KV_HEADS = 4
-_DG_HEAD_DIM = 96
-_DG_MLP_HIDDEN = 2560
-_DG_ENG_BUCKETS = 683593 if _DG_IS_V17 else 227865
-_DG_ENG_DIM = 512 if _DG_IS_V17 else _DG_DIM
-
-def _dg_rest_params():
-    d = _DG_DIM; r = 0
-    for _ in range(_DG_N_LAYERS):
-        r += d*2 + d*(_DG_N_HEADS*_DG_HEAD_DIM) + d*(_DG_N_KV_HEADS*_DG_HEAD_DIM)*2 + d*d + d*2
-        r += d*_DG_MLP_HIDDEN*2 + _DG_MLP_HIDDEN*d
-    return r + d*2
-
-_DG_REST = _dg_rest_params()
-_DG_ENG_PARAMS = _DG_ENG_BUCKETS * _DG_ENG_DIM
-_DG_V17_CORE_PARAMS = 661_049_233
-
-def _dg_vocab_from_params(p):
-    v = (p - _DG_REST) / _DG_DIM
-    return int(v) if v == int(v) and v > 0 else None
-
-def _dg_log(msg): print(f"[VOCAB-DIAG] {msg}", flush=True)
-
-_dg_log("=" * 72)
-if _DG_IS_V17:
-    _dg_log(f"model_version               = v1.7 (CrowdV17 6+8x2+6, core={_DG_V17_CORE_PARAMS:,})")
-else:
-    _dg_log(f"rest_params (non-vocab)     = {_DG_REST:,}")
-_dg_log(f"engram_params               = {_DG_ENG_PARAMS:,} ({_DG_ENG_BUCKETS:,} x {_DG_ENG_DIM})")
-_dg_log("=" * 72)
-
-def _dg_check(path, is_engram=False):
-    if not path.exists():
-        _dg_log(f"MISSING: {path.name}"); return
-    b = path.stat().st_size
-    _dg_log(f"{path.name}: {b:,} bytes")
-    if is_engram:
-        if b == _DG_ENG_PARAMS * 4: _dg_log("  -> fp32 engram OK")
-        elif b == _DG_ENG_PARAMS * 2: _dg_log("  -> bf16 engram OK")
-        else: _dg_log(f"  -> UNEXPECTED")
-        return
-    if _DG_IS_V17:
-        if b == _DG_V17_CORE_PARAMS * 4: _dg_log("  -> fp32 v1.7 core OK")
-        elif b == _DG_V17_CORE_PARAMS * 2: _dg_log("  -> bf16 v1.7 core OK")
-        else: _dg_log("  -> UNEXPECTED size for v1.7 core")
-        return
-    for db, lbl in ((4, "fp32"), (2, "bf16")):
-        if b % db: continue
-        v = _dg_vocab_from_params(b // db)
-        if v is not None:
-            tag = "OK" if v == 151669 else "STALE — needs migration"
-            _dg_log(f"  -> {lbl}, inferred vocab = {v}  [{tag}]"); return
-    _dg_log("  -> cannot infer vocab from size")
-
-if _DG_CKPT.exists():
-    _dg_check(_DG_CKPT / "model_latest.bin")
-    _dg_check(_DG_CKPT / "engram_latest.bin", is_engram=True)
-_dg_log("=" * 72)
-# ==================================================================
-
 import os, sys, io, json, zlib, gzip, time, struct, secrets, threading, requests
 import math, random, hashlib, uuid, shutil, tempfile, gc, atexit, re
 import asyncio, functools
@@ -134,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.7"
+SERVER_VERSION = "3.8"
 
 import numpy as np
 import torch
