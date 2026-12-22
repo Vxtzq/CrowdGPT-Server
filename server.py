@@ -134,7 +134,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.5"
+SERVER_VERSION = "3.6"
 
 import numpy as np
 import torch
@@ -6202,7 +6202,12 @@ def _should_periodic_hf_upload(now_ts: Optional[float] = None) -> bool:
     if _last_periodic_hf_attempt > 0.0 and (now - _last_periodic_hf_attempt) < 300.0:
         return False
     since_s = max(0.0, now - float(last_hf_upload_time))
-    if HF_UPLOAD_MAX_STEPS > 0 and steps_behind >= HF_UPLOAD_MAX_STEPS and since_s >= HF_UPLOAD_MIN_INTERVAL_S:
+    # During v1.7 startup, make the first updates available to new pools.
+    # Keep the normal cooldown and switch back once HF has reached step 20.
+    early = MODEL_VERSION == "v1.7" and 0 <= hf_revision_global_step < 20
+    if HF_UPLOAD_MAX_STEPS > 0 and since_s >= HF_UPLOAD_MIN_INTERVAL_S and (
+        early or steps_behind >= HF_UPLOAD_MAX_STEPS
+    ):
         return True
     if HF_UPLOAD_INTERVAL_HOURS > 0 and since_s >= float(HF_UPLOAD_INTERVAL_HOURS) * 3600.0:
         return True
