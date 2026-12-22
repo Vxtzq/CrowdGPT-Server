@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Tuple
 SERVER = Path(__file__).resolve().parents[1] / "server.py"
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 NAMES = ("_parse_tokens_per_sec", "_measured_tok_s", "_effective_tok_s", "_throughput_step_cap", "_round_time_left_s", "_round_step_cap", "_activate_pool",
-         "_pool_target_warmup_steps", "_pool_target_lr")
+         "_pool_target_warmup_steps", "_pool_target_lr", "_clear_waiting", "_mark_waiting", "_waited_s")
 
 POOL_COMPLETE_S = 75 * 60
 FRACTION = 0.6
@@ -74,7 +74,7 @@ def _load(fraction=FRACTION, unmeasured=UNMEASURED, unmeasured_cpu=UNMEASURED_CP
         "LEGACY_CLIENT_LR": 1e-4, "MAX_TARGET_LR": 1e-2, "MAX_TARGET_WARMUP_STEPS": 32,
         "_pool_target_warmup_steps": lambda pool: 0, "_pool_target_lr": lambda pool: 3e-4,
         "db": {"tasks": {}}, "current_data_shard": {}, "_persist_pool_activated": lambda pool: None,
-        "PUB": _Pub(),
+        "PUB": _Pub(), "_WAITERS": {},
     }
     body = []
     for node in TREE.body:
@@ -114,6 +114,28 @@ def _train_min(steps, tok_s):
 
 
 class ThroughputCapTest(_Base):
+    def test_activation_clears_both_waiters_without_a_second_poll(self):
+        waiters = self.ns["_WAITERS"]
+        keys = ["ip:10.0.0.1", "ip:10.0.0.2"]
+        for key in [*keys, "unrelated"]:
+            waiters[key] = {"since": time.time() - 700}
+        self.activate((16, 2000), (16, 2000))
+        self.assertEqual(list(waiters), ["unrelated"])
+        self.ns["_mark_waiting"](keys[1], ())
+        self.assertLess(self.ns["_waited_s"](keys[1]), 1)
+
+    def test_pool_start_reports_assigned_kernel_and_aggregate_capabilities(self):
+        def kernel(pool, ac):
+            self.ns["client_hardware"][pool["clients"][0]].update(
+                autocast="bf16", deltanet_kernel="fla")
+            return "torch"
+
+        self.ns["_pool_target_deltanet_kernel"] = kernel
+        self.activate((16, 2000), (16, 2000))
+        fields = next(data for kind, data in self.ns["PUB"].events if kind == "pool_start")
+        self.assertEqual(fields["deltaNetKernel"], "torch")
+        self.assertEqual((fields["bf16Capable"], fields["flaCapable"]), (1, 1))
+
     def test_890m_pool_fits_the_training_budget(self):
         vram = _vram_steps(21.9)
         steps = self.activate((21.9, 450), (21.9, 450))
