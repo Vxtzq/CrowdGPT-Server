@@ -4395,10 +4395,14 @@ def _throughput_step_cap(pool_id: str, clients: list, steps: int, precision: Opt
 def _round_time_left_s() -> float:
     """Seconds until the round the coordinator is serving closes (inf if unconfigured)."""
     try:
-        if "round_duration_hours" not in round_state or "round_start_time" not in round_state:
-            return float("inf")
-        return (round_state["round_duration_hours"] * 3600.0
-                - (time.time() - round_state["round_start_time"]))
+        end = float("inf")
+        if "round_duration_hours" in round_state and "round_start_time" in round_state:
+            end = round_state["round_start_time"] + round_state["round_duration_hours"] * 3600.0
+        # The watchdog closes at the earlier of the normal and admin deadlines.
+        forced = round_state.get("force_end_at")
+        if forced is not None:
+            end = min(end, forced)
+        return end - time.time()
     except Exception:
         return float("inf")
 
@@ -5293,16 +5297,20 @@ def _maybe_complete_pool(pool: dict) -> bool:
         # The member list no longer says how many deltas to wait for: it can be one short
         # (seat still open) or one long (the slow member races the rescuer).
         if n >= MATCHMAKING["POOL_SIZE"] or (n >= 1 and time.time() > rescue["deadline"]):
+            if n < MATCHMAKING["POOL_SIZE"]: pool["closed_by"] = "rescue_deadline"
             pool["status"] = "completing"; return True
         return False
     age = time.time() - pool.get("activated_at", time.time())
     timed_out = age > MATCHMAKING["POOL_COMPLETE_S"]
     if n >= len(pool["clients"]):
+        if pool.get("left_why") and n < MATCHMAKING["POOL_SIZE"]:
+            pool["closed_by"] = next(reversed(pool["left_why"].values()))
         pool["status"] = "completing"; return True
     if timed_out and n >= 1:
         # A first upload can race the minute cleanup tick at the deadline.
         if n == 1 and _open_rescue_seat(pool, "deadline", time.time()):
             return False
+        pool["closed_by"] = "deadline"
         pool["status"] = "completing"; return True
     return False
 
@@ -5348,6 +5356,7 @@ def _after_member_left(pool: dict, reason: str, now: float) -> bool:
         return False   # a taker can still come before the rescue deadline
     n = len(pool["deltas"])
     if n >= 1 and n >= len(pool["clients"]):
+        pool["closed_by"] = reason
         pool["status"] = "completing"; return True
     return False
 
@@ -5583,7 +5592,7 @@ def _pub_pool_result(pool: dict, survivors) -> None:
         if not survivors:
             PUB.event("pool_discarded", pool=pid, clients=n_cl, submitted=n_sub, power_solo=bool(pool.get("power")),
                       rescued=bool(pool.get("rescue")), restored=bool(pool.get("restored")),
-                      reason=pool.get("discard_reason", "unverified"),
+                      reason=pool.get("discard_reason", "unverified"), closed_by=pool.get("closed_by"),
                       rescue_reason=(pool.get("rescue") or {}).get("reason"))
             return
         samples = []
@@ -7117,6 +7126,7 @@ def round_watchdog():
                     with pool_lock:
                         for pool in pools.values():
                             if pool["status"] == "training" and len(pool["deltas"]) >= 1:
+                                pool["closed_by"] = "round_end"
                                 pool["status"] = "completing"; to_force.append(pool)
                         for pid in list(pools.keys()):
                             pool = pools[pid]

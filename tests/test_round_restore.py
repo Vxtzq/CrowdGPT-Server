@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 from orchestrator import Orchestrator  # noqa: E402
 
 TREE = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
-FUNCS = ("_persist_rescue", "_pool_network_tag", "_client_ip_for", "_rescue_seat_fits",
+FUNCS = ("_round_time_left_s", "_persist_rescue", "_pool_network_tag", "_client_ip_for", "_rescue_seat_fits",
          "_take_rescue_seat", "_pool_contains_same_actor", "_user_id_from_key", "_persist_round_state", "_persist_pool_created", "_persist_pool_join", "_persist_pool_activated",
          "_persist_pool_weight_step", "_persist_pool_removed", "_persist_submission",
          "_restore_orchestrator_state", "_build_task_payload", "_maybe_complete_pool", "_pool_cleanup_tick",
@@ -56,7 +56,7 @@ class Server:
             "MATCHMAKING": {"POOL_SIZE": 2, "POOL_COMPLETE_S": 4500, "FORMING_TIMEOUT_S": 60,
                             "BF16_SOLO_DISSOLVE_S": 600, "FP32_SOLO_DISSOLVE_S": 600,
                             "RESCUE_ENABLED": True, "RESCUE_MIN_LEFT_S": 900},
-            "CROWDGPT_MAX_STALE_STEPS": 64, "ROUND_END_MARGIN_S": 300, "_round_time_left_s": lambda: 7200.0,
+            "CROWDGPT_MAX_STALE_STEPS": 64, "ROUND_END_MARGIN_S": 300,
             "PUB": type("Pub", (), {"event": lambda *a, **k: None})(),
             "FL_CONFIG": {"IP_TIMEOUT_S": 900}, "STALE_DAMP_HALF_STEPS": 32.0,
             "_spawn_pool_completion": self.completed.append,
@@ -221,6 +221,53 @@ def test_unused_open_and_claimed_rescue_survive_restarts(tmp_path):
     claimed.deliver(saved, C)
     assert claimed._maybe_complete_pool(saved)
     assert set(saved["deltas"]) == {A, C}
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_first_cleanup_at_87_minutes_preserves_the_existing_rescue(tmp_path, claimed):
+    # The incident had multiple pools past the 75-minute base deadline,
+    # with a live rescue when the server restarted. The first cleanup must
+    # not close them early or reset their one-use rescue clock.
+    old = Server(tmp_path, step=100)
+    old.round_state["round_start_time"] = time.time() - 90 * 60
+    old._persist_round_state()
+    pool = old.train("p1", A, B, base_step=100)
+    pool.update(weight_step=100, pinned_hf={"step": 100, "revision": "immutable", "repo": "model"})
+    old._persist_pool_weight_step(pool)
+    old.deliver(pool, A)
+    with old.orch.store.transaction() as conn:
+        conn.execute("UPDATE pools SET activated_at=? WHERE pool_id='p1'", (time.time() - 87 * 60,))
+    assert old._open_rescue_seat(pool, "deadline", time.time() - 12 * 60)
+    if claimed:
+        assert old._take_rescue_seat(C, (), None) is pool
+
+    new = restart(old, step=102)
+    new._pool_cleanup_tick()
+    saved = new.pools["p1"]
+    assert not new.completed and saved["status"] == "training"
+    assert saved["rescue"] == pool["rescue"] and saved["clients"] == pool["clients"]
+    assert set(saved["deltas"]) == {A}
+    if not claimed:
+        assert new._take_rescue_seat(C, (), None) is saved
+    new.deliver(saved, C)
+    assert new._maybe_complete_pool(saved)
+
+
+def test_restored_seat_observes_earlier_admin_end_until_cancelled(tmp_path):
+    old = Server(tmp_path, step=100)
+    pool = old.train("p1", A, B, base_step=100)
+    pool.update(weight_step=100, pinned_hf={"step": 100, "revision": "immutable", "repo": "model"})
+    old._persist_pool_weight_step(pool)
+    old.deliver(pool, A)
+    assert old._open_rescue_seat(pool, "deadline", time.time())
+    old.round_state["force_end_at"] = time.time() + 600
+    old._persist_round_state()
+
+    new = restart(old, step=101)
+    assert new._take_rescue_seat(C, (), None) is None
+    assert new.pools["p1"]["rescue"]["open"]
+    new.round_state.pop("force_end_at")
+    assert new._take_rescue_seat(C, (), None) is new.pools["p1"]
 
 
 def test_two_results_saved_before_restart_complete_on_first_cleanup(tmp_path):

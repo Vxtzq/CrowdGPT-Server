@@ -148,6 +148,7 @@ class CompletionRuleTests(unittest.TestCase):
         pool = _pool(clients=["a", "b"], deltas={"a": "pa"}, activated_at=time.time() - 5000)
         self.assertTrue(ns["_maybe_complete_pool"](pool))
         self.assertNotIn("rescue", pool)
+        self.assertEqual(pool["closed_by"], "deadline")
 
     def _rescued(self, deltas, deadline, clients=("a", "b", "c")):
         return _pool(clients=list(clients), deltas=deltas, activated_at=time.time() - 5000,
@@ -493,6 +494,7 @@ class CleanupTickTests(unittest.TestCase):
         p = self._rescued(["a", "b"], ["a"], deadline_in=-1)
         self.ns["_pool_cleanup_tick"]()
         self.assertEqual(len(self._events("expired")), 1)
+        self.assertEqual(p["closed_by"], "rescue_deadline")
         self.assertEqual(p["status"], "completing")
         self.assertEqual(self.spawned, [p])
 
@@ -548,10 +550,15 @@ class CleanupTickTests(unittest.TestCase):
 
     def test_result_events_carry_rescued(self):
         pub = self.ns["PUB"]
-        self.ns["_pub_pool_result"](_pool(rescue={"reason": "silent"}), None)
+        self.ns["_pub_pool_result"](_pool(rescue={"reason": "silent"}, restored=True,
+                                           discard_reason="missing_peer", closed_by="round_end"), None)
         self.ns["_pub_pool_result"](_pool(), None)
         discarded = [kw for name, kw in pub.events if name == "pool_discarded"]
         self.assertEqual([kw["rescued"] for kw in discarded], [True, False])
+        self.assertTrue(discarded[0]["restored"])
+        self.assertEqual(discarded[0]["reason"], "missing_peer")
+        self.assertEqual(discarded[0]["closed_by"], "round_end")
+        self.assertEqual(discarded[0]["rescue_reason"], "silent")
 
 
 
