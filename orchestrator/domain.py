@@ -40,6 +40,8 @@ class PoolView:
     weight_step: Optional[int] = None
     power: bool = False
     deltas: dict[str, str] = field(default_factory=dict)
+    recovery: Optional[dict] = None
+    pinned_hf: Optional[dict] = None
 
 
 @dataclass(frozen=True)

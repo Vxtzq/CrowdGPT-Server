@@ -48,7 +48,7 @@ def _ns(**over):
         "CROWDGPT_MAX_STALE_STEPS": 64,
         "global_step": 100,
         "_round_time_left_s": lambda: 7200.0,
-        "PUB": _Pub(),
+        "PUB": _Pub(), "_persist_rescue": lambda pool: True,
         "_persist_pool_weight_step": lambda pool: None,
     }
     ns.update(over)
@@ -127,7 +127,7 @@ class OpenSeatTests(unittest.TestCase):
 
 class CompletionRuleTests(unittest.TestCase):
     def _ns(self):
-        return _load(("_maybe_complete_pool",), _ns())
+        return _load(("_maybe_complete_pool", *OPEN), _ns())
 
     def test_complete_rule_without_rescue_unchanged(self):
         ns, now = self._ns(), time.time()
@@ -138,7 +138,16 @@ class CompletionRuleTests(unittest.TestCase):
         self.assertTrue(ns["_maybe_complete_pool"](pool))
         self.assertEqual(pool["status"], "completing")
         pool = _pool(clients=["a", "b"], deltas={"a": "pa"}, activated_at=now - 5000)
+        self.assertFalse(ns["_maybe_complete_pool"](pool))
+        self.assertEqual(pool["rescue"]["reason"], "deadline")
+        self.assertEqual(pool["status"], "training")
+
+    def test_deadline_reached_without_enough_round_time(self):
+        ns = self._ns()
+        ns["_round_time_left_s"] = lambda: 60
+        pool = _pool(clients=["a", "b"], deltas={"a": "pa"}, activated_at=time.time() - 5000)
         self.assertTrue(ns["_maybe_complete_pool"](pool))
+        self.assertNotIn("rescue", pool)
 
     def _rescued(self, deltas, deadline, clients=("a", "b", "c")):
         return _pool(clients=list(clients), deltas=deltas, activated_at=time.time() - 5000,
@@ -322,6 +331,14 @@ class TakeSeatTests(unittest.TestCase):
         self.ns["pools"]["p0"] = p0
         self.assertIs(self._take(), p0)
 
+    def test_failed_claim_never_assigns_or_consumes_seat(self):
+        self.ns["_persist_rescue"] = lambda p: False
+        self._assert_not_taken()
+
+    def test_round_shortened_after_seat_opened(self):
+        self.ns["_round_time_left_s"] = lambda: 610
+        self._assert_not_taken()
+
     def test_releases_existing_solo_pool(self):
         p2 = {"pool_id": "p2", "status": "forming", "round": 7, "clients": [C], "deltas": {}}
         self.ns["pools"]["p2"] = p2
@@ -337,7 +354,8 @@ class MatchmakeHookTests(unittest.TestCase):
             "test_cross_gen_bf16_waits_then_falls_back_to_fp32")._make_mm_ns()
         ns["round_state"]["current_round"] = 7
         if with_helper:
-            ns.update(PUB=_Pub(), CROSS_CHECK={"TARGET_BATCH_SIZE": 2},
+            ns.update(PUB=_Pub(), _persist_rescue=lambda p: True, _round_time_left_s=lambda: 7200,
+                      ROUND_END_MARGIN_S=300, CROSS_CHECK={"TARGET_BATCH_SIZE": 2},
                       MODEL_CONFIG={"maxSeqLen": 2048}, math=math, global_step=100,
                       CROWDGPT_MAX_STALE_STEPS=64, LEGACY_CLIENT_LR=1e-4)
             ns["MATCHMAKING"].update(RESCUE_ENABLED=True, RESCUE_DL_MARGIN_S=300)
@@ -590,7 +608,19 @@ class ReleaseTaskTests(unittest.TestCase):
         self.assertEqual(self._release(), ("not_member", None))
         self.assertEqual(json.dumps(self.p1, sort_keys=True), before)
 
-    def test_release_tells_the_orchestrator(self):
+    def test_release_persists_membership_and_open_seat_together(self):
+        writes = []
+        self.ns["ORCH"] = type("O", (), {"scheduling": type("S", (), {
+            "save_recovery": staticmethod(lambda *args: writes.append(args))})})
+        _load(("_persist_rescue",), self.ns)
+        self._release()
+        self.assertEqual(len(writes), 1)
+        pid, members, state = writes[0]
+        self.assertEqual((pid, members, state["left"]), ("p1", ["a"], ["b"]))
+        self.assertTrue(state["rescue"]["open"])
+
+    def test_legacy_release_tells_the_orchestrator(self):
+        self.p1["restored"] = True
         left = []
         self.ns["ORCH"] = type("O", (), {"scheduling": type("S", (), {
             "leave_pool": staticmethod(lambda pid, ck: left.append((pid, ck)))})})

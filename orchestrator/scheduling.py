@@ -107,23 +107,41 @@ class SchedulingService:
                       target_lr: Optional[float] = None,
                       target_warmup_steps: Optional[int] = None,
                       target_deltanet_kernel: Optional[str] = None,
-                      base_step: Optional[int] = None) -> None:
+                      base_step: Optional[int] = None, recovery: Optional[dict] = None) -> None:
         now = time.time()
         with self.store.transaction() as conn:
             conn.execute(
                 "UPDATE pools SET status='training', activated_at=?, last_activity=?, "
                 "chunk_idx=?, task_id=?, target_seed=?, target_autocast=?, "
                 "target_optimizer=?, target_steps=?, target_lr=?, target_warmup_steps=?, "
-                "target_deltanet_kernel=?, base_step=?, updated_at=? WHERE pool_id=?",
+                "target_deltanet_kernel=?, base_step=?, recovery=?, updated_at=? WHERE pool_id=?",
                 (now, now, chunk_idx, task_id, target_seed, target_autocast,
                  target_optimizer, target_steps, target_lr, target_warmup_steps,
-                 target_deltanet_kernel, base_step, now, pool_id),
+                 target_deltanet_kernel, base_step, json.dumps(recovery) if recovery else None, now, pool_id),
             )
 
-    def set_pool_weight_step(self, pool_id: str, weight_step: int) -> None:
+    def save_recovery(self, pool_id: str, clients: Iterable[str], recovery: dict) -> None:
+        """Commit a seat transition and its complete membership in one transaction."""
+        now = time.time()
         with self.store.transaction() as conn:
-            conn.execute("UPDATE pools SET weight_step=?, updated_at=? WHERE pool_id=?",
-                         (int(weight_step), time.time(), pool_id))
+            updated = conn.execute("UPDATE pools SET recovery=?, updated_at=? "
+                                   "WHERE pool_id=? AND status='training'",
+                                   (json.dumps(recovery, allow_nan=False), now, pool_id))
+            if updated.rowcount != 1:
+                raise ValueError("Pool is no longer training")
+            members = list(clients)
+            for row in conn.execute("SELECT client_key FROM pool_members WHERE pool_id=?", (pool_id,)).fetchall():
+                if row["client_key"] not in members:
+                    conn.execute("DELETE FROM pool_members WHERE pool_id=? AND client_key=?",
+                                 (pool_id, row["client_key"]))
+            conn.executemany("INSERT INTO pool_members(pool_id,client_key,position,joined_at) "
+                             "VALUES(?,?,?,?) ON CONFLICT(pool_id,client_key) DO UPDATE SET position=excluded.position",
+                             [(pool_id, key, i, now) for i, key in enumerate(members)])
+
+    def set_pool_weight_step(self, pool_id: str, weight_step: int, pinned_hf: Optional[dict] = None) -> None:
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE pools SET weight_step=?, pinned_hf=?, updated_at=? WHERE pool_id=?",
+                         (int(weight_step), json.dumps(pinned_hf) if pinned_hf else None, time.time(), pool_id))
 
     def set_pool_status(self, pool_id: str, status: str, *, power: Optional[bool] = None) -> None:
         with self.store.transaction() as conn:
@@ -205,7 +223,15 @@ class SchedulingService:
             "AND delta_path IS NOT NULL ORDER BY created_at",
             (row["pool_id"],),
         )
+        def optional_record(column):
+            try:
+                value = json.loads(row[column] or "null")
+                return value if isinstance(value, dict) else None
+            except ValueError:
+                return None
+
         return PoolView(
+            recovery=optional_record("recovery"), pinned_hf=optional_record("pinned_hf"),
             pool_id=row["pool_id"], round=row["round"], status=row["status"],
             clients=tuple(m["client_key"] for m in members), hardware_sig=hardware_sig,
             created_at=row["created_at"], last_activity=row["last_activity"],

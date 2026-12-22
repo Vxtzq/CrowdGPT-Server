@@ -20,7 +20,8 @@ sys.path.insert(0, str(ROOT))
 from orchestrator import Orchestrator  # noqa: E402
 
 TREE = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
-FUNCS = ("_persist_round_state", "_persist_pool_created", "_persist_pool_join", "_persist_pool_activated",
+FUNCS = ("_persist_rescue", "_pool_network_tag", "_client_ip_for", "_rescue_seat_fits",
+         "_take_rescue_seat", "_pool_contains_same_actor", "_user_id_from_key", "_persist_round_state", "_persist_pool_created", "_persist_pool_join", "_persist_pool_activated",
          "_persist_pool_weight_step", "_persist_pool_removed", "_persist_submission",
          "_restore_orchestrator_state", "_build_task_payload", "_maybe_complete_pool", "_pool_cleanup_tick",
          "_task_alive_for", "_stale_pool_scale", "_after_member_left", "_open_rescue_seat", "_rescue_deadline")
@@ -42,7 +43,12 @@ class Server:
             "log": logging.getLogger("test_round_restore"), "ORCH": self.orch, "global_step": step,
             "pool_lock": threading.RLock(), "shard_lock": threading.RLock(),
             "pools": {}, "client_pool_map": {}, "ready_pools": [], "task_tickets": {}, "active_clients": {},
-            "db": {"tasks": {}}, "LEGACY_CLIENT_LR": 1e-4,
+            "db": {"tasks": {}}, "LEGACY_CLIENT_LR": 1e-4, "HF_ENABLED": True, "HF_REPO_ID": "model",
+            "BLOCK_COORDINATOR_WEIGHT_STREAMS": False, "MODEL_CONFIG": {"maxSeqLen": 4096},
+            "client_hardware": {key: {"client_ip": f"192.0.2.{i}"} for i, key in enumerate((A, B, C), 1)},
+            "_pools_compatible": lambda *a, **k: True, "_clear_waiting": lambda c: None,
+            "_norm_opt": lambda o: o, "_client_opt_caps": lambda c: (True, True),
+            "_measured_tok_s": lambda hw, ac: 3000,
             "round_state": {"current_round": round_no, "round_start_time": time.time() - 600,
                             "round_duration_hours": 3.0, "participating_clients": {}},
             "CROSS_CHECK": {"TARGET_LOCAL_STEPS": 500, "TARGET_BATCH_SIZE": 2, "TARGET_ACCUM_STEPS": 8,
@@ -161,12 +167,13 @@ def test_member_that_never_comes_back_is_still_evicted(tmp_path):
     assert [p["pool_id"] for p in new.completed] == ["p1"]
 
 
-def test_restored_pool_gets_no_rescue_seat(tmp_path):
-    """The rescue seat is not saved, so after a restart the pool may already have had its one."""
+def test_legacy_pool_with_unknown_rescue_history_cannot_get_an_extra_seat(tmp_path):
     old = Server(tmp_path, step=100)
     old._persist_round_state()
     old.deliver(old.train("p1", A, B, base_step=100), A)
 
+    with old.orch.store.transaction() as conn:
+        conn.execute("UPDATE pools SET recovery=NULL")
     new = restart(old, step=100)
     assert new.pools["p1"]["base_step"] == 100
     new.active_clients[B] -= 901
@@ -174,6 +181,71 @@ def test_restored_pool_gets_no_rescue_seat(tmp_path):
 
     assert "rescue" not in new.pools["p1"]
     assert [p["pool_id"] for p in new.completed] == ["p1"]
+
+
+def test_unused_open_and_claimed_rescue_survive_restarts(tmp_path):
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    pool = old.train("p1", A, B, base_step=100)
+    _payload_ns(old, 99)
+    old.ns["_build_hf_weights_metadata"] = lambda *a, **kw: {"step": 99, "revision": "immutable", "repo": "model"}
+    _hand_out_pinned(old, pool, A)
+    old.deliver(pool, A)
+
+    new = restart(old, step=101)
+    new.active_clients[B] -= 901
+    new._pool_cleanup_tick()
+    seat = new.pools["p1"]["rescue"]
+    assert seat["open"] and not new.completed
+
+    reopened = restart(new, step=102)
+    p = reopened.pools["p1"]
+    assert p["clients"] == [A] and p["left"] == [B] and p["rescue"] == seat
+    assert reopened._take_rescue_seat(B, (), None) is None
+    # The first member has not polled again. Still enforce IP separation.
+    reopened.client_hardware.pop(A)
+    reopened.client_hardware[C]["client_ip"] = "192.0.2.1"
+    assert reopened._take_rescue_seat(C, (), None) is None
+    reopened.client_hardware[C]["client_ip"] = "192.0.2.3"
+    assert reopened._take_rescue_seat(C, (), None) is p
+    _hand_out(reopened, p, C, hf_step=102)
+    assert p["pinned_hf"]["revision"] == "immutable"
+    assert p["weight_step"] == 99
+
+    claimed = restart(reopened, step=103)
+    saved = claimed.pools["p1"]
+    assert saved["clients"] == [A, C] and not saved["rescue"]["open"]
+    assert saved["rescue"]["deadline"] == seat["deadline"]
+    assert claimed._take_rescue_seat(B, (), None) is None
+    assert not claimed._maybe_complete_pool(saved)
+    claimed.deliver(saved, C)
+    assert claimed._maybe_complete_pool(saved)
+    assert set(saved["deltas"]) == {A, C}
+
+
+def test_two_results_saved_before_restart_complete_on_first_cleanup(tmp_path):
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    pool = old.train("p1", A, B, base_step=100)
+    for client in (A, B):
+        old.deliver(pool, client)
+    new = restart(old, step=101)
+    new._pool_cleanup_tick()
+    assert [pool["pool_id"] for pool in new.completed] == ["p1"]
+
+
+def test_missing_original_checkpoint_blocks_restored_claim(tmp_path):
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    p = old.train("p1", A, B, base_step=100)
+    p["weight_step"] = 100
+    old._persist_pool_weight_step(p)
+    old.deliver(p, A)
+    new = restart(old, step=105)
+    new.active_clients[B] -= 901
+    new._pool_cleanup_tick()
+    assert "rescue" not in new.pools["p1"]
+    assert new._take_rescue_seat(C, (), None) is None
 
 
 def test_member_that_already_delivered_is_free_for_another_pool(tmp_path):
@@ -207,6 +279,10 @@ def _payload_ns(server: Server, hf_step: int) -> None:
 
 def _hand_out(server: Server, pool: dict, client: str, hf_step: int) -> None:
     _payload_ns(server, hf_step)
+    _hand_out_pinned(server, pool, client)
+
+
+def _hand_out_pinned(server, pool, client):
     try: server._build_task_payload(pool, client)
     except (KeyError, NameError): pass      # the rest of the payload does not matter here
 
@@ -245,7 +321,7 @@ def test_database_written_by_the_previous_version_is_still_restored(tmp_path):
     old.orch.store.close()
     with sqlite3.connect(tmp_path / "state.sqlite3") as conn:
         have = {r[1] for r in conn.execute("PRAGMA table_info(pools)")}
-        for column in {"base_step", "weight_step"} & have:
+        for column in {"base_step", "weight_step", "recovery", "pinned_hf"} & have:
             conn.execute(f"ALTER TABLE pools DROP COLUMN {column}")
     conn.close()
 
