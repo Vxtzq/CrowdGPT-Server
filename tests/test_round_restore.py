@@ -93,6 +93,17 @@ def restart(old: Server, *, step: int) -> Server:
     return new
 
 
+def test_in_flight_pool_keeps_scheduled_offer_on_restart(tmp_path):
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    pool = old.train("p1", A, B)
+    pool.update(target_lr=2.2e-4, target_warmup_steps=10)
+    old._persist_pool_activated(pool)
+    restored = restart(old, step=101).pools["p1"]
+    assert restored["target_lr"] == 2.2e-4
+    assert restored["target_warmup_steps"] == 10
+
+
 def test_round_is_restored_after_the_step_advanced(tmp_path):
     """Online mode moves global_step once per batch of pools; the round stays the same."""
     old = Server(tmp_path, step=100)
