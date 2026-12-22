@@ -84,7 +84,7 @@ class UploadToAggregationTest(unittest.TestCase):
         deltas = Path(self.tmp) / "deltas"
         deltas.mkdir()
         self._saved = {k: getattr(server, k) for k in (
-            "MODEL_SIZE", "ENG_NUM_BUCKETS", "global_weights", "global_engram_weights",
+            "MODEL_SIZE", "ENG_DIM", "ENG_NUM_BUCKETS", "global_weights", "global_engram_weights",
             "global_step", "get_current_user", "handle_checkpoints", "load_model_weights",
             "load_engram_weights", "round_state", "db", "pools", "task_tickets",
             "client_hardware", "ready_pools", "ORCH", "CLIENT_CODEC", "CLIENT_SPARSE_FRAC",
@@ -112,6 +112,8 @@ class UploadToAggregationTest(unittest.TestCase):
         server.save_global_state = lambda: None
         server.DELTA_TEMP_DIR = deltas
         server.MODEL_CONFIG["dim"] = ENG_DIM
+        server.MODEL_CONFIG["engramDim"] = ENG_DIM
+        server.ENG_DIM = ENG_DIM
         server.ENG_NUM_BUCKETS = ENG_BUCKETS
         server.global_weights = torch.zeros(MODEL_SIZE, dtype=torch.float32)
         server.global_engram_weights = torch.zeros(ENG_BUCKETS * ENG_DIM, dtype=torch.float32)

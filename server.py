@@ -52,7 +52,7 @@ import json as _dg_json
 from pathlib import Path as _dg_Path
 
 _DG_BASE = _dg_Path(__file__).resolve().parent
-_DG_MODEL_VERSION = (_dg_os.getenv("CROWDGPT_MODEL_VERSION", "v1.6") or "v1.6").strip().lower()
+_DG_MODEL_VERSION = _dg_os.getenv("CROWDGPT_MODEL_VERSION", "").strip().lower() or "v1.7"
 _DG_IS_V17 = _DG_MODEL_VERSION in ("v1.7", "1.7")
 _DG_STATE_ENV = (_dg_os.getenv("CROWDGPT_STATE_DIR") or "").strip()
 _DG_STATE = _dg_Path(_DG_STATE_ENV) if _DG_STATE_ENV else ((_DG_BASE / "runs" / "v1.7") if _DG_IS_V17 else _DG_BASE)
@@ -134,7 +134,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.6"
+SERVER_VERSION = "3.7"
 
 import numpy as np
 import torch
@@ -198,8 +198,8 @@ from public_log import PUB, PublicLog   # public event log + loss history
 from password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer, mailbox, recovery_page
 
 def _normalize_model_version(raw: Optional[str]) -> str:
-    """Normalize CROWDGPT_MODEL_VERSION ('v1.6' default, or 'v1.7')."""
-    v = (raw or "v1.6").strip().lower()
+    """Default to Crowd-v1.7. Legacy runs must explicitly select v1.6."""
+    v = (raw or "").strip().lower() or "v1.7"
     if v in ("1.6", "v1.6"):
         return "v1.6"
     if v in ("1.7", "v1.7"):
@@ -246,9 +246,8 @@ def _resolve_object_dir(data_dir: Path, model_version: str, env_override: str = 
         return Path(root) / "objects"
     return data_dir / "objects"
 
-# Single server-side architecture switch. Defaults to 'v1.6' so Crowd-v1.7 stays
-# completely dormant until the operator flips CROWDGPT_MODEL_VERSION=v1.7.
-MODEL_VERSION = _normalize_model_version(os.getenv("CROWDGPT_MODEL_VERSION", "v1.6"))
+# An updated launcher without an explicit model flag must stay on the v1.7 run.
+MODEL_VERSION = _normalize_model_version(os.getenv("CROWDGPT_MODEL_VERSION"))
 DATA_ROOT = (os.getenv("CROWDGPT_DATA_ROOT", "") or "").strip()
 
 # ============ CONFIGURATION ============

@@ -23,6 +23,7 @@ ENV/
 !.env.example
 
 # Runtime data and generated server outputs
+/runs/
 /checkpoints/
 /data/
 /chunks/
