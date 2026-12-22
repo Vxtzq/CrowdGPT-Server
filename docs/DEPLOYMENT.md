@@ -1,5 +1,8 @@
 # Deploying an orchestrator
 
+For v1.7, see [optional client LR warmup and decay](V17_WSD.md) before the first
+training step. Installing it with scheduling disabled lets you turn it on later.
+
 ## What lives where
 
 `server.py` derives every path from its own location: the SQLite database, the
