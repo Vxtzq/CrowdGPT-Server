@@ -64,7 +64,8 @@ class AggregationV2Test(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory(prefix="aggv2_")
         self.addCleanup(scratch.cleanup)
         self.tmp = scratch.name
-        self._full_model_config = server.MODEL_CONFIG.copy()
+        # The packing and init-norm references below describe the 657M SotaGPT layout.
+        self._full_model_config = server.MODEL_PRESETS["v1.6"].copy()
         self._events = []
         environment = patch.dict(os.environ)
         environment.start()
@@ -75,7 +76,9 @@ class AggregationV2Test(unittest.TestCase):
         fixture = patch.multiple(
             server,
             MODEL_SIZE=MODEL_SIZE,
-            MODEL_CONFIG={**server.MODEL_CONFIG, "dim": ENG_DIM},
+            # Deltas from write_delta use the fixture width, independent of the model preset.
+            MODEL_CONFIG={**server.MODEL_CONFIG, "dim": ENG_DIM, "engramDim": ENG_DIM},
+            ENG_DIM=ENG_DIM,
             ENG_NUM_BUCKETS=ENG_BUCKETS,
             global_weights=torch.zeros(MODEL_SIZE, dtype=torch.float32),
             global_engram_weights=torch.zeros(ENG_BUCKETS * ENG_DIM, dtype=torch.float32),
