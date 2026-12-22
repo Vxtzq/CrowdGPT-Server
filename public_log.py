@@ -43,6 +43,8 @@ class PublicLog:
         self.show_usernames = os.getenv("CROWDGPT_PUBLIC_LOG_USERNAMES", "1") == "1"
         self._lock = threading.Lock()
         self._events = collections.deque(maxlen=max_events_mem)
+        # One bucket per second, independent of the public tail's event limit.
+        self._work = {}
         self.resolver = None              # server sets: uuid -> username
         self._salt = self._load_salt()
         self._round_samples = []          # (loss, tokens, pool_id) of cross-checked deltas of the CURRENT round
@@ -64,13 +66,23 @@ class PublicLog:
             return secrets.token_hex(16)
 
     def _load(self):
-        try:
-            if self.events_file.exists():
-                with open(self.events_file, "r", encoding="utf-8") as f:
-                    for line in f.readlines()[-self._events.maxlen:]:
-                        try: self._events.append(json.loads(line))
-                        except Exception: pass
-        except Exception: pass
+        now = int(time.time())
+        for path in (self.events_file.with_suffix(".jsonl.1"), self.events_file):
+            try:
+                if not path.exists() or (path != self.events_file and path.stat().st_mtime <= now - 3600):
+                    continue
+                with path.open(encoding="utf-8") as f:
+                    for line in f:
+                        try:
+                            ev = json.loads(line)
+                            if not isinstance(ev, dict): continue
+                            if path == self.events_file: self._events.append(ev)
+                            if type(ev.get("ts")) is int and now - 3600 < ev["ts"] <= now:
+                                self._record_work(ev)
+                        except ValueError:
+                            continue
+            except OSError:
+                continue
         try:
             if self.loss_file.exists():
                 d = json.loads(self.loss_file.read_text())
@@ -98,12 +110,41 @@ class PublicLog:
             if username: return _scrub(username, 24)
         return "user-" + hashlib.sha256((self._salt + s).encode()).hexdigest()[:6]
 
+    # ---------- trailing hour of volunteer work ----------
+    def _record_work(self, ev):
+        kind = ev.get("type")
+        if kind not in ("submission", "pool_passed"): return
+        ts = ev["ts"]
+        if len(self._work) >= 3600 and ts not in self._work:
+            self._work = {s: v for s, v in self._work.items() if ts - 3600 < s <= ts}
+        counts = self._work.setdefault(ts, [0, 0])
+        i = 0 if kind == "submission" else 1
+        value = ev.get("workIds")
+        # A pre-upgrade event without a count makes that metric unknown until
+        # it leaves the window. Never silently turn a partial hour into zero.
+        if type(value) is not int or value <= 0:
+            counts[i] = None
+        elif counts[i] is not None:
+            counts[i] += value
+
+    def hourly_throughput(self):
+        """Counts by arrival and by pool verdict, both over (now-3600, now]."""
+        with self._lock:
+            now = int(time.time())
+            rows = [v for s, v in self._work.items() if now - 3600 < s <= now]
+            def total(i):
+                if any(v[i] is None for v in rows): return None
+                return sum(v[i] for v in rows)
+            return {"asOf": now, "windowSeconds": 3600,
+                    "submittedTokens": total(0), "checkedTokens": total(1)}
+
     # ---------- events ----------
     def event(self, etype: str, **fields):
         try:
             ev = {"t": _now_iso(), "ts": int(time.time()), "type": str(etype)[:32]}
             for k, v in fields.items():
                 if any(b in k.lower() for b in _BAD_KEYS): continue
+                if k == "workIds" and (type(v) is not int or v <= 0): continue
                 if isinstance(v, bool) or v is None: ev[k] = v
                 elif isinstance(v, int): ev[k] = v
                 elif isinstance(v, float): ev[k] = round(v, 5) if v == v and abs(v) != float("inf") else None
@@ -111,6 +152,7 @@ class PublicLog:
             line = json.dumps(ev, ensure_ascii=False)
             with self._lock:
                 self._events.append(ev)
+                self._record_work(ev)
                 try:
                     if self.events_file.exists() and self.events_file.stat().st_size > self.rotate_bytes:
                         os.replace(self.events_file, self.events_file.with_suffix(".jsonl.1"))
