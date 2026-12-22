@@ -188,6 +188,7 @@ class ThroughputCapTest(_Base):
         self.assertIn(f"{_vram_steps(21.9)}→{steps}", pacing)
         etype, fields = self.ns["PUB"].events[-1]
         self.assertEqual(etype, "pool_start")
+        self.assertEqual((fields["batchSize"], fields["seqLen"]), (BS, SEQ))
         self.assertEqual((fields["steps"], fields["tok_s"], fields["vram_steps"]),
                          (steps, 450, _vram_steps(21.9)))
 

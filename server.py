@@ -1812,11 +1812,22 @@ def _persist_pool_join(pool: dict, client_key: str):
     except Exception as e:
         log.warning(f"⚠️ pool join persist failed: {e}")
 
+def _pool_network_tag(pool_id: str, address: str) -> str:
+    # Remember same-network conflicts even when a delivered peer never polls
+    # after restart. Tags stay in private pool state and expire with the pool.
+    return hashlib.sha256(f"{pool_id}:{address}".encode()).hexdigest() if address else ""
+
+
 def _persist_pool_activated(pool: dict):
+    # A formerly forming pool activated after a restart is a new assignment.
+    pool.pop("restored", None)
     if ORCH is None: return
     try:
+        pool["network_tags"] = [_pool_network_tag(pool["pool_id"], _client_ip_for(c))
+                                for c in pool.get("clients", [])]
         ORCH.scheduling.activate_pool(
             pool["pool_id"], chunk_idx=pool.get("chunk_idx"), task_id=pool.get("task_id"),
+            recovery={"version": 1, "network_tags": pool["network_tags"]},
             target_seed=pool.get("target_seed"), target_autocast=pool.get("target_autocast"),
             target_optimizer=pool.get("target_optimizer"), target_steps=pool.get("target_steps"),
             target_lr=pool.get("target_lr"),
@@ -1829,8 +1840,21 @@ def _persist_pool_activated(pool: dict):
 
 def _persist_pool_weight_step(pool: dict):
     if ORCH is None: return
-    try: ORCH.scheduling.set_pool_weight_step(pool["pool_id"], pool["weight_step"])
+    try: ORCH.scheduling.set_pool_weight_step(pool["pool_id"], pool["weight_step"], pool.get("pinned_hf"))
     except Exception as e: log.warning(f"⚠️ pool weight step persist failed: {e}")
+
+def _persist_rescue(pool: dict) -> bool:
+    """Save both membership and the single-use seat under pool_lock."""
+    if ORCH is None: return True
+    if pool.get("restored") and not pool.get("recovery_known"): return False
+    state = {k: pool[k] for k in ("rescue", "left", "left_why", "network_tags") if k in pool}
+    try:
+        ORCH.scheduling.save_recovery(pool["pool_id"], pool["clients"], {"version": 1, **state})
+        return True
+    except Exception as e:
+        log.warning(f"Could not persist rescue for {pool['pool_id']}: {e}")
+        return False
+
 
 def _persist_pool_status(pool: dict, status: Optional[str] = None):
     if ORCH is None: return
@@ -2098,6 +2122,13 @@ def _restore_orchestrator_state() -> bool:
                     "power": pv.power,
                 }
                 if pv.activated_at: p["activated_at"] = pv.activated_at
+                recovery = pv.recovery or {}
+                if recovery.get("version") == 1:
+                    p["recovery_known"] = True
+                    for k in ("left", "left_why", "network_tags", "rescue"):
+                        if k in recovery: p[k] = recovery[k]
+                    if pv.pinned_hf and pv.pinned_hf.get("step") == pv.weight_step:
+                        p["pinned_hf"] = pv.pinned_hf
                 pools[pv.pool_id] = p
                 for c in pv.clients:
                     # Nobody could poll while the server was down. Count the silence from now, or
@@ -2108,7 +2139,7 @@ def _restore_orchestrator_state() -> bool:
                     db["tasks"][pv.task_id] = {
                         "poolId": pv.pool_id, "shardId": pv.pool_id,
                         "chunkIdx": pv.chunk_idx, "round": pv.round,
-                        "createdAt": int(pv.created_at * 1000), "poolClients": list(pv.clients),
+                        "createdAt": int((pv.activated_at or pv.created_at) * 1000), "poolClients": list(pv.clients),
                         "targetSeed": pv.target_seed,
                         "targetLocalSteps": pv.target_steps or CROSS_CHECK["TARGET_LOCAL_STEPS"],
                         "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
@@ -4288,10 +4319,14 @@ def _throughput_step_cap(pool_id: str, clients: list, steps: int, precision: Opt
 def _round_time_left_s() -> float:
     """Seconds until the round the coordinator is serving closes (inf if unconfigured)."""
     try:
-        if "round_duration_hours" not in round_state or "round_start_time" not in round_state:
-            return float("inf")
-        return (round_state["round_duration_hours"] * 3600.0
-                - (time.time() - round_state["round_start_time"]))
+        end = float("inf")
+        if "round_duration_hours" in round_state and "round_start_time" in round_state:
+            end = round_state["round_start_time"] + round_state["round_duration_hours"] * 3600.0
+        # The watchdog closes at the earlier of the normal and admin deadlines.
+        forced = round_state.get("force_end_at")
+        if forced is not None:
+            end = min(end, forced)
+        return end - time.time()
     except Exception:
         return float("inf")
 
@@ -4409,7 +4444,10 @@ def _activate_pool(pool: dict):
     _persist_pool_activated(pool)
     pace = {"tok_s": round(slowest_tok_s), "vram_steps": vram_steps} if slowest_tok_s else {}
     if tok_s_assumed: pace["tok_s_assumed"] = True
-    PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx, steps=target_steps, autocast=pool_autocast, target_lr=pool_lr, target_warmup_steps=pool_warmup, power_solo=bool(pool.get("power")), **pace)
+    PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx,
+              steps=target_steps, batchSize=CROSS_CHECK["TARGET_BATCH_SIZE"], seqLen=MODEL_CONFIG["maxSeqLen"],
+              autocast=pool_autocast, target_lr=pool_lr, target_warmup_steps=pool_warmup,
+              power_solo=bool(pool.get("power")), **pace)
     log.info(f"🎯 Pool {pool_id} activated → chunk {chunk_idx}, {len(pool['clients'])} clients, "
              f"seed {target_seed}, steps={target_steps}, "
              f"autocast={pool_autocast}, optimizer={pool_optimizer}, lr={pool_lr:g}, warmup={pool_warmup}")
@@ -4806,7 +4844,13 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     _base_step = pool.get("base_step")
     if _base_step is None:
         _base_step = _task_meta.get("baseStep")
-    hf = _build_hf_weights_metadata("bf16", target_step=_base_step)
+    # A newer upload can otherwise change the base for a late peer or a
+    # replacement after restart. Only pin immutable, server-generated HF metadata.
+    hf = pool.get("pinned_hf")
+    if hf is None or not HF_ENABLED or hf.get("repo") != HF_REPO_ID:
+        hf = _build_hf_weights_metadata("bf16", target_step=_base_step)
+    if hf and hf.get("revision") and pool.get("weight_step") is None:
+        hf = pool.setdefault("pinned_hf", hf)
     if hf is not None and hf.get("step") is not None:
         _reported_step = int(hf["step"])
     elif _base_step is not None and int(_base_step) in _WEIGHT_SNAPSHOTS:
@@ -5180,22 +5224,34 @@ def _maybe_complete_pool(pool: dict) -> bool:
         # The member list no longer says how many deltas to wait for: it can be one short
         # (seat still open) or one long (the slow member races the rescuer).
         if n >= MATCHMAKING["POOL_SIZE"] or (n >= 1 and time.time() > rescue["deadline"]):
+            if n < MATCHMAKING["POOL_SIZE"]: pool["closed_by"] = "rescue_deadline"
             pool["status"] = "completing"; return True
         return False
     age = time.time() - pool.get("activated_at", time.time())
     timed_out = age > MATCHMAKING["POOL_COMPLETE_S"]
     if n >= len(pool["clients"]):
+        if pool.get("left_why") and n < MATCHMAKING["POOL_SIZE"]:
+            pool["closed_by"] = next(reversed(pool["left_why"].values()))
         pool["status"] = "completing"; return True
     if timed_out and n >= 1:
+        # A first upload can race the minute cleanup tick at the deadline.
+        if n == 1 and _open_rescue_seat(pool, "deadline", time.time()):
+            return False
+        pool["closed_by"] = "deadline"
         pool["status"] = "completing"; return True
     return False
 
 def _rescue_deadline(pool: dict, now: float) -> Optional[float]:
     """When a rescue seat opened now would have to be done, or None if this pool can't have one."""
     if not MATCHMAKING.get("RESCUE_ENABLED", False): return None
-    # The rescue seat is not saved, so a pool reloaded after a restart may already have had its
-    # one: those keep the old rule.
-    if pool.get("power") or pool.get("restored") or "rescue" in pool: return None
+    if pool.get("power") or "rescue" in pool: return None
+    # Pre-migration rows cannot prove that their one replacement is unused.
+    if pool.get("restored"):
+        if not pool.get("recovery_known"): return None
+        # The local snapshot ring is empty on boot. A matching step number
+        # alone does not establish that a durable copy of the base exists.
+        pin = pool.get("pinned_hf")
+        if not pin or not HF_ENABLED or pin.get("repo") != HF_REPO_ID: return None
     base = pool.get("base_step")
     if base is None or global_step - int(base) > CROWDGPT_MAX_STALE_STEPS // 2: return None
     left = _round_time_left_s() - ROUND_END_MARGIN_S
@@ -5208,6 +5264,9 @@ def _open_rescue_seat(pool: dict, reason: str, now: float) -> bool:
     if deadline is None: return False
     pool["rescue"] = {"reason": reason, "opened_at": now, "deadline": deadline,
                       "open": True, "by": None, "taken_at": None}
+    if not _persist_rescue(pool):
+        del pool["rescue"]
+        return False
     PUB.event("pool_rescue", pool=pool["pool_id"], state="opened", reason=reason)
     log.info(f"🛟 Pool {pool['pool_id']}: rescue seat open ({reason}), "
              f"{(deadline - now) / 60:.0f} min to deliver, {len(pool['deltas'])} delta(s) in")
@@ -5219,17 +5278,19 @@ def _after_member_left(pool: dict, reason: str, now: float) -> bool:
     if (pool["clients"] and len(pool["clients"]) < MATCHMAKING["POOL_SIZE"]
             and _open_rescue_seat(pool, reason, now)):
         return False
+    _persist_rescue(pool)
     if (pool.get("rescue") or {}).get("open"):
         return False   # a taker can still come before the rescue deadline
     n = len(pool["deltas"])
     if n >= 1 and n >= len(pool["clients"]):
+        pool["closed_by"] = reason
         pool["status"] = "completing"; return True
     return False
 
 def _pool_deadline(pool: dict, now: float) -> float:
     """When the coordinator stops waiting for this pool's deltas (epoch seconds)."""
     rescue = pool.get("rescue")
-    if rescue: return float(rescue["deadline"])
+    if rescue: return min(float(rescue["deadline"]), now + _round_time_left_s())
     return min(float(pool.get("activated_at", now)) + MATCHMAKING["POOL_COMPLETE_S"],
                now + _round_time_left_s())
 
@@ -5248,7 +5309,8 @@ def _release_task(task_id: str, client_key: str, now: float) -> Tuple[str, Optio
         pool.setdefault("left", []).append(client_key)
         pool.setdefault("left_why", {})[client_key] = "released"
         if client_pool_map.get(client_key) == pid: client_pool_map.pop(client_key, None)
-        if ORCH is not None:
+        # New pools save departures and seat state together in _after_member_left.
+        if ORCH is not None and pool.get("restored") and not pool.get("recovery_known"):
             try: ORCH.scheduling.leave_pool(pid, client_key)
             except Exception as e: log.warning(f"⚠️ pool leave persist failed: {e}")
         log.info(f"↩️ {client_key}: handed task {task_id} back, leaving pool {pid} "
@@ -5268,6 +5330,13 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
     if not pool["clients"]: return False
     if client_key in pool.get("left", ()) or client_key in pool["clients"]: return False
     if now >= rescue["deadline"]: return False
+    if pool.get("restored"):
+        if not pool.get("recovery_known") or not MATCHMAKING.get("RESCUE_ENABLED"): return False
+        pin = pool.get("pinned_hf")
+        if not pin or not HF_ENABLED or pin.get("repo") != HF_REPO_ID: return False
+        tags = pool.get("network_tags") or []
+        tag = _pool_network_tag(pool["pool_id"], _client_ip_for(client_key))
+        if not tag or not tags or not all(tags) or tag in tags: return False
     # The joiner gets the pool's own base, but the live weights move on while the seat waits and
     # _stale_pool_scale damps the result for every step of that.
     base = pool.get("base_step")
@@ -5297,7 +5366,7 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
     bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
     need_s = (int(pool.get("target_steps") or 0) * bs * MODEL_CONFIG["maxSeqLen"] / tok_s
               + MATCHMAKING.get("RESCUE_DL_MARGIN_S", 300))
-    return need_s <= rescue["deadline"] - now
+    return need_s <= min(rescue["deadline"] - now, _round_time_left_s() - ROUND_END_MARGIN_S)
 
 def _take_rescue_seat(client_key: str, hw_sig: tuple, existing_solo: Optional[dict]) -> Optional[dict]:
     """Give client_key the oldest open rescue seat it fits, or None.  Caller holds pool_lock."""
@@ -5306,6 +5375,10 @@ def _take_rescue_seat(client_key: str, hw_sig: tuple, existing_solo: Optional[di
                    key=lambda p: p["rescue"]["opened_at"])
     pool = next((p for p in seats if _rescue_seat_fits(p, client_key, hw_sig, now)), None)
     if pool is None: return None
+    # Reserve durably before moving the volunteer out of their waiting pool.
+    claim = {**pool["rescue"], "open": False, "by": client_key, "taken_at": now}
+    if not _persist_rescue({**pool, "clients": [*pool["clients"], client_key], "rescue": claim}):
+        return None
     if existing_solo is not None and existing_solo is not pool:
         try: existing_solo["clients"].remove(client_key)
         except ValueError: pass
@@ -5315,8 +5388,7 @@ def _take_rescue_seat(client_key: str, hw_sig: tuple, existing_solo: Optional[di
     pool["clients"].append(client_key)
     pool["last_activity"] = now
     client_pool_map[client_key] = pool["pool_id"]
-    pool["rescue"].update(open=False, by=client_key, taken_at=now)
-    _persist_pool_join(pool, client_key)
+    pool["rescue"] = claim
     _clear_waiting(client_key)
     PUB.event("pool_rescue", pool=pool["pool_id"], state="taken", reason=pool["rescue"]["reason"])
     log.info(f"🛟 {client_key}: takes the rescue seat in pool {pool['pool_id']} "
@@ -5333,6 +5405,7 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
         return _run_power_solo_check(pool)
     # ── Mandatory: a single delta has no second opinion and is never merged ──
     if len(client_paths) < 2:
+        pool["discard_reason"] = "missing_peer"
         log.error(f"🚫 Pool {pool_id}: {len(client_paths)} delta(s) — a single delta is never "
                   f"merged, DISCARDING")
         for _, p in client_paths:
@@ -5374,6 +5447,7 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
         except Exception:
             _cc_all_sparse = False
         if not _mem_guard(0.4 if _cc_all_sparse else 0.8, f"pool {pool_id} cross-check"):
+            pool["discard_reason"] = "memory"
             log.error(f"❌ Pool {pool_id}: memory pressure — cross-check MANDATORY, DISCARDING all")
             for p in paths:
                 try: os.remove(p)
@@ -5391,6 +5465,7 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
 
     # ── Mandatory: need 2+ survivors ──
     if len(kept) < 2:
+        pool["discard_reason"] = "cross_check"
         log.error(f"❌ Pool {pool_id}: {len(paths)}→{len(kept)} survivors — cross-check FAILED, DISCARDING")
         for kp in kept:
             try: os.remove(kp)
@@ -5443,14 +5518,18 @@ def _pub_pool_result(pool: dict, survivors) -> None:
         pid = pool["pool_id"]; n_cl = len(pool["clients"]); n_sub = len(pool.get("deltas", {}))
         if not survivors:
             PUB.event("pool_discarded", pool=pid, clients=n_cl, submitted=n_sub, power_solo=bool(pool.get("power")),
-                      rescued=bool(pool.get("rescue")))
+                      rescued=bool(pool.get("rescue")), restored=bool(pool.get("restored")),
+                      reason=pool.get("discard_reason", "unverified"), closed_by=pool.get("closed_by"),
+                      rescue_reason=(pool.get("rescue") or {}).get("reason"))
             return
         samples = []
         for item in survivors:
             md = _delta_metadata(item[0]) or {}
-            samples.append((md.get("loss"), md.get("tokensProcessed") or md.get("tokens") or 1))
+            samples.append((md.get("loss"), md.get("tokensProcessed") or md.get("tokens") or 0))
         PUB.note_pool_losses(round_state["current_round"], pid, samples, global_step)
-        PUB.event("pool_passed", pool=pid, clients=n_cl, submitted=n_sub, survivors=len(survivors),
+        # Include every surviving delta, even when a client omitted its loss.
+        work = sum(n for _, n in samples) if all(type(n) is int and n > 0 for _, n in samples) else None
+        PUB.event("pool_passed", pool=pid, clients=n_cl, submitted=n_sub, survivors=len(survivors), workIds=work,
                   power_solo=bool(pool.get("power")), rescued=bool(pool.get("rescue")))
     except Exception: pass
 
@@ -5793,6 +5872,11 @@ def _pool_cleanup_tick():
                     _persist_pool_removed(pid)
 
             elif pool["status"] == "training":
+                # Both submissions can be durable before the completion worker starts.
+                if (pool.get("restored") and len(pool["deltas"]) >= MATCHMAKING["POOL_SIZE"]
+                        and _maybe_complete_pool(pool)):
+                    to_spawn.append(pool)
+                    continue
                 # A member that stopped polling will never deliver, so counting it in the
                 # completion target makes that target unreachable.  Until now the target was
                 # then only resolved by POOL_TIMEOUT_S (4h) — longer than a round — so the
@@ -6971,6 +7055,7 @@ def round_watchdog():
                     with pool_lock:
                         for pool in pools.values():
                             if pool["status"] == "training" and len(pool["deltas"]) >= 1:
+                                pool["closed_by"] = "round_end"
                                 pool["status"] = "completing"; to_force.append(pool)
                         for pid in list(pools.keys()):
                             pool = pools[pid]
@@ -7613,7 +7698,8 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                          f"norm={delta_norm:.2f}, cc={cc_used}, "
                          f"tgt_opt={_norm_opt(task_meta.get('targetOptimizer'))}, "
                          f"tokens={delta_metadata['tokensProcessed']:,})")
-                PUB.event("submission", user=PUB.who(client_key), tokens=delta_metadata["tokensProcessed"], pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
+                PUB.event("submission", user=PUB.who(client_key), workIds=delta_metadata["tokensProcessed"],
+                          pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
                 if _maybe_complete_pool(pool): pool_for_completion = pool
                 client_last_submit[client_key] = time.time()
             if pool_for_completion is not None: _spawn_pool_completion(pool_for_completion)
@@ -11358,6 +11444,8 @@ def get_stats(request: Request):
         **_wsd_status(),
         "totalParticipants": total_users, "totalContributions": lora_stats.get("total_submissions", 0),
         "activeGpus": active_gpus, "totalTokens": global_stats["totalTokens"],
+        "throughput": PUB.hourly_throughput(), "sequenceLength": MODEL_CONFIG["maxSeqLen"],
+        "activeClientWindowSeconds": FL_CONFIG["IP_TIMEOUT_S"],
         "trainingLossChange": training_loss_change, "yourContribution": your_contribution,
         "activeNow": active_gpus, "totalSteps": global_stats["totalSteps"], "globalStep": global_step,
         "modelSize": MODEL_SIZE, "lastLoss": global_stats["lastLoss"], "avgLoss": avg_loss,

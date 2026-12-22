@@ -886,6 +886,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "MODEL_CONFIG": {"maxSeqLen": 4096},
             "CROSS_CHECK": {"TARGET_BATCH_SIZE": 2},
             "MATCHMAKING": {"RESCUE_DL_MARGIN_S": 300},
+            "_round_time_left_s": lambda: 7200, "ROUND_END_MARGIN_S": 300,
             "CROWDGPT_MAX_STALE_STEPS": 10,
             "LEGACY_CLIENT_LR": 1e-4,
             "global_step": 10,
