@@ -213,3 +213,33 @@ def test_reload_without_history_fails_before_weight_swap(tmp_path, monkeypatch, 
         assert exc.value.status_code == 409
         assert server.global_step == 51 and server._wsd_progress == wsd.Progress(570 * B)
         reload_base.assert_not_called()
+
+
+@pytest.mark.parametrize("step", [-2, 1.5, True, "50"])
+def test_reload_requires_integer_step_or_latest(step):
+    with patch.multiple(server, _admin_ok=lambda _: True, _admin_secret=lambda *a: ""):
+        with pytest.raises(server.HTTPException) as exc:
+            server.reload_checkpoint(step=step)
+        assert exc.value.status_code == 400
+
+
+@pytest.mark.parametrize("name", ["model_step_50.json", "model_step_50.bin", "engram_step_50.bin"])
+def test_reload_rejects_linked_artifacts_before_weight_swap(tmp_path, name):
+    target = tmp_path / "other"
+    target.write_bytes(bytes(32))
+    try:
+        (tmp_path / name).symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"Symlinks unavailable on this filesystem: {exc}")
+    if name != "model_step_50.bin":
+        (tmp_path / "model_step_50.bin").write_bytes(bytes(32))
+    weights = torch.zeros(8)
+    with patch.multiple(server, WSD=wsd.Schedule(), _wsd_progress=wsd.Progress(570 * B),
+                        global_step=51, CHECKPOINT_DIR=tmp_path, global_weights=weights,
+                        MODEL_SIZE=8, _admin_ok=lambda _: True, _admin_secret=lambda *a: "",
+                        round_state={}):
+        with pytest.raises(server.HTTPException) as exc:
+            server.reload_checkpoint(step=50)
+        assert exc.value.status_code == 409 and exc.value.detail == "Invalid checkpoint file"
+        assert server.global_weights is weights and server.global_step == 51
+        assert server._wsd_progress == wsd.Progress(570 * B)

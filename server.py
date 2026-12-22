@@ -10748,6 +10748,8 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
     global global_weights, global_engram_weights, global_step
     global _wsd_progress
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if type(step) is not int or step < -1:
+        raise HTTPException(400, "Invalid checkpoint step")
     # Admin routes run in the threadpool, so a reload could otherwise swap the weights in the middle of a merge.
     with shard_lock:
         if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
@@ -10764,13 +10766,25 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
                         raise HTTPException(409, f"Cannot restore WSD progress: {exc}") from exc
                 load_global_state(); load_model_weights(); load_engram_weights()
             else:
-                cp_file = CHECKPOINT_DIR / f"model_step_{step}.bin"
-                if not cp_file.exists(): raise HTTPException(404, "Not found")
+                # The request selects an existing directory entry. Never use a
+                # request-derived path or follow links for any numbered artifact.
+                names = {f"model_step_{step}.bin", f"engram_step_{step}.bin"}
+                if globals().get("WSD"):
+                    names.add(f"model_step_{step}.json")
+                files = {}
+                for entry in CHECKPOINT_DIR.iterdir():
+                    if entry.name in names:
+                        if entry.is_symlink() or not entry.is_file():
+                            raise HTTPException(409, "Invalid checkpoint file")
+                        files[entry.name] = entry
+                cp_file = files.get(f"model_step_{step}.bin")
+                cp_eng_file = files.get(f"engram_step_{step}.bin")
+                if cp_file is None: raise HTTPException(404, "Not found")
                 if cp_file.stat().st_size != MODEL_SIZE * 4: raise HTTPException(400, "Size mismatch")
                 if globals().get("WSD"):
-                    meta = cp_file.with_suffix(".json")
+                    meta = files.get(f"model_step_{step}.json")
                     try:
-                        info = json.loads(meta.read_text(encoding="utf-8")) if meta.exists() else {}
+                        info = json.loads(meta.read_text(encoding="utf-8")) if meta is not None else {}
                         restored = token_wsd.Progress.restore(info, step, WSD.enabled)
                     except (OSError, ValueError, KeyError, TypeError) as exc:
                         raise HTTPException(409, f"Cannot restore WSD progress: {exc}") from exc
@@ -10782,8 +10796,7 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
                 global_weights = torch.from_numpy(buf); del buf
                 _dpc = globals().get("_drop_page_cache")
                 if callable(_dpc): _dpc(cp_file)
-                cp_eng_file = CHECKPOINT_DIR / f"engram_step_{step}.bin"
-                if cp_eng_file.exists() and cp_eng_file.stat().st_size == ENG_PARAMS * 4:
+                if cp_eng_file is not None and cp_eng_file.stat().st_size == ENG_PARAMS * 4:
                     globals()["global_engram_weights"] = None
                     if callable(_gt): _gt()
                     buf_eng = np.fromfile(cp_eng_file, dtype=np.float32)
