@@ -64,7 +64,8 @@ class AggregationV2Test(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory(prefix="aggv2_")
         self.addCleanup(scratch.cleanup)
         self.tmp = scratch.name
-        self._full_model_config = server.MODEL_CONFIG.copy()
+        # The packing and init-norm references below describe the 657M SotaGPT layout.
+        self._full_model_config = server.MODEL_PRESETS["v1.6"].copy()
         self._events = []
         environment = patch.dict(os.environ)
         environment.start()
@@ -75,7 +76,9 @@ class AggregationV2Test(unittest.TestCase):
         fixture = patch.multiple(
             server,
             MODEL_SIZE=MODEL_SIZE,
-            MODEL_CONFIG={**server.MODEL_CONFIG, "dim": ENG_DIM},
+            # Deltas from write_delta use the fixture width, independent of the model preset.
+            MODEL_CONFIG={**server.MODEL_CONFIG, "dim": ENG_DIM, "engramDim": ENG_DIM},
+            ENG_DIM=ENG_DIM,
             ENG_NUM_BUCKETS=ENG_BUCKETS,
             global_weights=torch.zeros(MODEL_SIZE, dtype=torch.float32),
             global_engram_weights=torch.zeros(ENG_BUCKETS * ENG_DIM, dtype=torch.float32),
@@ -534,6 +537,34 @@ class AggregationV2Test(unittest.TestCase):
         self.assertAlmostEqual(float(row.norm()), 1.0, places=3)
 
     # ------------------------------------------------------------------ norm guard
+    def test_wsd_tracks_only_applied_pools_even_when_disabled(self):
+        wsd = server.token_wsd
+        with patch.multiple(server, WSD=wsd.Schedule(), _wsd_progress=wsd.Progress()):
+            def delta(name, n, accepted=True):
+                p = self.delta_path(name)
+                return write_delta(p, [0.01] * MODEL_SIZE, tokens=n,
+                                   delta_norm=None if accepted else 0.)
+            server.apply_round_aggregation([
+                self.pool("one", [(delta("p", 80), .5), (delta("q", 80), .5)]),
+                self.pool("two", [(delta("r", 20), .5), (delta("bad", 200, False), .5)]),
+                self.pool("three", [(delta("also_bad", 900, False), 1.)]),
+            ])
+            self.assertEqual(server.global_step, 1)
+            self.assertEqual(server._wsd_progress.tokens, 100)
+            server.apply_round_aggregation([self.pool("none", [(delta("bad2", 99, False), 1.)])])
+            self.assertEqual(server._wsd_progress.tokens, 100)
+            self.assertEqual(server.global_step, 1)
+
+    def test_wsd_norm_revert_keeps_clock(self):
+        wsd = server.token_wsd
+        with patch.multiple(server, WSD=wsd.Schedule(True), _wsd_progress=wsd.Progress(99),
+                            global_weights=torch.ones(MODEL_SIZE)):
+            p = write_delta(self.delta_path("guard-wsd"), [1.0] * MODEL_SIZE, tokens=50)
+            server.apply_round_aggregation([self.pool("a", [(p, 1.)])])
+            self.assertEqual(server.global_step, 0)
+            self.assertEqual(server._wsd_progress.tokens, 99)
+            self.assertTrue(self._last_event("aggregation_reverted"))
+
     def test_norm_guard_reverts_and_does_not_advance(self):
         p = self.delta_path("guard")
         server.global_weights = torch.full((MODEL_SIZE,), 1.0)

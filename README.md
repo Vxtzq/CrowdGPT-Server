@@ -1,6 +1,8 @@
 # CrowdGPT-Server
 
-The coordinator of [CrowdGPT](https://github.com/Vxtzq/CrowdGPT). It matches volunteer clients into pools, hands out training tasks, checks and applies the weight deltas they upload, and publishes the model to Hugging Face ([Vxtzq/Crowd-v1.6](https://huggingface.co/Vxtzq/Crowd-v1.6)).
+The coordinator of [CrowdGPT](https://github.com/Vxtzq/CrowdGPT). It matches volunteer clients into pools, hands out training tasks, checks and applies the weight deltas they upload, and publishes the model to Hugging Face ([CrowdGPT/Crowd-v1.7](https://huggingface.co/CrowdGPT/Crowd-v1.7)).
+
+**Upgrading to server 3.7** — Python and Docker Compose default to Crowd-v1.7 when `CROWDGPT_MODEL_VERSION` is missing or blank. Set it to `v1.6` before starting if you intend to continue the legacy run. Keep the same persistent storage and any existing path overrides. The default v1.7 state lives under `runs/v1.7` in the data root or server directory. Verify `modelVersion` and `globalStep` at `/api/model_info` after restart. The version switch does not migrate or erase checkpoints.
 
 ## How it works
 
@@ -69,13 +71,15 @@ The server has its own version, `SERVER_VERSION` in `server.py`, shown in `/heal
 
 ## Data on disk
 
+A v1.7 run keeps its state in `runs/v1.7/` next to `server.py`, or in `runs/v1.7/` under `CROWDGPT_DATA_ROOT` when that is set, as in Docker. `CROWDGPT_STATE_DIR` picks another folder. A v1.6 run uses the server folder itself. Accounts and the log stay in the server folder in both cases.
+
 | Path | Contents |
 |---|---|
-| `checkpoints/` | Global model, engram and `global_state.json` |
-| `checkpoints/pending_deltas/` | Deltas waiting to be applied |
-| `pending_uploads/` | Uploads in progress; dropped after 30 minutes without activity |
+| `<state>/checkpoints/` | Global model, engram and `global_state.json` |
+| `<state>/checkpoints/pending_deltas/` | Deltas waiting to be applied |
+| `<state>/pending_uploads/` | Uploads in progress; dropped after 30 minutes without activity |
+| `<state>/orchestrator_state.sqlite3` | Orchestrator state (`CROWDGPT_ORCHESTRATOR_DB`) |
 | `users.json` | Accounts, statistics and flags |
-| `orchestrator_state.sqlite3` | Orchestrator state (`CROWDGPT_ORCHESTRATOR_DB`) |
 | `server.log` | Log |
 
 The open round, its training pools and the pools waiting to be applied are kept in `orchestrator_state.sqlite3` and come back after a restart, so clients in training keep their tasks. A batch that was being applied when the server stopped is not run again.
