@@ -633,6 +633,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         lock = threading.Lock()
         ns = _load_server_funcs(("_should_periodic_hf_upload",), {
             "Optional": Optional, "time": time,
+            "MODEL_VERSION": "v1.7",
             "HF_ENABLED": True,
             "round_state": {"is_aggregating": False},
             "hf_upload_lock": lock,
@@ -660,6 +661,34 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         ns["hf_revision_global_step"] = 3095
         self.assertFalse(fn(2600.0))
         self.assertTrue(fn(1000.0 + 7201.0))
+
+    def test_early_hf_uploads_keep_the_cooldown_and_expire_at_published_step_20(self):
+        ns = _load_server_funcs(("_should_periodic_hf_upload",), {
+            "Optional": Optional, "time": time, "MODEL_VERSION": "v1.7",
+            "HF_ENABLED": True, "round_state": {"is_aggregating": False},
+            "hf_upload_lock": threading.Lock(), "global_step": 1,
+            "hf_revision_global_step": 0, "last_hf_upload_time": 1000.0,
+            "_last_periodic_hf_attempt": 0.0, "HF_UPLOAD_MAX_STEPS": 20,
+            "HF_UPLOAD_MIN_INTERVAL_S": 1500.0, "HF_UPLOAD_INTERVAL_HOURS": 2.0,
+        })
+        due = ns["_should_periodic_hf_upload"]
+        self.assertFalse(due(2499.0))
+        self.assertTrue(due(2500.0))
+        with ns["hf_upload_lock"]:
+            self.assertFalse(due(2500.0))
+        ns["hf_revision_global_step"] = 1
+        self.assertFalse(due(8500.0))  # Nothing new to publish
+        ns.update(global_step=20, hf_revision_global_step=19)
+        self.assertTrue(due(2500.0))
+        ns["MODEL_VERSION"] = "v1.6"
+        self.assertFalse(due(2500.0))
+        ns.update(MODEL_VERSION="v1.7", HF_UPLOAD_MAX_STEPS=0)
+        self.assertFalse(due(2500.0))
+        ns.update(global_step=21, hf_revision_global_step=20, HF_UPLOAD_MAX_STEPS=20)
+        self.assertFalse(due(2500.0))
+        self.assertTrue(due(8200.0))  # Two-hour fallback
+        ns["global_step"] = 40
+        self.assertTrue(due(2500.0))
 
     def test_online_queue_coalesces_concurrent_pools_into_bounded_batches(self):
         log = logging.getLogger("test_online_coalesce")
