@@ -4485,7 +4485,10 @@ def _activate_pool(pool: dict):
     _persist_pool_activated(pool)
     pace = {"tok_s": round(slowest_tok_s), "vram_steps": vram_steps} if slowest_tok_s else {}
     if tok_s_assumed: pace["tok_s_assumed"] = True
-    PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx, steps=target_steps, autocast=pool_autocast, target_lr=pool_lr, target_warmup_steps=pool_warmup, power_solo=bool(pool.get("power")), **pace)
+    PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx,
+              steps=target_steps, batchSize=CROSS_CHECK["TARGET_BATCH_SIZE"], seqLen=MODEL_CONFIG["maxSeqLen"],
+              autocast=pool_autocast, target_lr=pool_lr, target_warmup_steps=pool_warmup,
+              power_solo=bool(pool.get("power")), **pace)
     log.info(f"🎯 Pool {pool_id} activated → chunk {chunk_idx}, {len(pool['clients'])} clients, "
              f"seed {target_seed}, steps={target_steps}, "
              f"autocast={pool_autocast}, optimizer={pool_optimizer}, lr={pool_lr:g}, warmup={pool_warmup}")
@@ -5524,9 +5527,11 @@ def _pub_pool_result(pool: dict, survivors) -> None:
         samples = []
         for item in survivors:
             md = _delta_metadata(item[0]) or {}
-            samples.append((md.get("loss"), md.get("tokensProcessed") or md.get("tokens") or 1))
+            samples.append((md.get("loss"), md.get("tokensProcessed") or md.get("tokens") or 0))
         PUB.note_pool_losses(round_state["current_round"], pid, samples, global_step)
-        PUB.event("pool_passed", pool=pid, clients=n_cl, submitted=n_sub, survivors=len(survivors),
+        # Include every surviving delta, even when a client omitted its loss.
+        work = sum(n for _, n in samples) if all(type(n) is int and n > 0 for _, n in samples) else None
+        PUB.event("pool_passed", pool=pid, clients=n_cl, submitted=n_sub, survivors=len(survivors), workIds=work,
                   power_solo=bool(pool.get("power")), rescued=bool(pool.get("rescue")))
     except Exception: pass
 
@@ -7689,7 +7694,8 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                          f"norm={delta_norm:.2f}, cc={cc_used}, "
                          f"tgt_opt={_norm_opt(task_meta.get('targetOptimizer'))}, "
                          f"tokens={delta_metadata['tokensProcessed']:,})")
-                PUB.event("submission", user=PUB.who(client_key), tokens=delta_metadata["tokensProcessed"], pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
+                PUB.event("submission", user=PUB.who(client_key), workIds=delta_metadata["tokensProcessed"],
+                          pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
                 if _maybe_complete_pool(pool): pool_for_completion = pool
                 client_last_submit[client_key] = time.time()
             if pool_for_completion is not None: _spawn_pool_completion(pool_for_completion)
@@ -11434,6 +11440,8 @@ def get_stats(request: Request):
         **_wsd_status(),
         "totalParticipants": total_users, "totalContributions": lora_stats.get("total_submissions", 0),
         "activeGpus": active_gpus, "totalTokens": global_stats["totalTokens"],
+        "throughput": PUB.hourly_throughput(), "sequenceLength": MODEL_CONFIG["maxSeqLen"],
+        "activeClientWindowSeconds": FL_CONFIG["IP_TIMEOUT_S"],
         "trainingLossChange": training_loss_change, "yourContribution": your_contribution,
         "activeNow": active_gpus, "totalSteps": global_stats["totalSteps"], "globalStep": global_step,
         "modelSize": MODEL_SIZE, "lastLoss": global_stats["lastLoss"], "avgLoss": avg_loss,
