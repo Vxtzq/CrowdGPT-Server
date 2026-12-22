@@ -1,6 +1,8 @@
 # CrowdGPT-Server
 
-The coordinator of [CrowdGPT](https://github.com/Vxtzq/CrowdGPT). It matches volunteer clients into pools, hands out training tasks, checks and applies the weight deltas they upload, and publishes the model to Hugging Face ([Vxtzq/Crowd-v1.6](https://huggingface.co/Vxtzq/Crowd-v1.6)).
+The coordinator of [CrowdGPT](https://github.com/Vxtzq/CrowdGPT). It matches volunteer clients into pools, hands out training tasks, checks and applies the weight deltas they upload, and publishes the model to Hugging Face ([CrowdGPT/Crowd-v1.7](https://huggingface.co/CrowdGPT/Crowd-v1.7)).
+
+**Upgrading to server 3.7** — Python and Docker Compose default to Crowd-v1.7 when `CROWDGPT_MODEL_VERSION` is missing or blank. Set it to `v1.6` before starting if you intend to continue the legacy run. Keep the same persistent storage and any existing path overrides. The default v1.7 state lives under `runs/v1.7` in the data root or server directory. Verify `modelVersion` and `globalStep` at `/api/model_info` after restart. The version switch does not migrate or erase checkpoints.
 
 ## How it works
 

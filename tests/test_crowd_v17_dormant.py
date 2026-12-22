@@ -73,14 +73,31 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
 
     def test_normalize_model_version(self):
         norm = self.ns["_normalize_model_version"]
-        self.assertEqual(norm(None), "v1.6")
-        self.assertEqual(norm(""), "v1.6")
+        self.assertEqual(norm(None), "v1.7")
+        self.assertEqual(norm(""), "v1.7")
+        self.assertEqual(norm("  "), "v1.7")
         self.assertEqual(norm("1.6"), "v1.6")
         self.assertEqual(norm("V1.6"), "v1.6")
         self.assertEqual(norm("1.7"), "v1.7")
         self.assertEqual(norm("v1.7"), "v1.7")
         with self.assertRaises(ValueError):
             norm("v1.8")
+
+    def test_missing_model_flag_selects_v17_repos_and_explicit_v16_still_works(self):
+        names = {"_DG_MODEL_VERSION", "_DG_IS_V17", "MODEL_VERSION", "HF_REPO_ID", "DATASET_REPO_ID"}
+        assignments = [n for n in TREE.body if isinstance(n, ast.Assign)
+                       and isinstance(n.targets[0], ast.Name) and n.targets[0].id in names]
+        code = compile(ast.Module(body=assignments, type_ignores=[]), str(SERVER), "exec")
+        for flag in (None, "", "  ", "v1.7", "v1.6"):
+            env = {} if flag is None else {"CROWDGPT_MODEL_VERSION": flag}
+            fake_os = SimpleNamespace(getenv=env.get)
+            ns = {"os": fake_os, "_dg_os": fake_os, "_normalize_model_version": self.ns["_normalize_model_version"]}
+            exec(code, ns)
+            legacy = flag == "v1.6"
+            self.assertEqual(ns["MODEL_VERSION"], "v1.6" if legacy else "v1.7")
+            self.assertEqual(ns["_DG_IS_V17"], not legacy)
+            self.assertEqual(ns["HF_REPO_ID"], "Vxtzq/Crowd-v1.6" if legacy else "CrowdGPT/Crowd-v1.7")
+            self.assertEqual(ns["DATASET_REPO_ID"], "Vxtzq/CrowdGPT" if legacy else "CrowdGPT/CrowdGPT-v2-600B")
 
     def test_v16_preset_untouched(self):
         v16 = self.presets["v1.6"]
@@ -369,7 +386,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         self.assertIn("CROWDGPT_DATA_ROOT=/data", dockerfile)
         self.assertNotIn("CROWDGPT_ORCHESTRATOR_DB=/data/orchestrator_state.sqlite3", dockerfile)
         self.assertNotIn("CROWDGPT_OBJECT_DIR=/data/objects", dockerfile)
-        self.assertIn("CROWDGPT_MODEL_VERSION", compose)
+        self.assertIn("${CROWDGPT_MODEL_VERSION:-v1.7}", compose)
 
     def test_offline_v17_never_fabricates_fake_chunks_and_recovers_when_hf_returns(self):
         import random
