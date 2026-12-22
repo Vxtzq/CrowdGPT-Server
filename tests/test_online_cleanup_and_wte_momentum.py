@@ -631,7 +631,7 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
 
     def test_should_periodic_hf_upload_gates_by_steps_cooldown_and_lock(self):
         lock = threading.Lock()
-        ns = _load_server_funcs(("_should_periodic_hf_upload",), {
+        ns = _load_server_funcs(("_hf_upload_steps", "_should_periodic_hf_upload"), {
             "Optional": Optional, "time": time,
             "MODEL_VERSION": "v1.7",
             "HF_ENABLED": True,
@@ -662,8 +662,8 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         self.assertFalse(fn(2600.0))
         self.assertTrue(fn(1000.0 + 7201.0))
 
-    def test_early_hf_uploads_keep_the_cooldown_and_expire_at_published_step_20(self):
-        ns = _load_server_funcs(("_should_periodic_hf_upload",), {
+    def test_early_hf_uploads_follow_published_step_and_keep_the_cooldown(self):
+        ns = _load_server_funcs(("_hf_upload_steps", "_should_periodic_hf_upload"), {
             "Optional": Optional, "time": time, "MODEL_VERSION": "v1.7",
             "HF_ENABLED": True, "round_state": {"is_aggregating": False},
             "hf_upload_lock": threading.Lock(), "global_step": 1,
@@ -684,11 +684,33 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         self.assertFalse(due(2500.0))
         ns.update(MODEL_VERSION="v1.7", HF_UPLOAD_MAX_STEPS=0)
         self.assertFalse(due(2500.0))
-        ns.update(global_step=21, hf_revision_global_step=20, HF_UPLOAD_MAX_STEPS=20)
+        ns.update(global_step=24, hf_revision_global_step=20, HF_UPLOAD_MAX_STEPS=20)
         self.assertFalse(due(2500.0))
         self.assertTrue(due(8200.0))  # Two-hour fallback
-        ns["global_step"] = 40
+        ns["global_step"] = 25
+        self.assertFalse(due(2499.0))
         self.assertTrue(due(2500.0))
+        # Crossing 1,000 live must not postpone the last five-step upload.
+        ns.update(global_step=1004, hf_revision_global_step=999)
+        self.assertTrue(due(2500.0))
+        ns.update(global_step=1019, hf_revision_global_step=1000)
+        self.assertFalse(due(2500.0))
+        ns["global_step"] = 1020
+        self.assertTrue(due(2500.0))
+
+    def test_hf_upload_steps_respect_configuration_and_legacy_models(self):
+        ns = _load_server_funcs(("_hf_upload_steps",), {
+            "MODEL_VERSION": "v1.7", "HF_UPLOAD_MAX_STEPS": 20,
+        })
+        steps = ns["_hf_upload_steps"]
+        self.assertEqual(steps(-1), 20)  # No published revision yet
+        self.assertEqual(steps(68), 5)
+        ns["HF_UPLOAD_MAX_STEPS"] = 3
+        self.assertEqual(steps(68), 3)
+        ns["HF_UPLOAD_MAX_STEPS"] = 0
+        self.assertEqual(steps(68), 0)
+        ns.update(MODEL_VERSION="v1.6", HF_UPLOAD_MAX_STEPS=20)
+        self.assertEqual(steps(68), 20)
 
     def test_online_queue_coalesces_concurrent_pools_into_bounded_batches(self):
         log = logging.getLogger("test_online_coalesce")
