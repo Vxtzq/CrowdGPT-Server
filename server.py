@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.19"
+SERVER_VERSION = "3.20"
 
 import numpy as np
 import torch
@@ -4115,6 +4115,10 @@ def _hw_signature(client_key: str) -> tuple:
     engine = str(hw.get("engine") or "").split("/", 1)[0]
     if engine:
         sig = sig + (None,) * (10 - len(sig)) + (engine,)
+    # A browser that trains Crowd-v1.7 with the desktop client's recipe (X-Client-Train-Recipe:
+    # desktop) carries it at index 11. Browser builds without it keep the signature they had.
+    if backend == "WEBGPU" and hw.get("train_recipe") == "desktop" and globals().get("MODEL_VERSION") == "v1.7":
+        sig = sig + (None,) * (11 - len(sig)) + ("desktop",)
     return sig
 
 def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: bool = False) -> bool:
@@ -4139,7 +4143,20 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: boo
 
     Arch is intentionally ignored (cross-arch tolerated at 5× threshold)."""
     if len(client_sig) < 4 or len(pool_sig) < 4: return False
-    if client_sig[0] != pool_sig[0]: return False  # backend exact
+    # Every client trains with the desktop recipe except a browser that did not say so (index 11),
+    # and an older browser build never pools with one on the desktop recipe.
+    def _recipe(sig):
+        if sig[0] != "WEBGPU": return "desktop"
+        return sig[11] if len(sig) > 11 and sig[11] else None
+    if _recipe(client_sig) != _recipe(pool_sig): return False
+    if client_sig[0] != pool_sig[0]:
+        # Backend exact, except that a browser on the desktop recipe may pair with an fp32 pool
+        # of another backend once the fallback wait is over. Browsers are too few to find each
+        # other, and with the same rows, accumulation, warmup and clipping in fp32 its delta
+        # matches a desktop member's. A bf16 pool is never pulled down to fp32 for it.
+        if not (allow_fallback and "WEBGPU" in (client_sig[0], pool_sig[0])
+                and str(client_sig[2]).lower() == "fp32" and str(pool_sig[2]).lower() == "fp32"):
+            return False
     # Pools saved before the Engram flag have 7-entry signatures; treat them as Engram pools.
     c_engram = client_sig[7] if len(client_sig) > 7 else True
     p_engram = pool_sig[7] if len(pool_sig) > 7 else True
@@ -10137,6 +10154,9 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "deltanet_kernel": ((request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower()
                             if (request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower() in ("fla", "torch")
                             else ""),
+        # The browser trainer sends "desktop" when it trains with the desktop client's recipe.
+        "train_recipe": ("desktop" if (request.headers.get("X-Client-Train-Recipe") or "").strip().lower() == "desktop"
+                         else ""),
         "last_seen": time.time(),
     }
     hw = client_hardware[client_key]

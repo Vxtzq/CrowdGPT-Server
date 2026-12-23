@@ -1,4 +1,5 @@
-"""WebGPU browser clients pool apart and always train in fp32."""
+"""WebGPU browser clients train in fp32 and pool apart, except a browser on the desktop recipe
+under the fallback wait."""
 import ast
 import re
 import unittest
@@ -45,6 +46,57 @@ class WebGpuPoolingTest(unittest.TestCase):
         self.assertEqual(a[2], "fp32")
         self.assertTrue(ns["_pools_compatible"](b, a))
         self.assertFalse(ns["_pools_compatible"](c, a))
+
+    def _sigs(self, ns, recipe="desktop", other_ac="fp32", other_backend="CPU"):
+        ns["MODEL_VERSION"] = "v1.7"
+        ns["client_hardware"]["web:a"] = {
+            "backend": "WEBGPU", "bs": 1, "autocast": "fp32", "optim": "adamw_fp32",
+            "gpu": "NVIDIA GeForce RTX 4070", "compute_cap": "", "deltanet_kernel": "torch",
+            "compiled": False, "train_recipe": recipe,
+        }
+        ns["client_hardware"]["web:old"] = {
+            "backend": "WEBGPU", "bs": 1, "autocast": "fp32", "optim": "adamw_fp32",
+            "gpu": "NVIDIA GeForce RTX 4070", "compute_cap": "", "deltanet_kernel": "torch",
+            "compiled": False,
+        }
+        ns["client_hardware"]["desk:a"] = {
+            "backend": other_backend, "bs": 2, "autocast": other_ac, "optim": "adamw_fp32",
+            "gpu": "", "compute_cap": "", "deltanet_kernel": "torch", "compiled": False,
+        }
+        return (ns["_hw_signature"]("web:a"), ns["_hw_signature"]("web:old"),
+                ns["_hw_signature"]("desk:a"))
+
+    def test_desktop_recipe_browser_pairs_with_fp32_desktop_only_after_fallback(self):
+        ns = _load()
+        web, _old, cpu = self._sigs(ns)
+        self.assertEqual(web[11], "desktop")
+        self.assertFalse(ns["_pools_compatible"](web, cpu))
+        self.assertFalse(ns["_pools_compatible"](cpu, web))
+        self.assertTrue(ns["_pools_compatible"](web, cpu, allow_fallback=True))
+        self.assertTrue(ns["_pools_compatible"](cpu, web, allow_fallback=True))
+        _web, _old, mps = self._sigs(_load(), other_backend="MPS")
+        self.assertTrue(ns["_pools_compatible"](web, mps, allow_fallback=True))
+
+    def test_desktop_recipe_browser_never_pulls_a_bf16_pool_down(self):
+        ns = _load()
+        web, _old, cuda = self._sigs(ns, other_ac="bf16", other_backend="CUDA")
+        self.assertFalse(ns["_pools_compatible"](web, cuda, allow_fallback=True))
+        self.assertFalse(ns["_pools_compatible"](cuda, web, allow_fallback=True))
+
+    def test_old_browser_build_stays_with_browsers_of_its_kind(self):
+        ns = _load()
+        web, old, cpu = self._sigs(ns)
+        self.assertEqual(len(old), 10)
+        self.assertFalse(ns["_pools_compatible"](old, cpu, allow_fallback=True))
+        self.assertFalse(ns["_pools_compatible"](old, web, allow_fallback=True))
+        self.assertFalse(ns["_pools_compatible"](web, old, allow_fallback=True))
+        self.assertTrue(ns["_pools_compatible"](old, ns["_hw_signature"]("web:old")))
+
+    def test_recipe_header_only_counts_on_v17(self):
+        ns = _load()
+        self._sigs(ns)
+        ns["MODEL_VERSION"] = "v1.6"
+        self.assertEqual(len(ns["_hw_signature"]("web:a")), 9)
 
     def test_pool_size_two_and_cross_check_default_on(self):
         source = SERVER.read_text(encoding="utf-8")
