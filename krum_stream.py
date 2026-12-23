@@ -9,6 +9,7 @@ returns the same values.
 """
 import json
 import math
+import os
 import struct
 import torch
 import numpy as np
@@ -614,7 +615,7 @@ def sparse_dot(i, vi, j, vj):
     hit = j[pp] == ip
     if not bool(hit.any()):
         return 0.0
-    return float((vi[ok][hit] * vj[pp[hit]]).sum().item())
+    return float((vi[ok][hit].double() * vj[pp[hit]].double()).sum().item())
 
 
 def _sparse_pairwise_sq_l2(dfs, max_ram_bytes=None):
@@ -835,6 +836,8 @@ def stream_add_base_delta_pair(weights, w_scale, extra, e_scale, df):
     extra[: df.model_size] += v * e_scale
 
 def read_engram_tail(df, dim):
+    if dim <= 0:
+        return None, None
     with open(df.path, "rb") as f:
         f.seek(df.base_offset + df.base_bytes)
         raw = f.read(4)
@@ -843,8 +846,17 @@ def read_engram_tail(df, dim):
         count = struct.unpack("<I", raw)[0]
         if count == 0:
             return None, None
-        idx = np.frombuffer(f.read(count * 4), dtype=np.uint32)
-        vals = torch.frombuffer(bytearray(f.read(count * dim * 2)), dtype=torch.uint16).view(torch.bfloat16).reshape(-1, dim)
+        remaining = os.fstat(f.fileno()).st_size - f.tell()
+        if remaining < count * (4 + dim * 2):
+            return None, None
+        idx_bytes = f.read(count * 4)
+        if len(idx_bytes) != count * 4:
+            return None, None
+        val_bytes = f.read(count * dim * 2)
+        if len(val_bytes) != count * dim * 2:
+            return None, None
+        idx = np.frombuffer(idx_bytes, dtype=np.uint32).copy()
+        vals = torch.frombuffer(bytearray(val_bytes), dtype=torch.uint16).view(torch.bfloat16).reshape(count, dim)
     return idx, vals
 
 def plan_round(*args, **kwargs):
