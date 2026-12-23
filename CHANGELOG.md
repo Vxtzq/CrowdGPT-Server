@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.13 - 2026-12-23
+
+### Changed
+- Crowd-v1.7 now uploads weights after five new global steps while the latest Hugging Face checkpoint is at step 20 through 999. The default cooldown stays at 25 minutes. The one-step startup rule still applies below step 20. From checkpoint 1,000 onward, the configured threshold applies again (20 by default). Smaller configured thresholds and zero to disable step-triggered uploads still work.
+
 ## 3.12 - 2026-12-23
 
 ### Changed

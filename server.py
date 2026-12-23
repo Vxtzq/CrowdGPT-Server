@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.12"
+SERVER_VERSION = "3.13"
 
 import numpy as np
 import torch
@@ -6326,8 +6326,7 @@ def _set_hf_revision(revision: Optional[str], step: int) -> bool:
     log.info(f"🤗 HF direct weights enabled: revision={revision[:12]} step={hf_revision_global_step} (ring={len(_HF_REVISIONS)})")
     return True
 
-# Allow serving HF weights across multi-step online intervals (default 128 gives ample margin
-# above 40-step HF uploads so clients never fall back to 2 GB coordinator streams during upload).
+# Allow serving HF weights across multi-step online intervals and while uploads run.
 HF_STALE_STEPS = max(0, _env_int("CROWDGPT_HF_STALE_STEPS", 128))
 # Routine HF uploads push only bf16 (2 GB, 3x faster & smaller); fp32 (4 GB) archives every 24h
 # by default (0 = every upload, <0 = never).
@@ -6343,25 +6342,29 @@ _HF_UPLOAD_TIMESTAMPS = {"fp32": 0.0, "ema": 0.0}
 _TASK_FLOW = {"streams": 0, "metadata_only": 0}
 
 
+def _hf_upload_steps(published_step: int) -> int:
+    """Choose the cadence from the last published weights, even across a restart."""
+    if MODEL_VERSION == "v1.7" and 0 <= published_step < 1000:
+        return min(HF_UPLOAD_MAX_STEPS, 1 if published_step < 20 else 5)
+    return HF_UPLOAD_MAX_STEPS
+
+
 def _should_periodic_hf_upload(now_ts: Optional[float] = None) -> bool:
     """Return True when online steps have drifted far enough behind HF to push a bf16 update."""
     if not HF_ENABLED or round_state.get("is_aggregating") or hf_upload_lock.locked():
         return False
     if int(global_step) <= 0:
         return False
-    steps_behind = int(global_step) - int(hf_revision_global_step)
+    published_step = int(hf_revision_global_step)
+    steps_behind = int(global_step) - published_step
     if steps_behind <= 0:
         return False
     now = time.time() if now_ts is None else float(now_ts)
     if _last_periodic_hf_attempt > 0.0 and (now - _last_periodic_hf_attempt) < 300.0:
         return False
     since_s = max(0.0, now - float(last_hf_upload_time))
-    # During v1.7 startup, make the first updates available to new pools.
-    # Keep the normal cooldown and switch back once HF has reached step 20.
-    early = MODEL_VERSION == "v1.7" and 0 <= hf_revision_global_step < 20
-    if HF_UPLOAD_MAX_STEPS > 0 and since_s >= HF_UPLOAD_MIN_INTERVAL_S and (
-        early or steps_behind >= HF_UPLOAD_MAX_STEPS
-    ):
+    threshold = _hf_upload_steps(published_step)
+    if 0 < threshold <= steps_behind and since_s >= HF_UPLOAD_MIN_INTERVAL_S:
         return True
     if HF_UPLOAD_INTERVAL_HOURS > 0 and since_s >= float(HF_UPLOAD_INTERVAL_HOURS) * 3600.0:
         return True
@@ -9794,7 +9797,7 @@ def get_round_status(request: Request):
                       "minDt": weight_ema_min_dt(), "pendingDt": round(float(_EMA.get("pending_dt", 0.0)), 4),
                       "updates": int(_EMA.get("updates", 0)), "step": int(_EMA.get("step", 0))},
         "hfStaleSteps": HF_STALE_STEPS, "hfRevisionsCached": len(_HF_REVISIONS),
-        "hfUploadSteps": HF_UPLOAD_MAX_STEPS, "staleDampHalfSteps": STALE_DAMP_HALF_STEPS,
+        "hfUploadSteps": _hf_upload_steps(hf_revision_global_step), "staleDampHalfSteps": STALE_DAMP_HALF_STEPS,
         "onlineQueueDepth": len(_online_agg_queue),
         "taskFlow": {"streams": _TASK_FLOW["streams"], "metadataOnly": _TASK_FLOW["metadata_only"],
                      "bytesPerStream": (MODEL_SIZE + ENG_PARAMS) * 2,
