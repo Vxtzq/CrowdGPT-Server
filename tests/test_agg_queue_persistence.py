@@ -137,9 +137,36 @@ def test_restored_entry_is_the_entry_that_was_queued(boot):
     after.ns["_restore_agg_queue"]()
 
     restored = after.queue[0]
-    assert restored["weight_step"] == 88 and restored["target_bs"] == 4
+    assert restored["weight_step"] == 88 and restored["target_bs"] == 2
     assert [tuple(d) for d in restored.pop("deltas")] == [tuple(d) for d in queued["deltas"]]
     assert restored == {k: v for k, v in queued.items() if k != "deltas"}
+
+
+def test_pool_target_bs_prefers_strict_target_batch_size_over_hardware_bucket(boot):
+    # A 48 GB GPU reports a large hardware batch bucket (e.g. 16), but strict mode
+    # (TARGET_BATCH_SIZE > 0) forces every pool member to train at TARGET_BATCH_SIZE.
+    srv = boot()
+    duo = srv.pool("p_big")
+    duo["hardware_sig"] = ("CUDA", 16)
+    solo = srv.pool("u_big", power=True)
+    solo["hardware_sig"] = ("CUDA", 32)
+
+    srv.finish_behind_a_running_batch(duo, solo)
+
+    assert [e["target_bs"] for e in srv.queue] == [2, 2]
+
+
+def test_pool_target_bs_uses_hardware_bucket_only_in_per_client_bs_mode(boot):
+    srv = boot()
+    srv.ns["CROSS_CHECK"] = {"TARGET_BATCH_SIZE": 0}
+    with_sig = srv.pool("p_per_client")
+    with_sig["hardware_sig"] = ("CUDA", 8)
+    without_sig = srv.pool("p_no_sig")
+    without_sig["hardware_sig"] = None
+
+    srv.finish_behind_a_running_batch(with_sig, without_sig)
+
+    assert [e["target_bs"] for e in srv.queue] == [8, 0]
 
 
 def test_applied_pools_are_not_applied_again(boot):

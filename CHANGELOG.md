@@ -4,6 +4,24 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.14 - 2026-12-23
+
+### New
+- Clients can name the program they run in an `X-Client-Engine` header, such as `crowdgpt-rs/0.1.0`. In `/api/stats`, `matchmaking.engines` counts members of forming and training pools per engine, and `pool_start` events list the engines of their members. Matching and verification ignore the header.
+
+## 3.13 - 2026-12-23
+
+### Changed
+- Crowd-v1.7 now uploads weights after five new global steps while the latest Hugging Face checkpoint is at step 20 through 999. The default cooldown stays at 25 minutes. The one-step startup rule still applies below step 20. From checkpoint 1,000 onward, the configured threshold applies again (20 by default). Smaller configured thresholds and zero to disable step-triggered uploads still work.
+
+## 3.12 - 2026-12-23
+
+### Changed
+- Crowd-v1.7 GPU matching now prefers pairs that retain BF16 and FLA for up to 180 seconds from the older waiter's arrival. Set `CROWDGPT_V17_FAST_WAIT_S=0` to skip this extra wait. The public statistics and pool log show assigned training modes.
+
+### Fixed
+- Activating a pool clears both participants' wait timers. Training time can no longer trigger an immediate fallback on the next assignment.
+
 ## 3.11 - 2026-12-23
 
 ### Fixed

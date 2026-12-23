@@ -10,6 +10,14 @@ A client calls `GET /fl/task` and joins a pool of two (`CROWDGPT_POOL_SIZE`) wit
 
 The model and the client are described in the [client repository](https://github.com/Vxtzq/CrowdGPT). The server side is explained on [Inside the server](https://crowdgpt.net/docs/inside-the-server/) and [Merging](https://crowdgpt.net/docs/merging/).
 
+### Crowd-v1.7 GPU matching
+
+For CUDA and ROCm the coordinator prefers pairs that can keep BF16 and the fused DeltaNet kernel (FLA). It checks the precision and kernel that both participants could actually run. When a pairing would lose BF16 or FLA, the default preference window is 180 seconds from the older participant's arrival. This includes the usual 90-second compatibility wait. A compatible pair can start immediately. A rescue seat still comes first, and the extra wait is waived near round end.
+
+Set `CROWDGPT_V17_FAST_WAIT_S=0` to keep the ranking without the extra wait. The starvation threshold caps the window. All existing compatibility and verification rules still apply. In `/api/stats`, `matchmaking.trainingTargets` counts active pools by assigned precision and kernel. The hardware breakdown describes the original pool signature. New `pool_start` events include `deltaNetKernel`, `bf16Capable` and `flaCapable` for v1.7.
+
+Clients that send `X-Client-Engine` (crowdgpt-rs does) are counted per engine in `matchmaking.engines`, and `pool_start` events carry an `engines` field when a member sent one. Nothing else reads the header.
+
 ## Requirements
 
 - Python 3.11 or 3.12 (the Docker image uses `python:3.12-slim`).

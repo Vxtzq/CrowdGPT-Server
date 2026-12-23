@@ -792,8 +792,9 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "_round_step_cap": lambda pid, clients, steps, precision=None: (steps, ""),
             "_round_time_left_s": lambda: 3600.0,
             "_persist_pool_activated": lambda pool: None,
+            "_WAITERS": {"u1": {"since": 1}},
         }
-        _load(("_reconcile_chunk_indices", "_ensure_dataset_initialized", "_activate_pool"), ns)
+        _load(("_reconcile_chunk_indices", "_ensure_dataset_initialized", "_clear_waiting", "_activate_pool", "_engine_counts"), ns)
         pool = {"pool_id": "p_cold", "clients": ["u1"], "status": "forming", "deltas": {}}
         # A failed preflight must not cause another lookup during activation,
         # even when the cleanup loop tries to activate an existing pool.
@@ -801,10 +802,12 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         with pool_lock:
             self.assertFalse(ns["_activate_pool"](pool))
         self.assertEqual(pool["status"], "forming")
+        self.assertIn("u1", ns["_WAITERS"])
         self.assertEqual(ns["db"]["tasks"], {})
         self.assertTrue(ns["_ensure_dataset_initialized"]())
         with pool_lock:
             self.assertTrue(ns["_activate_pool"](pool))
+        self.assertNotIn("u1", ns["_WAITERS"])
         self.assertTrue(dataset_info["initialized"])
         self.assertEqual(pool["status"], "training")
         self.assertEqual(events, [("hf", False, False), ("local", False, False)] * 2)
