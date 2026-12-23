@@ -9434,7 +9434,8 @@ async def _count_refusals(request: Request, call_next):
 
 @app.middleware("http")
 async def _stamp_country_middleware(request: Request, call_next):
-    stamp_client_country(request)
+    if request.url.path == "/health":
+        return await call_next(request)
     response = await call_next(request)
     stamp_client_country(request)
     return response
