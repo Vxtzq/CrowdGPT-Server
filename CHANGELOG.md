@@ -8,6 +8,11 @@ server.py and adds its entry here, and the running server shows its version in `
 
 ### Changed
 - New Crowd-v1.7 pools default to a client peak learning rate of 4e-4 after ten local optimizer steps of warmup. v1.6 and pools lacking rate or warmup support keep 1e-4. Set `CROWDGPT_TARGET_LR=0.0001` to retain the previous peak. A peak change clears the outer momentum buffer on next use.
+### Fixed
+- A pool's token budget uses the batch size its members were told to train at instead of the hardware batch bucket, so a large card can no longer count up to 16 times its tokens. (#137)
+- With the loss check on in online mode, a round end runs the held-out loss check and writes its checkpoints again, and a rejected round rolls back the momentum, EMA and cached weights with it. Pools that finish while a round is closing are applied by the round end or right after it. (#138)
+- Every admin weight swap drops all cached weight snapshots, so a task can no longer get the old weights at the same step. A run reset with pools_and_round also clears queued aggregations, tickets and the saved round and pool state, and a restore from Hugging Face no longer holds two copies of the weights in memory. (#139)
+- Two retries of the same upload chunk no longer share a temp file, and a chunk that arrives once finalize has started gets 409 instead of replacing a part. Bad X-Client-Oom-Downscales and X-Client-Vram-Gb values are ignored instead of failing the task request. (#140)
 
 ## 3.14 - 2026-12-23
 
