@@ -5853,14 +5853,19 @@ def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int,
     except Exception: pass
 
 
-def _drain_online_agg_queue() -> None:
+def _drain_online_agg_queue(force: bool = False) -> None:
     """Apply the queued online pools in bounded batches (<= ONLINE_AGG_MAX_BATCH).
 
     Pools that finished while _apply_lock was busy are coalesced instead of running N serial
-    single-pool aggregations back-to-back.
+    single-pool aggregations back-to-back. While round_watchdog is closing/evaluating a round
+    (round_state["is_aggregating"]), background callers leave entries queued until the round
+    rolls over unless ``force=True``.
     """
     with _apply_lock:
         while True:
+            _rs = globals().get("round_state")
+            if not force and isinstance(_rs, dict) and _rs.get("is_aggregating"):
+                break
             with pool_lock:
                 if not _online_agg_queue:
                     break
@@ -5868,6 +5873,10 @@ def _drain_online_agg_queue() -> None:
                 del _online_agg_queue[:ONLINE_AGG_MAX_BATCH]
             _persist_agg_started(batch)
             try:
+                _h = globals().get("HARDEN")
+                if isinstance(_h, dict) and _h.get("LOSS_CHECK_MODE") == "enforce":
+                    _erb = globals().get("_ensure_rollback_point")
+                    if callable(_erb): _erb()
                 _wait_no_serving()
                 apply_round_aggregation(batch)
             finally:
@@ -6387,6 +6396,10 @@ def _should_periodic_hf_upload(now_ts: Optional[float] = None) -> bool:
     """Return True when online steps have drifted far enough behind HF to push a bf16 update."""
     if not HF_ENABLED or round_state.get("is_aggregating") or hf_upload_lock.locked():
         return False
+    _h = globals().get("HARDEN")
+    if (globals().get("CROWDGPT_AGG_MODE") == "online"
+            and isinstance(_h, dict) and _h.get("LOSS_CHECK_MODE") == "enforce"):
+        return False
     if int(global_step) <= 0:
         return False
     published_step = int(hf_revision_global_step)
@@ -6870,6 +6883,7 @@ def handle_checkpoints():
             engram_ok = save_engram_weights()
             if not (base_ok and engram_ok):
                 raise OSError("Could not save both latest weight files")
+        globals()["_LAST_SAVED_STEP"] = int(global_step)
         if globals().get("WSD"):
             _record_wsd_checkpoint()
         with open(CHECKPOINT_DIR / f"model_step_{global_step}.json", 'w', encoding='utf-8') as f:
@@ -6914,9 +6928,19 @@ def _write_bf16(path, src, n, piece=10_000_000) -> str:
     return h.hexdigest()
 def _stage_candidate() -> dict:
     global _candidate_token
-    with shard_lock:
-        m_sha = _write_bf16(CANDIDATE_MODEL_FILE, global_weights, MODEL_SIZE)
-        e_sha = _write_bf16(CANDIDATE_ENGRAM_FILE, global_engram_weights, ENG_PARAMS)
+    _al = globals().get("_apply_lock")
+    if _al is not None: _al.acquire()
+    try:
+        with shard_lock:
+            _wl = globals().get("weights_lock")
+            if _wl is not None: _wl.acquire()
+            try:
+                m_sha = _write_bf16(CANDIDATE_MODEL_FILE, global_weights, MODEL_SIZE)
+                e_sha = _write_bf16(CANDIDATE_ENGRAM_FILE, global_engram_weights, ENG_PARAMS)
+            finally:
+                if _wl is not None: _wl.release()
+    finally:
+        if _al is not None: _al.release()
     _candidate_token = secrets.token_urlsafe(24)
     base = HARDEN["PUBLIC_URL"]
     return {"modelUrl": f"{base}/api/admin/candidate/model?token={_candidate_token}",
@@ -6973,19 +6997,67 @@ def _finish_with_loss_check(step_before: int) -> bool:
     if verdict == "reject" and mode == "enforce":
         PUB.event("loss_ratchet_reject", step=step, loss=loss, reason=reason)
         log.warning(f"🛑 LOSS RATCHET: step {step} REJECTED; rolling back to {step_before}")
-        with shard_lock:
-            reloaded = load_model_weights() and load_engram_weights()
-            if not reloaded:
-                log.error("🚨 LOSS RATCHET: rollback reload FAILED; in-memory weights still contain the rejected round")
-            with stats_lock: global_step = step_before
-            if reloaded and globals().get("WSD"):
-                _load_wsd_checkpoint()
+        _al = globals().get("_apply_lock")
+        if _al is not None: _al.acquire()
+        try:
+            with shard_lock:
+                _wl = globals().get("weights_lock")
+                if _wl is not None: _wl.acquire()
+                try:
+                    reloaded = load_model_weights() and load_engram_weights()
+                    if not reloaded:
+                        log.error("🚨 LOSS RATCHET: rollback reload FAILED; in-memory weights still contain the rejected round")
+                    else:
+                        with stats_lock: global_step = step_before
+                        if globals().get("WSD"):
+                            _load_wsd_checkpoint()
+                        _outer = globals().get("_OUTER")
+                        if isinstance(_outer, dict):
+                            _outer.update(grad=None, rounds=0)
+                            _outer["wte_zeroed"] = False
+                        _omf = globals().get("OUTER_MOMENTUM_FILE")
+                        if _omf is not None:
+                            try:
+                                if _omf.exists(): _omf.unlink()
+                                _om_meta = _omf.with_suffix(".meta.json")
+                                if _om_meta.exists(): _om_meta.unlink()
+                            except Exception as e:
+                                log.warning(f"could not remove {_omf.name} on rollback: {e}")
+                        _rst_ema = globals().get("_reset_weight_ema")
+                        if callable(_rst_ema): _rst_ema()
+                        _rst_dig = globals().get("_reset_round_base_digest")
+                        if callable(_rst_dig): _rst_dig()
+                finally:
+                    if _wl is not None: _wl.release()
+                if reloaded:
+                    _rel = globals().get("_release_weight_snapshot")
+                    if callable(_rel):
+                        try: _rel(purge_ring=True)
+                        except TypeError: _rel()
+                    _ring = globals().get("_WEIGHT_SNAPSHOTS")
+                    if isinstance(_ring, dict) and _ring:
+                        _unlink_fn = globals().get("_snapshot_unlink")
+                        for _k in [k for k in list(_ring.keys()) if isinstance(k, int) and k >= step_before]:
+                            _old = _ring.pop(_k, None)
+                            if callable(_unlink_fn): _unlink_fn(_old)
+            if reloaded:
+                _sgs = globals().get("save_global_state")
+                if callable(_sgs): _sgs()
+        finally:
+            if _al is not None: _al.release()
         _save_loss_state(); return False
     if verdict == "reject": log.warning(f"🟡 LOSS RATCHET: would reject ({reason})")
     else: log.info(f"🟢 LOSS RATCHET: accepted ({reason})")
     if loss is not None and math.isfinite(loss) and verdict == "accept":
         loss_ratchet_state["lastAcceptedLoss"] = loss; loss_ratchet_state["lastAcceptedStep"] = step
-    _save_loss_state(); handle_checkpoints(); return True
+    _save_loss_state()
+    _al = globals().get("_apply_lock")
+    if _al is not None: _al.acquire()
+    try:
+        handle_checkpoints()
+    finally:
+        if _al is not None: _al.release()
+    return True
 
 # ============ CHUNKED UPLOAD STATE ============
 _active_uploads: Dict[str, dict] = {}
@@ -7301,8 +7373,33 @@ def round_watchdog():
                     elif CROWDGPT_AGG_MODE == "online":
                         # Every pool already applied itself when it completed; this round still
                         # did work, so the chunk is consumed and must not be replayed on restart.
+                        _drain = globals().get("_drain_online_agg_queue")
+                        if callable(_drain):
+                            try: _drain(force=True)
+                            except TypeError: _drain()
                         success = _ROUND_TOKENS["seen"] > 0
+                        _h = globals().get("HARDEN")
+                        _lc_mode = _h.get("LOSS_CHECK_MODE", "off") if isinstance(_h, dict) else "off"
                         if not success: log.warning("⚠️ Round ended with no completed pools")
+                        elif _lc_mode != "off":
+                            step_before = None
+                            if _lc_mode == "enforce":
+                                _lss = globals().get("_LAST_SAVED_STEP")
+                                if type(_lss) is int and 0 <= _lss <= global_step:
+                                    step_before = _lss
+                            if step_before is None:
+                                _rss = round_state.get("round_start_step")
+                                if type(_rss) is int and 0 <= _rss <= global_step:
+                                    step_before = _rss
+                            if step_before is None:
+                                _lrs = globals().get("loss_ratchet_state")
+                                _las = _lrs.get("lastAcceptedStep") if isinstance(_lrs, dict) else None
+                                if type(_las) is int and 0 <= _las <= global_step:
+                                    step_before = _las
+                            if step_before is None:
+                                step_before = global_step
+                            if not _finish_with_loss_check(step_before):
+                                loss_rejected = True; success = False
                     else: log.warning("⚠️ Round ended with no completed pools")
                     ended_round_started_at = round_state["round_start_time"]
                     ended_step = global_step
@@ -7311,7 +7408,7 @@ def round_watchdog():
                     if _al is not None: _al.acquire()
                     try:
                         with shard_lock:
-                            if not ready and CROWDGPT_AGG_MODE == "online":
+                            if not ready and CROWDGPT_AGG_MODE == "online" and not loss_rejected:
                                 success = _ROUND_TOKENS["seen"] > 0
                             ended_step = global_step
                             # Smooth next round's per-pool token denominator with a 50/50 EMA
@@ -7339,6 +7436,7 @@ def round_watchdog():
                                     data_position["consumed_through_pos"] = data_position["permutationPos"] - 1
                                     log.info(f"✅ Pools consumed through pos {data_position['consumed_through_pos']}")
                             round_state["current_round"] += 1
+                            round_state["round_start_step"] = ended_step
                             round_state["round_start_time"] = time.time()
                             round_state["participating_clients"] = {}
                             round_state["aggregations_this_round"] = 0
@@ -7373,6 +7471,11 @@ def round_watchdog():
                     except Exception as e: log.error(f"❌ Status write error: {e}")
                     if HF_ENABLED and not loss_rejected:
                         threading.Thread(target=_bg_hf_upload_and_status, daemon=True).start()
+                    if CROWDGPT_AGG_MODE == "online" and globals().get("_online_agg_queue"):
+                        _drain = globals().get("_drain_online_agg_queue")
+                        if callable(_drain):
+                            try: _drain()
+                            except Exception as e: log.warning(f"⚠️ post-round online queue drain failed: {e}")
                 except Exception as agg_err:
                     log.error(f"❌ Aggregation Failed: {agg_err}")
                     import traceback; traceback.print_exc()
@@ -7383,6 +7486,7 @@ def round_watchdog():
                             round_state["is_aggregating"] = False
                             round_state["force_end_at"] = None
                             round_state["current_round"] += 1
+                            round_state["round_start_step"] = global_step
                             round_state["round_start_time"] = time.time()
                             round_state["participating_clients"] = {}
                             _persist_round_state()
@@ -9553,12 +9657,16 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
              f"elapsed={time.monotonic() - t_agg0:.1f}s (val={t_val:.1f}s base={t_base:.1f}s eng={t_eng:.1f}s)"
              + (f", pool_lag={[l for l, _o in lags]}" if lags else "")
              + (f", outer_momentum={mom} (wte={wte_mom}, dt={step_fraction:.4f}, decay={oscale.get('decay', 0.0):.5f}, x{oscale.get('factor', 1.0):.3f} update)" if ((mom > 0 or decoupled_wte) and oscale) else ""))
-    if HARDEN["LOSS_CHECK_MODE"] == "off":
+    if CROWDGPT_AGG_MODE == "online":
         # A checkpoint is 2.6 GB of model + 1.4 GB of engram.  Writing it per update would be
         # ~4 GB every few minutes in online mode; every AGG_CHECKPOINT_EVERY updates keeps the
-        # rollback point fresh without thrashing the disk.
-        if CROWDGPT_AGG_MODE != "online" or global_step % AGG_CHECKPOINT_EVERY == 0:
+        # rollback point fresh without thrashing the disk.  In enforce mode, defer checkpoint
+        # writes to _finish_with_loss_check() at round end so *_latest.bin remains the pre-round
+        # rollback point.
+        if HARDEN["LOSS_CHECK_MODE"] in ("off", "log") and global_step % AGG_CHECKPOINT_EVERY == 0:
             handle_checkpoints()
+    elif HARDEN["LOSS_CHECK_MODE"] == "off":
+        handle_checkpoints()
     gc.collect(); _trim_heap()
 
 # ============ FASTAPI + /fl/* ENDPOINTS ============
@@ -11208,7 +11316,33 @@ def admin_loss_ratchet(request: Request = None, secret: str = "", mode: str = ""
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     if mode:
         if mode not in ("off", "log", "enforce"): raise HTTPException(400, "mode must be off|log|enforce")
-        HARDEN["LOSS_CHECK_MODE"] = mode
+        prev_mode = HARDEN["LOSS_CHECK_MODE"]
+        if mode == "enforce" and prev_mode != "enforce":
+            _al = globals().get("_apply_lock")
+            if _al is not None: _al.acquire()
+            try:
+                _sl = globals().get("shard_lock")
+                if _sl is not None: _sl.acquire()
+                try:
+                    _rs_chk = globals().get("round_state")
+                    if isinstance(_rs_chk, dict) and _rs_chk.get("is_aggregating"):
+                        raise HTTPException(409, "Aggregation in progress, retry in a minute")
+                finally:
+                    if _sl is not None: _sl.release()
+                _slc = globals().get("save_latest_checkpoint")
+                if callable(_slc): _slc()
+                if _sl is not None: _sl.acquire()
+                try:
+                    _rs = globals().get("round_state")
+                    if isinstance(_rs, dict):
+                        _rs["round_start_step"] = global_step
+                    HARDEN["LOSS_CHECK_MODE"] = mode
+                finally:
+                    if _sl is not None: _sl.release()
+            finally:
+                if _al is not None: _al.release()
+        else:
+            HARDEN["LOSS_CHECK_MODE"] = mode
         log.warning(f"🔧 Loss ratchet mode → {mode}")
     return {"mode": HARDEN["LOSS_CHECK_MODE"], "failOpen": HARDEN["LOSS_FAIL_OPEN"],
             "tolerance": HARDEN["LOSS_TOLERANCE"], "evaluatorConfigured": bool(HARDEN["LOSS_CHECK_URL"]),
@@ -12145,6 +12279,7 @@ async def startup():
     # restore above overwrites from SQLite and every round end re-persists — so a persisted
     # 4.0 would otherwise survive this edit forever.  One operator edit must win.
     round_state["round_duration_hours"] = ROUND_CONFIG["MAX_ROUND_HOURS"]
+    round_state["round_start_step"] = global_step
     if restored:
         _persist_round_state()
     if not restored:
