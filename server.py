@@ -9778,6 +9778,28 @@ def _parse_client_batch_sizes(headers, model_version: str = "v1.6") -> Tuple[int
         bs_decl = 0
     return bs, bs_decl
 
+def _parse_nonneg_int_header(v, default: int = 0, max_val: int = 1_000_000) -> int:
+    if v is None:
+        return default
+    try:
+        n = int(str(v).strip())
+    except (TypeError, ValueError):
+        return default
+    if n < 0:
+        return default
+    return min(n, max_val)
+
+def _parse_nonneg_float_header(v, default: float = 0.0, max_val: float = 4096.0) -> float:
+    if v is None:
+        return default
+    try:
+        x = float(str(v).strip())
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(x) or x < 0.0:
+        return default
+    return min(x, max_val)
+
 def _reconcile_training_assignment(client_key: str, reported_kernel: str) -> bool:
     """Release an incompatible FLA task and report whether a live assignment remains."""
     with pool_lock:
@@ -9832,8 +9854,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         # Declared at startup; an OOM downscale lowers "bs" but not this, so a
         # volunteer that runs out of VRAM keeps one identity for its whole life.
         "bs_declared": _cli_bs_decl,
-        "oom_downscales": int(request.headers.get("X-Client-Oom-Downscales") or 0),
-        "vram_gb":   float(request.headers.get("X-Client-Vram-Gb")   or 0.0),
+        "oom_downscales": _parse_nonneg_int_header(request.headers.get("X-Client-Oom-Downscales")),
+        "vram_gb":   _parse_nonneg_float_header(request.headers.get("X-Client-Vram-Gb")),
         # Measured training throughput; None from clients that do not send it (or send junk).
         "tok_s":     _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec")),
         "tok_s_bf16": _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec-Bf16")),
@@ -10153,11 +10175,22 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
         _assert_upload_owner(up, request)
         up_dir = up["dir"]; up["last_activity"] = time.time()
         chunk_limit = up["chunk_size"]
-    part_tmp = up_dir / f"part_{index:06d}.tmp"
-    part_final = up_dir / f"part_{index:06d}.bin"
+    up_root = os.path.normpath(str(up_dir))
+    up_prefix = up_root if up_root.endswith(os.sep) else up_root + os.sep
+    def _chunk_path(name: str) -> Path:
+        full = os.path.normpath(os.path.join(up_root, name))
+        if not full.startswith(up_prefix):
+            raise HTTPException(400, "Invalid chunk path")
+        return Path(full)
+    part_tmp = _chunk_path(f"part_{index:06d}.{uuid.uuid4().hex}.tmp")
+    part_final = _chunk_path(f"part_{index:06d}.bin")
     h = hashlib.sha256(); size = 0
     try:
-        with open(part_tmp, 'wb') as f:
+        try:
+            f = open(part_tmp, 'wb')
+        except FileNotFoundError:
+            raise HTTPException(404, "Unknown uploadId")
+        with f:
             try:
                 async for chunk in request.stream():
                     size += len(chunk)
@@ -10169,40 +10202,26 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
         expected_sha = request.headers.get("X-Chunk-Sha256")
         if expected_sha and expected_sha.lower() != h.hexdigest():
             raise HTTPException(400, "Checksum mismatch")
-        try:
-            os.replace(part_tmp, part_final)
-        except FileNotFoundError:
-            # Concurrent retry for the same (uploadId, index) already won the race
-            # and renamed the file. If the resulting .bin looks right, treat this
-            # request as a successful duplicate instead of a 500.
-            if not (part_final.exists() and part_final.stat().st_size == size):
-                raise
-            with uploads_lock:
-                up = _active_uploads.get(uploadId)
-                if up:
-                    old = up["chunk_sizes"].get(index, 0)
-                    up["chunk_sizes"][index] = size
-                    up["bytes_received"] = up["bytes_received"] - old + size
-                    up["received"].add(index)
-                    up["last_activity"] = time.time()
-            return {"ok": True, "index": index, "size": size, "duplicate": True,
-                    "receivedChunks": len(up["received"]) if up else 0,
-                    "totalChunks": up["chunks"] if up else 0}
         with uploads_lock:
             up = _active_uploads.get(uploadId)
             if not up: raise HTTPException(404, "Unknown uploadId")
+            if up.get("status") != "open": raise HTTPException(409, "Upload not open")
             old = up["chunk_sizes"].get(index, 0)
             if up["bytes_received"] - old + size > up["total_bytes"]:
-                part_final.unlink(missing_ok=True)
                 raise HTTPException(413, "Upload larger than declared totalBytes")
+            try:
+                os.replace(part_tmp, part_final)
+            except FileNotFoundError:
+                raise HTTPException(404, "Unknown uploadId")
             up["chunk_sizes"][index] = size
             up["bytes_received"] = up["bytes_received"] - old + size
             up["received"].add(index); up["last_activity"] = time.time()
+            received_chunks = len(up["received"]); total_chunks = up["chunks"]
         if ORCH is not None:
             try: ORCH.submission.mark_chunk(uploadId, index, size=size)
             except Exception as e: log.warning(f"⚠️ chunk persist failed: {e}")
         return {"ok": True, "index": index, "size": size,
-                "receivedChunks": len(up["received"]), "totalChunks": up["chunks"]}
+                "receivedChunks": received_chunks, "totalChunks": total_chunks}
     finally:
         try:
             if part_tmp.exists(): part_tmp.unlink()
