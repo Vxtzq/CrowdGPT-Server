@@ -42,40 +42,48 @@ class SubmissionService:
         return data
 
     def mark_chunk(self, upload_id: str, index: int, *, size: int = 0) -> dict:
-        now = time.time()
-        row = self.store.query_one("SELECT * FROM uploads WHERE upload_id=?", (upload_id,))
-        if not row:
-            raise KeyError("unknown upload")
-        if row["state"] != "open":
-            raise ValueError("upload not open")
-        if index < 0 or index >= row["chunks"]:
-            raise ValueError("chunk out of range")
-        received = set(json.loads(row["received_chunks"] or "[]"))
-        received.add(int(index))
+        size = int(size)
         with self.store.transaction() as conn:
+            now = time.time()
+            row = conn.execute(
+                "SELECT * FROM uploads WHERE upload_id=?", (upload_id,)
+            ).fetchone()
+            if not row:
+                raise KeyError("unknown upload")
+            if row["state"] != "open":
+                raise ValueError("upload not open")
+            if index < 0 or index >= row["chunks"]:
+                raise ValueError("chunk out of range")
+            received = set(json.loads(row["received_chunks"] or "[]"))
+            received.add(int(index))
             conn.execute(
                 "UPDATE uploads SET received_chunks=?, updated_at=? WHERE upload_id=?",
                 (json.dumps(sorted(received)), now, upload_id),
             )
-        return {"index": int(index), "size": int(size), "receivedChunks": len(received),
-                "totalChunks": row["chunks"]}
+            total = row["chunks"]
+        return {"index": int(index), "size": size, "receivedChunks": len(received),
+                "totalChunks": total}
 
     def finalize_upload(self, upload_id: str) -> dict:
-        now = time.time()
-        row = self.store.query_one("SELECT * FROM uploads WHERE upload_id=?", (upload_id,))
-        if not row:
-            raise KeyError("unknown upload")
-        if row["state"] != "open":
-            raise ValueError("upload not open")
-        if row["expires_at"] < now:
-            raise ValueError("upload expired")
-        received = json.loads(row["received_chunks"] or "[]")
-        if len(received) != row["chunks"]:
-            raise ValueError("missing chunks")
         with self.store.transaction() as conn:
-            conn.execute("UPDATE uploads SET state='finalized', updated_at=? WHERE upload_id=?",
-                         (now, upload_id))
-        data = dict(row)
+            now = time.time()
+            row = conn.execute(
+                "SELECT * FROM uploads WHERE upload_id=?", (upload_id,)
+            ).fetchone()
+            if not row:
+                raise KeyError("unknown upload")
+            if row["state"] != "open":
+                raise ValueError("upload not open")
+            if row["expires_at"] < now:
+                raise ValueError("upload expired")
+            received = json.loads(row["received_chunks"] or "[]")
+            if len(received) != row["chunks"]:
+                raise ValueError("missing chunks")
+            conn.execute(
+                "UPDATE uploads SET state='finalized', updated_at=? WHERE upload_id=?",
+                (now, upload_id),
+            )
+            data = dict(row)
         data["received_chunks"] = received
         return data
 
@@ -110,14 +118,14 @@ class SubmissionService:
         Returns ``(submission, created)``.  A retry with the same content gets
         the original row and ``created=False``.
         """
-        existing = self.store.query_one(
-            "SELECT * FROM submissions WHERE content_sha256=?", (content_sha256,)
-        )
-        if existing:
-            return _submission(existing), False
-        now = time.time()
-        submission_id = uuid.uuid4().hex
         with self.store.transaction() as conn:
+            existing = conn.execute(
+                "SELECT * FROM submissions WHERE content_sha256=?", (content_sha256,)
+            ).fetchone()
+            if existing:
+                return _submission(existing), False
+            now = time.time()
+            submission_id = uuid.uuid4().hex
             conn.execute(
                 "INSERT INTO submissions(submission_id,ticket_id,round,pool_id,client_key,"
                 "user_uuid,content_sha256,delta_path,tokens,steps,loss_reported,status,"
@@ -126,7 +134,9 @@ class SubmissionService:
                  user_uuid, content_sha256, delta_path, int(tokens), int(steps),
                  loss_reported, status, now, now),
             )
-        row = self.store.query_one("SELECT * FROM submissions WHERE submission_id=?", (submission_id,))
+            row = conn.execute(
+                "SELECT * FROM submissions WHERE submission_id=?", (submission_id,)
+            ).fetchone()
         return _submission(row), True
 
     def load_submissions(self, *, round_no: Optional[int] = None,

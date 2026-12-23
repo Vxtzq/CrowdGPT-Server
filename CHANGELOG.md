@@ -4,13 +4,48 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
-## 3.8 - 2026-12-22
+## 3.12 - 2026-12-23
 
 ### Changed
 - Crowd-v1.7 GPU matching now prefers pairs that retain BF16 and FLA for up to 180 seconds from the older waiter's arrival. Set `CROWDGPT_V17_FAST_WAIT_S=0` to skip this extra wait. The public statistics and pool log show assigned training modes.
 
 ### Fixed
 - Activating a pool clears both participants' wait timers. Training time can no longer trigger an immediate fallback on the next assignment.
+
+## 3.11 - 2026-12-23
+
+### Fixed
+- A pool dissolved for duplicate members or dropped at the end of a round is also removed from the saved state, so a restart no longer brings it back. (#133)
+- Each request records the client's country once instead of twice, and `/health` no longer records it at all. (#134)
+- Signed round records and the node record carry the real server version, and a round record's base weights are the weights the round started from. (#135)
+
+## 3.10 - 2026-12-23
+
+### Fixed
+- The public log keeps fields that only look like an address, such as the clipped count of an aggregation, and names the account in refused and implausible-loss events like every other event does. (#127)
+- A task ticket can no longer be used twice by two requests that arrive at the same moment. (#128)
+- Looking up the ticket for a task is now safe while another request changes the ticket list. (#129)
+- `from orchestrator import LeaderboardService` works. (#130)
+- The Docker healthcheck probes `/health` instead of `/api/stats`, so a busy round no longer makes the container look unhealthy. (#131)
+
+## 3.9 - 2026-12-23
+
+### Fixed
+- Two requests for the same upload at the same time can no longer overwrite each other's chunks or finalize it twice, and a repeated submission gets the original record back. (#122)
+- Reloading, resetting or restoring the weights from the admin tools now waits for a running aggregation instead of racing it, and a full run reset can no longer lock up the server. (#123)
+- Resetting a Crowd-v1.7 run gives the engram the same starting values as a fresh start. (#124)
+- Expired task tickets are now cleared from memory instead of piling up. (#125)
+
+## 3.8 - 2026-12-22
+
+### New
+- `/api/stats` reports submitted and verified training throughput for the last hour separately, and the public log gives the work in each result and passed pool.
+
+### Fixed
+- A pool that lost a member keeps its replacement seat across a server restart, and a late first result can still bring in a replacement.
+
+### Removed
+- The temporary `[VOCAB-DIAG]` lines printed at startup. A checkpoint of the wrong size is still refused and logged when it is loaded.
 
 ## 3.7 - 2026-12-22
 

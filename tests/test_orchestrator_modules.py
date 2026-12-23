@@ -179,3 +179,16 @@ def test_two_connections_see_one_state(tmp_path):
         assert b.scheduling.get_pool("p9").clients == ("ip:a",)
     finally:
         a.close(); b.close()
+
+
+def test_all_exports_resolve():
+    import orchestrator
+    from orchestrator.leaderboard import LeaderboardService
+
+    missing = [name for name in orchestrator.__all__ if not hasattr(orchestrator, name)]
+    assert missing == [], f"missing __all__ exports: {missing}"
+    assert orchestrator.LeaderboardService is LeaderboardService
+    ns = {}
+    exec("from orchestrator import *", ns)
+    for name in orchestrator.__all__:
+        assert name in ns

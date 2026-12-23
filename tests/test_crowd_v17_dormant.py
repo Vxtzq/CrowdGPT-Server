@@ -84,7 +84,7 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
             norm("v1.8")
 
     def test_missing_model_flag_selects_v17_repos_and_explicit_v16_still_works(self):
-        names = {"_DG_MODEL_VERSION", "_DG_IS_V17", "MODEL_VERSION", "HF_REPO_ID", "DATASET_REPO_ID"}
+        names = {"MODEL_VERSION", "HF_REPO_ID", "DATASET_REPO_ID"}
         assignments = [n for n in TREE.body if isinstance(n, ast.Assign)
                        and isinstance(n.targets[0], ast.Name) and n.targets[0].id in names]
         code = compile(ast.Module(body=assignments, type_ignores=[]), str(SERVER), "exec")
@@ -95,7 +95,6 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
             exec(code, ns)
             legacy = flag == "v1.6"
             self.assertEqual(ns["MODEL_VERSION"], "v1.6" if legacy else "v1.7")
-            self.assertEqual(ns["_DG_IS_V17"], not legacy)
             self.assertEqual(ns["HF_REPO_ID"], "Vxtzq/Crowd-v1.6" if legacy else "CrowdGPT/Crowd-v1.7")
             self.assertEqual(ns["DATASET_REPO_ID"], "Vxtzq/CrowdGPT" if legacy else "CrowdGPT/CrowdGPT-v2-600B")
 

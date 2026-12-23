@@ -44,82 +44,6 @@ if _cap_os.environ.get("CROWDGPT_MALLOC_TUNE", "1") != "0":
     except Exception:
         pass   # musl / non-Linux: nothing to tune
 
-# ==================================================================
-# VOCAB DIAGNOSTIC — read-only. Remove after diagnosis.
-# ==================================================================
-import os as _dg_os
-import json as _dg_json
-from pathlib import Path as _dg_Path
-
-_DG_BASE = _dg_Path(__file__).resolve().parent
-_DG_MODEL_VERSION = _dg_os.getenv("CROWDGPT_MODEL_VERSION", "").strip().lower() or "v1.7"
-_DG_IS_V17 = _DG_MODEL_VERSION in ("v1.7", "1.7")
-_DG_STATE_ENV = (_dg_os.getenv("CROWDGPT_STATE_DIR") or "").strip()
-_DG_STATE = _dg_Path(_DG_STATE_ENV) if _DG_STATE_ENV else ((_DG_BASE / "runs" / "v1.7") if _DG_IS_V17 else _DG_BASE)
-_DG_CKPT = _DG_STATE / "checkpoints"
-_DG_DIM = 1536
-_DG_N_LAYERS = 24
-_DG_N_HEADS = 16
-_DG_N_KV_HEADS = 4
-_DG_HEAD_DIM = 96
-_DG_MLP_HIDDEN = 2560
-_DG_ENG_BUCKETS = 683593 if _DG_IS_V17 else 227865
-_DG_ENG_DIM = 512 if _DG_IS_V17 else _DG_DIM
-
-def _dg_rest_params():
-    d = _DG_DIM; r = 0
-    for _ in range(_DG_N_LAYERS):
-        r += d*2 + d*(_DG_N_HEADS*_DG_HEAD_DIM) + d*(_DG_N_KV_HEADS*_DG_HEAD_DIM)*2 + d*d + d*2
-        r += d*_DG_MLP_HIDDEN*2 + _DG_MLP_HIDDEN*d
-    return r + d*2
-
-_DG_REST = _dg_rest_params()
-_DG_ENG_PARAMS = _DG_ENG_BUCKETS * _DG_ENG_DIM
-_DG_V17_CORE_PARAMS = 661_049_233
-
-def _dg_vocab_from_params(p):
-    v = (p - _DG_REST) / _DG_DIM
-    return int(v) if v == int(v) and v > 0 else None
-
-def _dg_log(msg): print(f"[VOCAB-DIAG] {msg}", flush=True)
-
-_dg_log("=" * 72)
-if _DG_IS_V17:
-    _dg_log(f"model_version               = v1.7 (CrowdV17 6+8x2+6, core={_DG_V17_CORE_PARAMS:,})")
-else:
-    _dg_log(f"rest_params (non-vocab)     = {_DG_REST:,}")
-_dg_log(f"engram_params               = {_DG_ENG_PARAMS:,} ({_DG_ENG_BUCKETS:,} x {_DG_ENG_DIM})")
-_dg_log("=" * 72)
-
-def _dg_check(path, is_engram=False):
-    if not path.exists():
-        _dg_log(f"MISSING: {path.name}"); return
-    b = path.stat().st_size
-    _dg_log(f"{path.name}: {b:,} bytes")
-    if is_engram:
-        if b == _DG_ENG_PARAMS * 4: _dg_log("  -> fp32 engram OK")
-        elif b == _DG_ENG_PARAMS * 2: _dg_log("  -> bf16 engram OK")
-        else: _dg_log(f"  -> UNEXPECTED")
-        return
-    if _DG_IS_V17:
-        if b == _DG_V17_CORE_PARAMS * 4: _dg_log("  -> fp32 v1.7 core OK")
-        elif b == _DG_V17_CORE_PARAMS * 2: _dg_log("  -> bf16 v1.7 core OK")
-        else: _dg_log("  -> UNEXPECTED size for v1.7 core")
-        return
-    for db, lbl in ((4, "fp32"), (2, "bf16")):
-        if b % db: continue
-        v = _dg_vocab_from_params(b // db)
-        if v is not None:
-            tag = "OK" if v == 151669 else "STALE — needs migration"
-            _dg_log(f"  -> {lbl}, inferred vocab = {v}  [{tag}]"); return
-    _dg_log("  -> cannot infer vocab from size")
-
-if _DG_CKPT.exists():
-    _dg_check(_DG_CKPT / "model_latest.bin")
-    _dg_check(_DG_CKPT / "engram_latest.bin", is_engram=True)
-_dg_log("=" * 72)
-# ==================================================================
-
 import os, sys, io, json, zlib, gzip, time, struct, secrets, threading, requests
 import math, random, hashlib, uuid, shutil, tempfile, gc, atexit, re
 import asyncio, functools
@@ -134,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.8"
+SERVER_VERSION = "3.12"
 
 import numpy as np
 import torch
@@ -348,7 +272,8 @@ def _open_orchestrator():
             rec = local_node_record(ORCH.identity,
                 endpoints=[CROWDGPT_PUBLIC_URL or "http://localhost:5006"],
                 roles=["leader", "witness", "validator"],
-                software_version="3.2", started_at=datetime.now(timezone.utc).isoformat())
+                software_version=globals().get("SERVER_VERSION", "unknown"),
+                started_at=datetime.now(timezone.utc).isoformat())
             reg.register(rec)
             NODE_ID = rec["node_id"]
             log.info(f"🪪 Node identity: {NODE_ID}")
@@ -2013,12 +1938,18 @@ def _remember_ticket(client_key: str, task_id: str, ticket) -> None:
 def _ticket_for_task(client_key: str, task_id: str):
     """The ticket this client was given for this exact task, if it is still valid."""
     if not task_id: return None
-    t = tickets_by_task.get(_ticket_key(client_key, task_id))
-    if t is None: return None
-    if getattr(t, "expires_at", 0) < time.time():
-        tickets_by_task.pop(_ticket_key(client_key, task_id), None)
-        return None
-    return t
+    key = _ticket_key(client_key, task_id)
+    lock = globals().get("shard_lock")
+    if lock is not None: lock.acquire()
+    try:
+        t = tickets_by_task.get(key)
+        if t is None: return None
+        if getattr(t, "expires_at", 0) < time.time():
+            tickets_by_task.pop(key, None)
+            return None
+        return t
+    finally:
+        if lock is not None: lock.release()
 
 def _persist_ticket(client_key: str, task_id: str, pool: Optional[dict] = None):
     if ORCH is None: return None
@@ -2794,8 +2725,8 @@ shard_lock = threading.RLock()
 # Separate lock for multi-second global_weights/global_engram_weights mutations during
 # aggregation so /fl/task, _activate_pool (which holds pool_lock!), /fl/submit/finalize,
 # and /fl/round_status never stall behind disk-backed outer momentum or aggregation passes.
-# Lock hierarchy: pool_lock -> shard_lock -> weights_lock (never acquire shard_lock while
-# holding weights_lock).
+# Lock hierarchy: hf_upload_lock -> _apply_lock -> pool_lock -> shard_lock -> weights_lock -> stats_lock
+# (never acquire shard_lock while holding weights_lock, or pool_lock while holding shard_lock).
 weights_lock = threading.RLock()
 # In online mode apply_round_aggregation is called from the per-pool completion threads, so
 # several can be in flight at once.  shard_lock only serialises individual writes: pre_norm and
@@ -5663,6 +5594,64 @@ def _pub_pool_result(pool: dict, survivors) -> None:
                   power_solo=bool(pool.get("power")), rescued=bool(pool.get("rescue")))
     except Exception: pass
 
+# Pre-mutation base_weights digest for the active round, carried forward from the
+# previous round's aggregate_weights or captured lazily before the first weight update
+# of the round so base_weights reflects pre-round weights without hashing 4 GB twice.
+_ROUND_BASE_STATE: Dict[str, Optional[str]] = {"digest": None}
+
+def _reset_round_base_digest() -> None:
+    state = globals().get("_ROUND_BASE_STATE")
+    if isinstance(state, dict):
+        state["digest"] = None
+
+def _capture_round_base_digest() -> Optional[str]:
+    """Snapshot pre-mutation base_weights once per round when ORCH is active.
+
+    Mid-round restarts lose in-memory _ROUND_BASE_STATE, so a round that already
+    applied online steps before a restart starts its next capture from live weights.
+    """
+    state = globals().get("_ROUND_BASE_STATE")
+    if not isinstance(state, dict):
+        return None
+    if state.get("digest") is not None:
+        return state["digest"]
+    if globals().get("ORCH") is None or globals().get("global_weights") is None:
+        return None
+    try:
+        lock = globals().get("weights_lock")
+        if lock is not None:
+            with lock:
+                h = _model_digest()
+                step = int(globals().get("global_step", 0))
+        else:
+            h = _model_digest()
+            step = int(globals().get("global_step", 0))
+        state["digest"] = digest_of({"model": h, "step": step})
+    except Exception as e:
+        log.warning(f"⚠️ round base digest capture failed: {e}")
+    return state.get("digest")
+
+def _snapshot_round_digests_locked(step: int, success: bool) -> tuple[Optional[str], str, str]:
+    """Hash live weights and roll _ROUND_BASE_STATE forward to the next round.
+
+    Caller must hold _apply_lock so neither online aggregation nor admin weight
+    mutations can interleave with the digest snapshot and state rollover.
+    """
+    state = globals().get("_ROUND_BASE_STATE")
+    lock = globals().get("weights_lock")
+    if lock is not None:
+        with lock:
+            weights_hash = _model_digest()
+    else:
+        weights_hash = _model_digest()
+    agg_weights = digest_of({"model": weights_hash, "step": int(step)})
+    base_weights = state.get("digest") if isinstance(state, dict) else None
+    if not base_weights and not success:
+        base_weights = agg_weights
+    if isinstance(state, dict):
+        state["digest"] = agg_weights
+    return base_weights, agg_weights, weights_hash
+
 def _model_digest() -> str:
     h = hashlib.sha256()
     for t in (global_weights, global_engram_weights):
@@ -5756,30 +5745,55 @@ def _write_nutrition(rec: dict, rnd: int, eval_result: Optional[dict]) -> None:
         log.warning(f"⚠️ nutrition write failed: {exc}")
 
 def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools: int,
-                          held=None) -> None:
+                          held=None, weight_digests=None) -> None:
     if ORCH is None: return
     try:
+        base_state = globals().get("_ROUND_BASE_STATE")
         view = ORCH.scheduling.load_round(rnd)
-        if view is None: return
+        if view is None:
+            if weight_digests is None and isinstance(base_state, dict):
+                _al = globals().get("_apply_lock")
+                if _al is not None: _al.acquire()
+                try:
+                    base_state["digest"] = None
+                finally:
+                    if _al is not None: _al.release()
+            return
         opened = datetime.fromtimestamp(view.started_at, tz=timezone.utc).isoformat()
         closed = datetime.now(timezone.utc).isoformat()
         tickets_root, submissions_root, deltas_root = _round_roots(rnd)
         prev = None
         prior = ORCH.publication.all_rounds()
         if prior: prev = record_hash(prior[-1]["record"])
-        weights_hash = _model_digest()
+        if weight_digests is not None:
+            base_weights, agg_weights, weights_hash = weight_digests
+        else:
+            _al = globals().get("_apply_lock")
+            if _al is not None: _al.acquire()
+            try:
+                base_weights, agg_weights, weights_hash = _snapshot_round_digests_locked(
+                    view.global_step, success
+                )
+            finally:
+                if _al is not None: _al.release()
+        if not base_weights:
+            if not success:
+                base_weights = agg_weights
+            elif prior:
+                base_weights = prior[-1]["record"].get("aggregate_weights")
+            if not base_weights:
+                base_weights = digest_of({"model": weights_hash,
+                                          "step": view.global_step - (1 if success else 0)})
         rec = build_round_record(
             round_no=rnd, opened_at=opened, closed_at=closed,
-            base_weights=digest_of({"model": weights_hash,
-                                    "step": view.global_step - (1 if success else 0)}),
-            aggregate_weights=digest_of({"model": weights_hash,
-                                         "step": view.global_step}),
+            base_weights=base_weights,
+            aggregate_weights=agg_weights,
             leader=NODE_ID or "node-unknown", witnesses=(),
             tickets_root=tickets_root, submissions_root=submissions_root,
             deltas_root=deltas_root, prev_record_hash=prev, eval=_round_eval(held),
             bytes_down=max(0, CONTROL_PLANE["bytesOut"] - ROUND_BYTES_START["bytesOut"]),
             bytes_up=max(0, CONTROL_PLANE["bytesIn"] - ROUND_BYTES_START["bytesIn"]),
-            code_versions=("3.2",))
+            code_versions=(globals().get("SERVER_VERSION", "unknown"),))
         rec = sign_record(rec, ORCH.identity, NODE_ID or "node-unknown")
         ORCH.publication.publish_round(rnd, rec)
         _write_nutrition(rec, rnd, rec.get("eval"))
@@ -5795,14 +5809,16 @@ def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools:
     except Exception as e:
         log.warning(f"⚠️ signed round record failed: {e}")
 
-def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int) -> None:
+def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int,
+                   weight_digests=None) -> None:
     try:
         held = loss_ratchet_state.get("lastAcceptedLoss") if HARDEN["LOSS_CHECK_MODE"] != "off" else None
         row = PUB.end_round(rnd, global_step, bool(success), heldout=held)
         PUB.event("round_end", round=rnd, step=global_step, pools=n_pools, applied=bool(success),
                   rolled_back=bool(loss_rejected), loss=row.get("loss"), heldout=held)
         PUB.event("round_start", round=rnd + 1, step=global_step)
-        _publish_round_record(rnd, success, loss_rejected, n_pools, held=held)
+        _publish_round_record(rnd, success, loss_rejected, n_pools, held=held,
+                              weight_digests=weight_digests)
         PUB.export_static()
     except Exception: pass
 
@@ -5982,6 +5998,7 @@ def _pool_cleanup_tick():
                         for c in alive:
                             if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                         pools.pop(pid, None)
+                        _persist_pool_removed(pid)
                         continue
                     if age > MATCHMAKING["FORMING_TIMEOUT_S"]:
                         log.info(f"⏱️ Activating {len(alive)}-client pool {pid} (ac={pool_ac})")
@@ -7082,10 +7099,30 @@ def _cleanup_tick():
         if ban.get("until") and ban["until"] < now: banned_users.pop(k, None)
     task_timeout_ms = 72 * 60 * 60 * 1000
     expired_tasks = [tid for tid, meta in list(db["tasks"].items()) if now_ms - meta.get("createdAt", now_ms) > task_timeout_ms]
-    _tbt = globals().get("tickets_by_task")
+    expired_set = set(expired_tasks)
     for tid in expired_tasks:
         db["tasks"].pop(tid, None)
-        if isinstance(_tbt, dict): _tbt.pop(tid, None)
+    _tbt = globals().get("tickets_by_task")
+    if isinstance(_tbt, dict) and _tbt:
+        _sl = globals().get("shard_lock")
+        if _sl is not None: _sl.acquire()
+        try:
+            for k, v in list(_tbt.items()):
+                exp = getattr(v, "expires_at", None)
+                if (
+                    (isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp < now)
+                    or (
+                        expired_set
+                        and (
+                            k in expired_set
+                            or getattr(v, "task_id", None) in expired_set
+                            or (isinstance(k, str) and "|" in k and k.rsplit("|", 1)[1] in expired_set)
+                        )
+                    )
+                ):
+                    _tbt.pop(k, None)
+        finally:
+            if _sl is not None: _sl.release()
     _tt = globals().get("task_tickets")
     if isinstance(_tt, dict):
         for k in list(_tt.keys()):
@@ -7199,6 +7236,7 @@ def round_watchdog():
                                 for c in pool["clients"]:
                                     if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                                 pools.pop(pid, None)
+                                _persist_pool_removed(pid)
                     for p in to_force:
                         log.info(f"⏱️ Force-completing pool {p['pool_id']} ({len(p['deltas'])}/{len(p['clients'])} deltas)")
                         _complete_pool_sync(p)
@@ -7229,50 +7267,70 @@ def round_watchdog():
                         if not success: log.warning("⚠️ Round ended with no completed pools")
                     else: log.warning("⚠️ Round ended with no completed pools")
                     ended_round_started_at = round_state["round_start_time"]
-                    with shard_lock:
-                        # Smooth next round's per-pool token denominator with a 50/50 EMA
-                        # floored at 10% of TARGET_TOKENS_PER_ROUND so one quiet round cannot
-                        # collapse `est` and zero out most of the next round's pools.
-                        _spent = _ROUND_WEIGHT["applied"]
-                        _seen_tokens = _ROUND_TOKENS["seen"]
-                        if _seen_tokens > 0:
-                            _floor = max(1.0, 0.1 * float(TARGET_TOKENS_PER_ROUND))
-                            _ema = 0.5 * float(_ROUND_TOKENS["est"]) + 0.5 * float(_seen_tokens)
-                            _ROUND_TOKENS["est"] = max(_floor, _ema)
-                            _save_round_tokens()
-                        _ROUND_TOKENS["seen"] = 0
-                        _ROUND_WEIGHT["applied"] = 0.0
-                        if ONLINE_STEP_TOKENS > 0:
-                            log.info(f"🔢 Round outer steps: {_spent:.2f} DiLoCo step(s) applied "
-                                     f"(unit={ONLINE_STEP_TOKENS:,} tokens, round={_seen_tokens:,} tokens)")
-                        else:
-                            log.info(f"🔢 Round budget: {_spent:.3f} weight applied of "
-                                     f"{ROUND_WEIGHT_BUDGET:.2f}; next round est="
-                                     f"{_ROUND_TOKENS['est']:,.0f} tokens")
-                        if success or loss_rejected:
-                            current_data_shard["consumed"] = True
-                            if data_position.get("permutation"):
-                                data_position["consumed_through_pos"] = data_position["permutationPos"] - 1
-                                log.info(f"✅ Pools consumed through pos {data_position['consumed_through_pos']}")
-                        round_state["current_round"] += 1
-                        round_state["round_start_time"] = time.time()
-                        round_state["participating_clients"] = {}
-                        round_state["aggregations_this_round"] = 0
-                        round_state["last_aggregation_time"] = time.time()
-                        round_state["is_aggregating"] = False
-                        round_state["force_end_at"] = None
+                    ended_step = global_step
+                    round_digests = None
+                    _al = globals().get("_apply_lock")
+                    if _al is not None: _al.acquire()
+                    try:
+                        with shard_lock:
+                            if not ready and CROWDGPT_AGG_MODE == "online":
+                                success = _ROUND_TOKENS["seen"] > 0
+                            ended_step = global_step
+                            # Smooth next round's per-pool token denominator with a 50/50 EMA
+                            # floored at 10% of TARGET_TOKENS_PER_ROUND so one quiet round cannot
+                            # collapse `est` and zero out most of the next round's pools.
+                            _spent = _ROUND_WEIGHT["applied"]
+                            _seen_tokens = _ROUND_TOKENS["seen"]
+                            if _seen_tokens > 0:
+                                _floor = max(1.0, 0.1 * float(TARGET_TOKENS_PER_ROUND))
+                                _ema = 0.5 * float(_ROUND_TOKENS["est"]) + 0.5 * float(_seen_tokens)
+                                _ROUND_TOKENS["est"] = max(_floor, _ema)
+                                _save_round_tokens()
+                            _ROUND_TOKENS["seen"] = 0
+                            _ROUND_WEIGHT["applied"] = 0.0
+                            if ONLINE_STEP_TOKENS > 0:
+                                log.info(f"🔢 Round outer steps: {_spent:.2f} DiLoCo step(s) applied "
+                                         f"(unit={ONLINE_STEP_TOKENS:,} tokens, round={_seen_tokens:,} tokens)")
+                            else:
+                                log.info(f"🔢 Round budget: {_spent:.3f} weight applied of "
+                                         f"{ROUND_WEIGHT_BUDGET:.2f}; next round est="
+                                         f"{_ROUND_TOKENS['est']:,.0f} tokens")
+                            if success or loss_rejected:
+                                current_data_shard["consumed"] = True
+                                if data_position.get("permutation"):
+                                    data_position["consumed_through_pos"] = data_position["permutationPos"] - 1
+                                    log.info(f"✅ Pools consumed through pos {data_position['consumed_through_pos']}")
+                            round_state["current_round"] += 1
+                            round_state["round_start_time"] = time.time()
+                            round_state["participating_clients"] = {}
+                            round_state["aggregations_this_round"] = 0
+                            round_state["last_aggregation_time"] = time.time()
+                            round_state["is_aggregating"] = False
+                            round_state["force_end_at"] = None
+                        if ORCH is not None and globals().get("global_weights") is not None:
+                            _snap = globals().get("_snapshot_round_digests_locked")
+                            if callable(_snap):
+                                try:
+                                    round_digests = _snap(ended_step, success)
+                                except Exception as e:
+                                    log.warning(f"⚠️ round digest snapshot failed: {e}")
+                                    _rst = globals().get("_reset_round_base_digest")
+                                    if callable(_rst): _rst()
+                    finally:
+                        if _al is not None: _al.release()
                     if ORCH is not None:
                         try: ORCH.scheduling.save_round(current_round_ending, state="closed",
                                                         started_at=ended_round_started_at,
                                                         duration_hours=round_state["round_duration_hours"],
                                                         last_aggregation_at=round_state["last_aggregation_time"],
-                                                        force_end_at=None, global_step=global_step,
+                                                        force_end_at=None, global_step=ended_step,
                                                         participating=dict(round_state["participating_clients"]))
                         except Exception as e: log.warning(f"⚠️ close-round persist failed: {e}")
                     _persist_round_state()
                     if success or loss_rejected: save_dataset_state()
-                    _pub_round_end(current_round_ending, success, loss_rejected, len(ready))
-                    log.info(f"🚀 Round {round_state['current_round']} started (step {global_step})")
+                    _pub_round_end(current_round_ending, success, loss_rejected, len(ready),
+                                   weight_digests=round_digests)
+                    log.info(f"🚀 Round {round_state['current_round']} started (step {ended_step})")
                     try: update_and_save_status(push_hf=False)
                     except Exception as e: log.error(f"❌ Status write error: {e}")
                     if HF_ENABLED and not loss_rejected:
@@ -7280,13 +7338,20 @@ def round_watchdog():
                 except Exception as agg_err:
                     log.error(f"❌ Aggregation Failed: {agg_err}")
                     import traceback; traceback.print_exc()
-                    with shard_lock:
-                        round_state["is_aggregating"] = False
-                        round_state["force_end_at"] = None
-                        round_state["current_round"] += 1
-                        round_state["round_start_time"] = time.time()
-                        round_state["participating_clients"] = {}
-                        _persist_round_state()
+                    _al = globals().get("_apply_lock")
+                    if _al is not None: _al.acquire()
+                    try:
+                        with shard_lock:
+                            round_state["is_aggregating"] = False
+                            round_state["force_end_at"] = None
+                            round_state["current_round"] += 1
+                            round_state["round_start_time"] = time.time()
+                            round_state["participating_clients"] = {}
+                            _persist_round_state()
+                        _rst = globals().get("_reset_round_base_digest")
+                        if callable(_rst): _rst()
+                    finally:
+                        if _al is not None: _al.release()
             elif _should_periodic_hf_upload(time.time()):
                 globals()["_last_periodic_hf_attempt"] = time.time()
                 log.info(f"🤗 Triggering periodic HF bf16 sync (step={global_step}, hfStep={hf_revision_global_step}, lag={global_step - hf_revision_global_step})")
@@ -7691,7 +7756,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             except Exception: loss_float = None
             if loss_float is not None and not plausible_loss(loss_float):
                 log.warning(f"🚫 {client_key}: implausible reported loss {loss_float}")
-                PUB.event("implausible_loss", client=PUB.who(client_key), loss=loss_float)
+                PUB.event("implausible_loss", user=PUB.who(client_key), loss=loss_float)
                 raise HTTPException(status_code=400, detail={"reason": "implausible_loss"})
             max_allowed = compute_max_allowed_norm(local_steps, rank)
             abs_max = max(FL_CONFIG["DELTA_NORM_ABSOLUTE_MAX"], max_allowed * 3)
@@ -9245,6 +9310,9 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     else:
         wte_oscale = None
     t_val = time.monotonic() - t_agg0
+    _cap_base = globals().get("_capture_round_base_digest")
+    if callable(_cap_base):
+        _cap_base()
     t_base0 = time.monotonic()
     t_eng = 0.0
     _use_banded = (_open_base_delta_band_reader is not None)
@@ -9528,7 +9596,7 @@ async def _count_refusals(request: Request, call_next):
                     _REFUSED.pop(k, None)
         if n == 1 or n % 25 == 0:
             PUB.event("refused", path=request.url.path, status=response.status_code,
-                      detail=detail or "?", n=n, client=PUB.who(get_client_key(request)),
+                      detail=detail or "?", n=n, user=PUB.who(get_client_key(request)),
                       version=request.headers.get("X-Client-Version"),
                       codec=request.headers.get("X-Client-Delta-Codec"))
     except Exception:
@@ -9537,7 +9605,8 @@ async def _count_refusals(request: Request, call_next):
 
 @app.middleware("http")
 async def _stamp_country_middleware(request: Request, call_next):
-    stamp_client_country(request)
+    if request.url.path == "/health":
+        return await call_next(request)
     response = await call_next(request)
     stamp_client_country(request)
     return response
@@ -10918,77 +10987,84 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
     if type(step) is not int or step < -1:
         raise HTTPException(400, "Invalid checkpoint step")
     # Admin routes run in the threadpool, so a reload could otherwise swap the weights in the middle of a merge.
-    with shard_lock:
-        if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
-        _wl = globals().get("weights_lock")
-        if _wl is not None: _wl.acquire()
-        try:
-            if step == -1:
-                # Check the clock before replacing any in-memory training state.
-                if globals().get("WSD"):
-                    try:
-                        step_on_disk = json.loads(GLOBAL_STATE_FILE.read_text(encoding="utf-8"))["globalStep"]
-                        restored = _read_wsd_checkpoint(step_on_disk)
-                    except (OSError, ValueError, KeyError, TypeError) as exc:
-                        raise HTTPException(409, f"Cannot restore WSD progress: {exc}") from exc
-                load_global_state(); load_model_weights(); load_engram_weights()
-            else:
-                # The request selects an existing directory entry. Never use a
-                # request-derived path or follow links for any numbered artifact.
-                names = {f"model_step_{step}.bin", f"engram_step_{step}.bin"}
-                if globals().get("WSD"):
-                    names.add(f"model_step_{step}.json")
-                files = {}
-                for entry in CHECKPOINT_DIR.iterdir():
-                    if entry.name in names:
-                        if entry.is_symlink() or not entry.is_file():
-                            raise HTTPException(409, "Invalid checkpoint file")
-                        files[entry.name] = entry
-                cp_file = files.get(f"model_step_{step}.bin")
-                cp_eng_file = files.get(f"engram_step_{step}.bin")
-                if cp_file is None: raise HTTPException(404, "Not found")
-                if cp_file.stat().st_size != MODEL_SIZE * 4: raise HTTPException(400, "Size mismatch")
-                if globals().get("WSD"):
-                    meta = files.get(f"model_step_{step}.json")
-                    try:
-                        info = json.loads(meta.read_text(encoding="utf-8")) if meta is not None else {}
-                        restored = token_wsd.Progress.restore(info, step, WSD.enabled)
-                    except (OSError, ValueError, KeyError, TypeError) as exc:
-                        raise HTTPException(409, f"Cannot restore WSD progress: {exc}") from exc
-                globals()["global_weights"] = None
-                _gt = globals().get("_gc_trim")
-                if callable(_gt): _gt()
-                buf = np.fromfile(cp_file, dtype=np.float32)
-                if len(buf) != MODEL_SIZE: raise HTTPException(400, "Size mismatch")
-                global_weights = torch.from_numpy(buf); del buf
-                _dpc = globals().get("_drop_page_cache")
-                if callable(_dpc): _dpc(cp_file)
-                if cp_eng_file is not None and cp_eng_file.stat().st_size == ENG_PARAMS * 4:
-                    globals()["global_engram_weights"] = None
+    _al = globals().get("_apply_lock")
+    if _al is not None: _al.acquire()
+    try:
+        with shard_lock:
+            if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
+            _wl = globals().get("weights_lock")
+            if _wl is not None: _wl.acquire()
+            try:
+                if step == -1:
+                    # Check the clock before replacing any in-memory training state.
+                    if globals().get("WSD"):
+                        try:
+                            step_on_disk = json.loads(GLOBAL_STATE_FILE.read_text(encoding="utf-8"))["globalStep"]
+                            restored = _read_wsd_checkpoint(step_on_disk)
+                        except (OSError, ValueError, KeyError, TypeError) as exc:
+                            raise HTTPException(409, f"Cannot restore WSD progress: {exc}") from exc
+                    load_global_state(); load_model_weights(); load_engram_weights()
+                else:
+                    # The request selects an existing directory entry. Never use a
+                    # request-derived path or follow links for any numbered artifact.
+                    names = {f"model_step_{step}.bin", f"engram_step_{step}.bin"}
+                    if globals().get("WSD"):
+                        names.add(f"model_step_{step}.json")
+                    files = {}
+                    for entry in CHECKPOINT_DIR.iterdir():
+                        if entry.name in names:
+                            if entry.is_symlink() or not entry.is_file():
+                                raise HTTPException(409, "Invalid checkpoint file")
+                            files[entry.name] = entry
+                    cp_file = files.get(f"model_step_{step}.bin")
+                    cp_eng_file = files.get(f"engram_step_{step}.bin")
+                    if cp_file is None: raise HTTPException(404, "Not found")
+                    if cp_file.stat().st_size != MODEL_SIZE * 4: raise HTTPException(400, "Size mismatch")
+                    if globals().get("WSD"):
+                        meta = files.get(f"model_step_{step}.json")
+                        try:
+                            info = json.loads(meta.read_text(encoding="utf-8")) if meta is not None else {}
+                            restored = token_wsd.Progress.restore(info, step, WSD.enabled)
+                        except (OSError, ValueError, KeyError, TypeError) as exc:
+                            raise HTTPException(409, f"Cannot restore WSD progress: {exc}") from exc
+                    globals()["global_weights"] = None
+                    _gt = globals().get("_gc_trim")
                     if callable(_gt): _gt()
-                    buf_eng = np.fromfile(cp_eng_file, dtype=np.float32)
-                    if len(buf_eng) == ENG_PARAMS:
-                        global_engram_weights = torch.from_numpy(buf_eng)
-                        if callable(_dpc): _dpc(cp_eng_file)
-                    del buf_eng
-                global_step = step
-            if globals().get("WSD"):
-                _wsd_progress = restored
-            _OUTER.update(grad=None, rounds=0)  # momentum from the replaced weights would push the reloaded ones
-            _OUTER["wte_zeroed"] = False
-            if "OUTER_MOMENTUM_FILE" in globals():
-                try:
-                    if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
-                    _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
-                    if _om_meta.exists(): _om_meta.unlink()
-                except Exception as e:
-                    log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on reload: {e}")
-            if "_reset_weight_ema" in globals():
-                _reset_weight_ema()
-            loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
-            save_latest_checkpoint()
-        finally:
-            if _wl is not None: _wl.release()
+                    buf = np.fromfile(cp_file, dtype=np.float32)
+                    if len(buf) != MODEL_SIZE: raise HTTPException(400, "Size mismatch")
+                    global_weights = torch.from_numpy(buf); del buf
+                    _dpc = globals().get("_drop_page_cache")
+                    if callable(_dpc): _dpc(cp_file)
+                    if cp_eng_file is not None and cp_eng_file.stat().st_size == ENG_PARAMS * 4:
+                        globals()["global_engram_weights"] = None
+                        if callable(_gt): _gt()
+                        buf_eng = np.fromfile(cp_eng_file, dtype=np.float32)
+                        if len(buf_eng) == ENG_PARAMS:
+                            global_engram_weights = torch.from_numpy(buf_eng)
+                            if callable(_dpc): _dpc(cp_eng_file)
+                        del buf_eng
+                    global_step = step
+                if globals().get("WSD"):
+                    _wsd_progress = restored
+                _OUTER.update(grad=None, rounds=0)  # momentum from the replaced weights would push the reloaded ones
+                _OUTER["wte_zeroed"] = False
+                if "OUTER_MOMENTUM_FILE" in globals():
+                    try:
+                        if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
+                        _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
+                        if _om_meta.exists(): _om_meta.unlink()
+                    except Exception as e:
+                        log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on reload: {e}")
+                if "_reset_weight_ema" in globals():
+                    _reset_weight_ema()
+                if "_reset_round_base_digest" in globals():
+                    _reset_round_base_digest()
+                loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
+            finally:
+                if _wl is not None: _wl.release()
+        save_latest_checkpoint()
+    finally:
+        if _al is not None: _al.release()
     sync_huggingface_state(); update_and_save_status(push_hf=True)
     return {"status": "reloaded", "step": global_step}
 
@@ -11034,6 +11110,8 @@ def admin_promote_ema(request: Request = None, secret: str = "", push: int = 1):
                     except Exception as e:
                         log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on promote_ema: {e}")
                 _EMA["pending_dt"] = 0.0
+                if "_reset_round_base_digest" in globals():
+                    _reset_round_base_digest()
                 gc.collect(); _trim_heap()
             finally:
                 if _wl is not None: _wl.release()
@@ -11158,11 +11236,13 @@ def admin_password_reset(request: Request = None, secret: str = "", email: str =
     }, headers={"Cache-Control": "no-store"})
 
 def _reset_weights_to_init():
-    """Same initialisation as startup (initialize_model): mode-aware base init + N(0, 0.02) engram."""
+    """Same initialisation as startup (initialize_model): mode-aware base init + model-aware engram std."""
     global global_weights, global_engram_weights, global_step, global_stats, lora_stats, _wsd_progress
     global_weights = build_init_weights()
     torch.manual_seed(43)          # same stream as initialize_model: must match it
-    global_engram_weights = (torch.randn(ENG_PARAMS) * 0.02).float()
+    _is_v17 = globals().get("_is_v17_config")
+    engram_init_std = 0.01 if (callable(_is_v17) and _is_v17(globals().get("MODEL_CONFIG"))) else 0.02
+    global_engram_weights = (torch.randn(ENG_PARAMS) * engram_init_std).float()
     global_step = 0
     if globals().get("WSD"):
         _wsd_progress = token_wsd.Progress()
@@ -11189,21 +11269,28 @@ def _reset_weights_to_init():
         log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name}: {e}")
     if "_reset_weight_ema" in globals():
         _reset_weight_ema()
+    if "_reset_round_base_digest" in globals():
+        _reset_round_base_digest()
 
 @app.post("/api/admin/reset")
 def admin_reset(request: Request = None, secret: str = "", push: int = 1):
     """Weights back to init; step, tokens, contributions and loss state to 0.
     push=0 skips the Hugging Face upload (use it if HF_REPO_ID is not the repo you want overwritten)."""
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
-    with shard_lock:
-        if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
-        _wl = globals().get("weights_lock")
-        if _wl is not None: _wl.acquire()
-        try:
-            _reset_weights_to_init()
-        finally:
-            if _wl is not None: _wl.release()
-    save_latest_checkpoint()
+    _al = globals().get("_apply_lock")
+    if _al is not None: _al.acquire()
+    try:
+        with shard_lock:
+            if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
+            _wl = globals().get("weights_lock")
+            if _wl is not None: _wl.acquire()
+            try:
+                _reset_weights_to_init()
+            finally:
+                if _wl is not None: _wl.release()
+        save_latest_checkpoint()
+    finally:
+        if _al is not None: _al.release()
     if push:
         sync_huggingface_state(); update_and_save_status(push_hf=True)
     else:
@@ -11216,31 +11303,41 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
     live pools/round. Users, tokens and the leaderboard are NOT touched. HF push is off by default."""
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     cleared = ["weights", "step", "tokens", "contributions", "loss_state"]
-    with shard_lock:
-        if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
-        _wl = globals().get("weights_lock")
-        if _wl is not None: _wl.acquire()
+    _al = globals().get("_apply_lock")
+    if _al is not None: _al.acquire()
+    try:
+        # Lock hierarchy: _apply_lock -> pool_lock -> shard_lock -> weights_lock.
+        _pl = pool_lock if pools_and_round else None
+        if _pl is not None: _pl.acquire()
         try:
-            _reset_weights_to_init()
+            with shard_lock:
+                if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
+                _wl = globals().get("weights_lock")
+                if _wl is not None: _wl.acquire()
+                try:
+                    _reset_weights_to_init()
+                finally:
+                    if _wl is not None: _wl.release()
+                if dataset:
+                    data_position.update({"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
+                                          "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
+                    dataset_stats.update({"totalShardsProcessed": 0, "epochsCompleted": 0, "samplesProcessed": 0, "lastUpdate": None})
+                    try: save_dataset_state()
+                    except Exception as e: log.warning(f"save_dataset_state: {e}")
+                    cleared.append("dataset_position")
+                if pools_and_round:
+                    pools.clear(); client_pool_map.clear(); ready_pools.clear()
+                    task_tickets.clear()
+                    round_state.update({"current_round": 1, "round_start_time": time.time(),
+                                        "participating_clients": {}, "last_aggregation_time": 0.0, "force_end_at": None})
+                    cleared.append("pools_and_round")
         finally:
-            if _wl is not None: _wl.release()
-        if dataset:
-            data_position.update({"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
-                                  "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
-            dataset_stats.update({"totalShardsProcessed": 0, "epochsCompleted": 0, "samplesProcessed": 0, "lastUpdate": None})
-            try: save_dataset_state()
-            except Exception as e: log.warning(f"save_dataset_state: {e}")
-            cleared.append("dataset_position")
-        if pools_and_round:
-            with pool_lock:
-                pools.clear(); client_pool_map.clear(); ready_pools.clear()
-            task_tickets.clear()
-            round_state.update({"current_round": 1, "round_start_time": time.time(),
-                                "participating_clients": {}, "last_aggregation_time": 0.0, "force_end_at": None})
-            cleared.append("pools_and_round")
-    try: _persist_round_state("open")
-    except Exception: pass
-    save_latest_checkpoint()
+            if _pl is not None: _pl.release()
+        try: _persist_round_state("open")
+        except Exception: pass
+        save_latest_checkpoint()
+    finally:
+        if _al is not None: _al.release()
     if push:
         sync_huggingface_state(); update_and_save_status(push_hf=True)
     else:
@@ -11760,6 +11857,10 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     if not HF_ENABLED: raise HTTPException(503, "HF disabled")
     if not revision: raise HTTPException(400, "revision required (commit SHA or tag)")
+    try:
+        step = int(step)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Invalid step")
     from huggingface_hub import hf_hub_download
     from safetensors.torch import load_file
     hf_cache = CHECKPOINT_DIR / "hf_cache"
@@ -11792,58 +11893,99 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
         arr = w.float().numpy().astype(np.float32)
         del w, tensors; gc.collect(); _trim_heap()
     except Exception as e: raise HTTPException(500, f"weights at {revision}: {e}")
-    step_bin = CHECKPOINT_DIR / f"model_step_{step}.bin"
-    tmp = step_bin.with_suffix('.bin.tmp')
+    ckpt_root = os.path.normpath(str(CHECKPOINT_DIR))
+    ckpt_prefix = ckpt_root if ckpt_root.endswith(os.sep) else ckpt_root + os.sep
+    def _ckpt_file(name: str) -> Path:
+        full = os.path.normpath(os.path.join(ckpt_root, name))
+        if not full.startswith(ckpt_prefix):
+            raise HTTPException(400, "Invalid checkpoint path")
+        return Path(full)
+    step_bin = _ckpt_file(f"model_step_{step}.bin")
+    tmp = _ckpt_file(f"model_step_{step}.bin.tmp")
     try:
         with open(tmp, 'wb') as f:
             for i in range(0, len(arr), 10_000_000): arr[i:i + 10_000_000].tofile(f)
-        os.replace(tmp, step_bin)
-        log.info(f"💾 Wrote {step_bin} ({step_bin.stat().st_size / 1024**2:.1f} MB)")
     except Exception as e:
         try: tmp.unlink(missing_ok=True)
-        except: pass
+        except Exception: pass
         raise HTTPException(500, f"write .bin: {e}")
-    try:
-        new_w = np.fromfile(step_bin, dtype=np.float32)
-        if len(new_w) != MODEL_SIZE: raise ValueError(f"size {len(new_w):,} != {MODEL_SIZE:,}")
-        with shard_lock:
-            global_weights = torch.from_numpy(new_w.copy())
-            with stats_lock: global_step = step
-            if WSD is not None:
-                _wsd_progress = restored
-        log.warning(f"🔧 global_weights ← step {step} (revision {revision[:12]})")
     finally:
         del arr; gc.collect(); _trim_heap()
+    step_eng = _ckpt_file(f"engram_step_{step}.bin")
+    tmp_e = _ckpt_file(f"engram_step_{step}.bin.tmp")
+    has_eng = False
     try:
         eng_path = hf_hub_download(repo_id=HF_REPO_ID, filename="engram_bf16.safetensors",
             revision=revision, token=HF_TOKEN, cache_dir=str(hf_cache))
         et = load_file(eng_path)
-        if "weights" in et:
-            ew = et["weights"]
-            if ew.numel() == ENG_PARAMS:
-                with shard_lock: global_engram_weights = ew.float().cpu()
-                step_eng = CHECKPOINT_DIR / f"engram_step_{step}.bin"
-                tmp_e = step_eng.with_suffix('.bin.tmp')
-                with open(tmp_e, 'wb') as f:
-                    for i in range(0, ENG_PARAMS, 10_000_000):
-                        global_engram_weights[i:i+10_000_000].float().numpy().astype(np.float32).tofile(f)
-                os.replace(tmp_e, step_eng)
-                log.info(f"🧠 Restored engram step {step}")
-    except Exception as e: log.warning(f"⚠️ Engram restore skipped: {e}")
-    if WSD is not None:
-        # HF restore also replaces the numbered weights. Replace old metadata at
-        # this step even when the revision came from a different run.
-        meta = step_bin.with_suffix(".json")
-        temp_meta = meta.with_suffix(".json.tmp")
-        temp_meta.write_text(json.dumps({"globalStep": step, "modelSize": MODEL_SIZE,
-                                        "engramParams": ENG_PARAMS, "wsdProgress": restored.snapshot(),
-                                        "savedAt": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
-        os.replace(temp_meta, meta)
-    save_latest_checkpoint()
+        ew = None
+        try:
+            if "weights" in et:
+                ew = et["weights"]
+                if ew.numel() == ENG_PARAMS:
+                    with open(tmp_e, 'wb') as f:
+                        for i in range(0, ENG_PARAMS, 10_000_000):
+                            ew[i:i+10_000_000].float().cpu().numpy().astype(np.float32).tofile(f)
+                    has_eng = True
+        finally:
+            del ew, et; gc.collect(); _trim_heap()
+    except Exception as e:
+        try: tmp_e.unlink(missing_ok=True)
+        except Exception: pass
+        log.warning(f"⚠️ Engram restore skipped: {e}")
+    _al = globals().get("_apply_lock")
+    if _al is not None: _al.acquire()
+    try:
+        with shard_lock:
+            if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
+            _wl = globals().get("weights_lock")
+            if _wl is not None: _wl.acquire()
+            try:
+                new_w = np.fromfile(tmp, dtype=np.float32)
+                if len(new_w) != MODEL_SIZE: raise ValueError(f"size {len(new_w):,} != {MODEL_SIZE:,}")
+                new_ew = None
+                if has_eng:
+                    new_ew = np.fromfile(tmp_e, dtype=np.float32)
+                    if len(new_ew) != ENG_PARAMS:
+                        new_ew = None
+                        has_eng = False
+                os.replace(tmp, step_bin)
+                log.info(f"💾 Wrote {step_bin} ({step_bin.stat().st_size / 1024**2:.1f} MB)")
+                if has_eng and new_ew is not None:
+                    os.replace(tmp_e, step_eng)
+                global_weights = torch.from_numpy(new_w); del new_w
+                if has_eng and new_ew is not None:
+                    global_engram_weights = torch.from_numpy(new_ew); del new_ew
+                    log.info(f"🧠 Restored engram step {step}")
+                with stats_lock:
+                    global_step = step
+                    if WSD is not None:
+                        _wsd_progress = restored
+                if "_reset_round_base_digest" in globals():
+                    _reset_round_base_digest()
+                log.warning(f"🔧 global_weights ← step {step} (revision {revision[:12]})")
+            finally:
+                if _wl is not None: _wl.release()
+        if WSD is not None:
+            # HF restore also replaces the numbered weights. Replace old metadata at
+            # this step even when the revision came from a different run.
+            meta = _ckpt_file(f"model_step_{step}.json")
+            temp_meta = _ckpt_file(f"model_step_{step}.json.tmp")
+            temp_meta.write_text(json.dumps({"globalStep": step, "modelSize": MODEL_SIZE,
+                                            "engramParams": ENG_PARAMS, "wsdProgress": restored.snapshot(),
+                                            "savedAt": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
+            os.replace(temp_meta, meta)
+        save_latest_checkpoint()
+        wte_norm = flat_norm(global_weights[:MODEL_CONFIG["vocabSize"] * MODEL_CONFIG["dim"]])
+    finally:
+        try: tmp.unlink(missing_ok=True)
+        except Exception: pass
+        try: tmp_e.unlink(missing_ok=True)
+        except Exception: pass
+        if _al is not None: _al.release()
     pushed = upload_to_huggingface()
     try: update_and_save_status(push_hf=True)
     except Exception as e: log.error(f"status: {e}")
-    wte_norm = flat_norm(global_weights[:MODEL_CONFIG["vocabSize"] * MODEL_CONFIG["dim"]])
     return {"status": "restored", "revision": revision, "step": step, "hf_step": hf_step,
         "model_size": MODEL_SIZE, "wte_norm": wte_norm, "pushed_to_hf": pushed}
 

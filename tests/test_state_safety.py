@@ -146,6 +146,68 @@ class CleanupTest(unittest.TestCase):
         ns["_cleanup_tick"]()
         self.assertEqual(set(ns["banned_users"]), {"live"})
 
+    def test_tick_prunes_composite_tickets_by_task_and_expired_tickets(self):
+        ns = self._ns()
+        _load(("_ticket_key",), ns)
+        ticket_key = ns["_ticket_key"]
+        now = time.time()
+        old_ms = int((now - 80 * 3600) * 1000)
+        fresh_ms = int((now - 60) * 1000)
+        ns["db"]["tasks"]["round_1_old"] = {"createdAt": old_ms}
+        ns["db"]["tasks"]["round_2_live"] = {"createdAt": fresh_ms}
+
+        class _Ticket:
+            def __init__(self, task_id, expires_at):
+                self.task_id = task_id
+                self.expires_at = expires_at
+
+        lock_events = []
+
+        class _TrackLock:
+            def acquire(self):
+                lock_events.append("acquire")
+
+            def release(self):
+                lock_events.append("release")
+
+        ns["shard_lock"] = _TrackLock()
+        ns["tickets_by_task"] = {
+            ticket_key("user:a", "round_1_old"): _Ticket("round_1_old", now + 3600),
+            ticket_key("user:b", "round_1_old"): object(),  # no expires_at/task_id attrs
+            "round_1_old": object(),  # legacy bare task_id key
+            ticket_key("user:c", "round_2_live"): _Ticket("round_2_live", now - 10),
+            ticket_key("user:d", "round_2_live"): _Ticket("round_2_live", now + 3600),
+            ticket_key("user:e", "round_2_live"): _Ticket("round_2_live", False),
+            ticket_key("user:f", "round_2_live"): _Ticket("round_2_live", None),
+            ticket_key("ip:1.2.3.4", "round_0_gone"): _Ticket("round_0_gone", now - 60),
+        }
+
+        ns["_cleanup_tick"]()
+
+        self.assertNotIn("round_1_old", ns["db"]["tasks"])
+        self.assertIn("round_2_live", ns["db"]["tasks"])
+        self.assertEqual(
+            set(ns["tickets_by_task"].keys()),
+            {
+                ticket_key("user:d", "round_2_live"),
+                ticket_key("user:e", "round_2_live"),
+                ticket_key("user:f", "round_2_live"),
+            },
+        )
+        self.assertEqual(lock_events, ["acquire", "release"])
+
+        # Also works when shard_lock is absent from isolated test namespaces.
+        ns_unlocked = self._ns()
+        ns_unlocked["tickets_by_task"] = {
+            ticket_key("user:x", "round_9"): _Ticket("round_9", now - 5),
+            ticket_key("user:y", "round_9"): _Ticket("round_9", now + 3600),
+        }
+        ns_unlocked["_cleanup_tick"]()
+        self.assertEqual(
+            list(ns_unlocked["tickets_by_task"].keys()),
+            [ticket_key("user:y", "round_9")],
+        )
+
     def test_loop_keeps_running_after_a_failed_tick(self):
         ns = self._ns()
         calls = []
@@ -161,6 +223,60 @@ class CleanupTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 ns["cleanup_loop"]()
         self.assertEqual(len(calls), 2)
+
+
+class TicketForTaskLockTest(unittest.TestCase):
+    def test_ticket_for_task_acquires_shard_lock_for_lookup_and_expiry_pop(self):
+        events = []
+
+        class _TrackLock:
+            def acquire(self):
+                events.append("acquire")
+
+            def release(self):
+                events.append("release")
+
+        class _Ticket:
+            def __init__(self, expires_at):
+                self.expires_at = expires_at
+
+        now = time.time()
+        live = _Ticket(now + 3600)
+        expired = _Ticket(now - 10)
+        ns = _load(("_ticket_key", "_ticket_for_task"), {
+            "time": time,
+            "shard_lock": _TrackLock(),
+            "tickets_by_task": {},
+        })
+        tkey = ns["_ticket_key"]
+        ns["tickets_by_task"][tkey("user:a", "task_live")] = live
+        ns["tickets_by_task"][tkey("user:a", "task_old")] = expired
+
+        self.assertIsNone(ns["_ticket_for_task"]("user:a", ""))
+        self.assertEqual(events, [])
+
+        self.assertIs(ns["_ticket_for_task"]("user:a", "task_live"), live)
+        self.assertEqual(events, ["acquire", "release"])
+
+        self.assertIsNone(ns["_ticket_for_task"]("user:a", "task_old"))
+        self.assertNotIn(tkey("user:a", "task_old"), ns["tickets_by_task"])
+        self.assertEqual(events, ["acquire", "release", "acquire", "release"])
+
+        self.assertIsNone(ns["_ticket_for_task"]("user:a", "missing"))
+        self.assertEqual(events, ["acquire", "release"] * 3)
+
+    def test_ticket_for_task_works_without_shard_lock_in_isolated_namespace(self):
+        class _Ticket:
+            def __init__(self, expires_at):
+                self.expires_at = expires_at
+
+        live = _Ticket(time.time() + 3600)
+        ns = _load(("_ticket_key", "_ticket_for_task"), {
+            "time": time,
+            "tickets_by_task": {},
+        })
+        ns["tickets_by_task"][ns["_ticket_key"]("user:b", "task_1")] = live
+        self.assertIs(ns["_ticket_for_task"]("user:b", "task_1"), live)
 
 
 class LoadWeightsTest(unittest.TestCase):
