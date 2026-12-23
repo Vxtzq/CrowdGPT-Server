@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.14 - 2026-12-23
+
+### Changed
+- New Crowd-v1.7 pools default to a client peak learning rate of 4e-4 after ten local optimizer steps of warmup. v1.6 and pools lacking rate or warmup support keep 1e-4. Set `CROWDGPT_TARGET_LR=0.0001` to retain the previous peak. A peak change clears the outer momentum buffer on next use.
+
 ## 3.13 - 2026-12-23
 
 ### Changed

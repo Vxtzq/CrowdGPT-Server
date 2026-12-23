@@ -183,9 +183,9 @@ class ServerWarmupContractTests(unittest.TestCase):
         self.assertIn("X-Client-Target-Warmup", src)
         self.assertIn('"targetWarmupSteps":', src)
         self.assertIn("def _pool_target_warmup_steps(", src)
-        # Ensure dead unused key from FL_CONFIG is cleaned up and safe cooldown defaults are active
+        # Configure the peak once from the active model and operator override.
         self.assertNotIn('"TARGET_LR":2e-4', src)
-        self.assertIn('"TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 1e-4)', src)
+        self.assertIn('"TARGET_LR": _configured_target_lr(MODEL_VERSION)', src)
         self.assertRegex(src, r"CROWDGPT_OUTER_MOMENTUM\s*=\s*0\.[5-8]\d*")
         self.assertIn("LEGACY_CLIENT_LR = 1e-4", src)
         self.assertIn("MAX_TARGET_WARMUP_STEPS = 32", src)

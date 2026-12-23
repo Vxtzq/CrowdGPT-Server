@@ -13,11 +13,14 @@ specific to this feature.
    `modelVersion: v1.7`, `wsd.enabled: false`, the intended `wsd.peakLr` and
    `wsd.untrackedThroughStep: 0`. After a successful pool, `wsd.appliedTokens`
    should increase.
-2. The upstream peak defaults to **1e-4**. WSD keeps whatever peak is configured.
-   If your agreed peak is **4e-4** and it is not already set, put
-   `os.environ["CROWDGPT_TARGET_LR"] = "0.0004"` immediately **above**
-   `CROSS_CHECK = {` in `server.py`. Changing the peak is a separate decision
-   and takes effect even with WSD off.
+2. With no override, v1.7 defaults to **4e-4** and v1.6 to **1e-4**.
+   Check for an existing `CROWDGPT_TARGET_LR` override before upgrading.
+   To keep the old peak, set `os.environ["CROWDGPT_TARGET_LR"] = "0.0001"`
+   immediately **above** `CROSS_CHECK = {` in `server.py`. Changing the peak
+   takes effect even with WSD off. The server clears the outer momentum buffer
+   on next use when the peak changes. It keeps the model weights.
+   Rates above 1e-4 require local warmup and support for both settings from
+   every peer. Otherwise the pool uses 1e-4.
 3. When ready, preferably before 540B applied tokens, back up the run, let the
    current aggregation finish and uncomment this one line in `server.py`
    immediately above `WSD = token_wsd.Schedule.from_env(...)`.
@@ -62,7 +65,7 @@ momentum, staleness weighting and codec unchanged.
 | `CROWDGPT_WSD_DECAY_TOKENS` | 60000000000 | Last 10% of the example budget |
 | `CROWDGPT_WSD_WARMUP_TOKENS` | 0 | Optional global warmup length |
 | `CROWDGPT_WSD_MIN_RATIO` | 0.1 | Final LR divided by peak LR |
-| `CROWDGPT_TARGET_LR` | 0.0001 | Client peak |
+| `CROWDGPT_TARGET_LR` | 0.0004 (v1.7), 0.0001 (v1.6) | Client peak |
 | `CROWDGPT_TARGET_WARMUP_STEPS` | 10 | Local optimizer warmup per pool |
 | `CROWDGPT_WSD_PRIOR_TOKENS` | empty | Verified missing prefix only |
 
