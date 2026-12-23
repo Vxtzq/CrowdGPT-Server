@@ -4,6 +4,15 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.10 - 2026-12-23
+
+### Fixed
+- The public log keeps fields that only look like an address, such as the clipped count of an aggregation, and names the account in refused and implausible-loss events like every other event does. (#127)
+- A task ticket can no longer be used twice by two requests that arrive at the same moment. (#128)
+- Looking up the ticket for a task is now safe while another request changes the ticket list. (#129)
+- `from orchestrator import LeaderboardService` works. (#130)
+- The Docker healthcheck probes `/health` instead of `/api/stats`, so a busy round no longer makes the container look unhealthy. (#131)
+
 ## 3.9 - 2026-12-23
 
 ### Fixed
