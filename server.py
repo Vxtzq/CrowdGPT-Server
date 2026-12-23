@@ -5858,6 +5858,7 @@ def _pool_cleanup_tick():
                         for c in alive:
                             if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                         pools.pop(pid, None)
+                        _persist_pool_removed(pid)
                         continue
                     if age > MATCHMAKING["FORMING_TIMEOUT_S"]:
                         log.info(f"⏱️ Activating {len(alive)}-client pool {pid} (ac={pool_ac})")
@@ -7094,6 +7095,7 @@ def round_watchdog():
                                 for c in pool["clients"]:
                                     if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
                                 pools.pop(pid, None)
+                                _persist_pool_removed(pid)
                     for p in to_force:
                         log.info(f"⏱️ Force-completing pool {p['pool_id']} ({len(p['deltas'])}/{len(p['clients'])} deltas)")
                         _complete_pool_sync(p)
