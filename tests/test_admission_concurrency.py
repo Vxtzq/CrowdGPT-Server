@@ -118,6 +118,41 @@ class AdmissionConsumeConcurrencyTest(unittest.TestCase):
         self.assertTrue(self.svc.consume("ip:any"))
         self.assertFalse(self.svc.consume("ip:any"))
 
+    def test_parallel_issue_same_task_returns_identical_ticket(self):
+        other_store = StateStore(self.db_path)
+        other_svc = AdmissionService(other_store)
+        try:
+            n = 12
+            barrier = threading.Barrier(n)
+            issued = []
+            errors = []
+            lock = threading.Lock()
+
+            def worker(idx: int):
+                svc = self.svc if idx % 2 == 0 else other_svc
+                try:
+                    barrier.wait(timeout=5.0)
+                    t = svc.issue("ip:same", "task-42", round_no=3)
+                    with lock:
+                        issued.append(t.ticket_id)
+                except BaseException as exc:
+                    with lock:
+                        errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(n)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+            self.assertFalse(any(t.is_alive() for t in threads))
+            self.assertEqual(errors, [])
+            self.assertEqual(len(set(issued)), 1)
+            stored = self.svc.get("ip:same")
+            self.assertIsNotNone(stored)
+            self.assertEqual(stored.ticket_id, issued[0])
+        finally:
+            other_store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

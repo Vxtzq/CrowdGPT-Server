@@ -6020,10 +6020,19 @@ def _pool_cleanup_tick():
                 age = now - pool.get("created_at", now)
                 alive = [c for c in pool["clients"] if now - active_clients.get(c, 0) < FL_CONFIG["IP_TIMEOUT_S"]]
                 if len(alive) != len(pool["clients"]):
-                    for c in pool["clients"]:
-                        if c not in alive and client_pool_map.get(c) == pid:
+                    evicted = [c for c in pool["clients"] if c not in alive]
+                    for c in evicted:
+                        if client_pool_map.get(c) == pid:
                             client_pool_map.pop(c, None)
                     pool["clients"] = alive
+                    if alive:
+                        _orch = globals().get("ORCH")
+                        if _orch is not None:
+                            for c in evicted:
+                                try:
+                                    _orch.scheduling.leave_pool(pid, c)
+                                except Exception as e:
+                                    log.warning(f"⚠️ pool leave persist failed: {e}")
                 pool_ac = str((pool["hardware_sig"][2]
                                if len(pool["hardware_sig"]) > 2 else "any") or "any").lower()
 
@@ -6093,8 +6102,8 @@ def _pool_cleanup_tick():
                     pool.setdefault("left_why", {}).update(dict.fromkeys(silent, "silent"))
                     for c in silent:
                         if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
-                    if "rescue" in pool and not pool["clients"] and not pool["deltas"]:
-                        log.info(f"🧹 Pool {pid}: every member gone and no delta — dropping it and its rescue seat")
+                    if not pool["clients"] and not pool["deltas"]:
+                        log.info(f"🧹 Pool {pid}: every member gone and no delta — dropping empty training pool")
                         _note_pool_end(pool, "abandoned", now)
                         pools.pop(pid, None)
                         _persist_pool_removed(pid)
@@ -7253,8 +7262,22 @@ def _cleanup_tick():
             if k not in active_clients: _ss.pop(k, None)
     _dl = globals().get("_DENSE_LIARS")
     if isinstance(_dl, dict):
-        for k in list(_dl.keys()):
-            if now - _dl[k] > 24 * 3600: _dl.pop(k, None)
+        _dll = globals().get("_DENSE_LIARS_LOCK")
+        if _dll is not None: _dll.acquire()
+        try:
+            for k in list(_dl.keys()):
+                if now - _dl[k] > 24 * 3600: _dl.pop(k, None)
+        finally:
+            if _dll is not None: _dll.release()
+    _el = globals().get("_ENGRAM_LIARS")
+    if isinstance(_el, dict):
+        _ell = globals().get("_ENGRAM_LIARS_LOCK")
+        if _ell is not None: _ell.acquire()
+        try:
+            for k in list(_el.keys()):
+                if now - _el[k] > 24 * 3600: _el.pop(k, None)
+        finally:
+            if _ell is not None: _ell.release()
     _cur_round = (globals().get("round_state") or {}).get("current_round")
     if isinstance(_cur_round, int):
         for _sc in (globals().get("submit_counts_client"), globals().get("submit_counts_subnet")):
@@ -7280,8 +7303,8 @@ def _cleanup_tick():
     for f in DELTA_TEMP_DIR.glob("delta_*.bin"):
         try:
             _age = _tn - f.stat().st_mtime
-            if str(f) in _queued: continue
-            if _age > 18000 or (_age > 1800 and str(f) not in _live): f.unlink()
+            if str(f) in _queued or str(f) in _live: continue
+            if _age > 1800: f.unlink()
         except FileNotFoundError:
             pass  # removed by aggregation between glob and stat
     _cleanup_expired_uploads()
@@ -7444,6 +7467,7 @@ def round_watchdog():
                                 if data_position.get("permutation"):
                                     data_position["consumed_through_pos"] = data_position["permutationPos"] - 1
                                     log.info(f"✅ Pools consumed through pos {data_position['consumed_through_pos']}")
+                            ended_participating = dict(round_state["participating_clients"])
                             round_state["current_round"] += 1
                             round_state["round_start_step"] = ended_step
                             round_state["round_start_time"] = time.time()
@@ -7469,7 +7493,7 @@ def round_watchdog():
                                                         duration_hours=round_state["round_duration_hours"],
                                                         last_aggregation_at=round_state["last_aggregation_time"],
                                                         force_end_at=None, global_step=ended_step,
-                                                        participating=dict(round_state["participating_clients"]))
+                                                        participating=ended_participating)
                         except Exception as e: log.warning(f"⚠️ close-round persist failed: {e}")
                     _persist_round_state()
                     if success or loss_rejected: save_dataset_state()
@@ -11091,9 +11115,11 @@ def admin_list_clients(request: Request = None, secret: str = ""):
                     "force_fp32": _force_fp32_arch(hw.get("gpu") or "")},
                 "power": _is_power_client(ck),
                 "pool": client_to_pool.get(ck)})
+        forming_pools = sum(1 for p in pools.values() if p["status"] == "forming")
+        training_pools = sum(1 for p in pools.values() if p["status"] == "training")
     return {"now": datetime.now(timezone.utc).isoformat(), "activeClients": len(clients),
-        "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
-        "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
+        "formingPools": forming_pools,
+        "trainingPools": training_pools,
         "clients": clients}
 
 @app.get("/api/chunk_state")
