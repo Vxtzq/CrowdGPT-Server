@@ -11027,11 +11027,13 @@ def admin_password_reset(request: Request = None, secret: str = "", email: str =
     }, headers={"Cache-Control": "no-store"})
 
 def _reset_weights_to_init():
-    """Same initialisation as startup (initialize_model): mode-aware base init + N(0, 0.02) engram."""
+    """Same initialisation as startup (initialize_model): mode-aware base init + model-aware engram std."""
     global global_weights, global_engram_weights, global_step, global_stats, lora_stats, _wsd_progress
     global_weights = build_init_weights()
     torch.manual_seed(43)          # same stream as initialize_model: must match it
-    global_engram_weights = (torch.randn(ENG_PARAMS) * 0.02).float()
+    _is_v17 = globals().get("_is_v17_config")
+    engram_init_std = 0.01 if (callable(_is_v17) and _is_v17(globals().get("MODEL_CONFIG"))) else 0.02
+    global_engram_weights = (torch.randn(ENG_PARAMS) * engram_init_std).float()
     global_step = 0
     if globals().get("WSD"):
         _wsd_progress = token_wsd.Progress()

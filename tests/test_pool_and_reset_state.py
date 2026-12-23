@@ -111,6 +111,68 @@ class ResetClearsMomentumTest(unittest.TestCase):
         source = ast.unparse(_function("reload_checkpoint"))
         self.assertIn("_OUTER.update(grad=None, rounds=0)", source)
 
+    def test_reset_engram_init_matches_initialize_model_for_v16_and_v17(self):
+        class _Vec:
+            def __init__(self, vals):
+                self.vals = list(vals)
+
+            def __mul__(self, scale):
+                return _Vec([v * scale for v in self.vals])
+
+            def float(self):
+                return self
+
+        class _DetTorch:
+            def __init__(self):
+                self.seed = None
+
+            def manual_seed(self, seed):
+                self.seed = seed
+
+            def randn(self, n):
+                # Deterministic draw depending on seed so seed mismatches are caught too.
+                return _Vec([float((self.seed or 0) + i + 1) for i in range(n)])
+
+        for label, cfg, expected_std in (
+            ("v1.6", {"architecture": "SotaGPT"}, 0.02),
+            ("v1.7", {"architecture": "CrowdV17", "modelVersion": "v1.7"}, 0.01),
+        ):
+            with self.subTest(model=label):
+                scratch = tempfile.TemporaryDirectory()
+                self.addCleanup(scratch.cleanup)
+                fake_torch = _DetTorch()
+                ns = _load(("_is_v17_config", "initialize_model", "_reset_weights_to_init"), {
+                    "Optional": __import__("typing").Optional,
+                    "MODEL_CONFIG": cfg,
+                    "MODEL_SIZE": 8,
+                    "ENG_PARAMS": 4,
+                    "INIT_MODE": "ln_identity",
+                    "build_init_weights": lambda ft=fake_torch: (ft.manual_seed(42), "init")[1],
+                    "flat_norm": lambda w: 1.0,
+                    "expected_init_norm": lambda c: 1.0,
+                    "torch": fake_torch,
+                    "loss_ratchet_state": {},
+                    "_save_loss_state": lambda: None,
+                    "_WN_CACHE": {},
+                    "_OUTER": {"grad": None, "rounds": 0},
+                    "OUTER_MOMENTUM_FILE": Path(scratch.name) / "outer_momentum.f32",
+                    "os": __import__("os"),
+                    "log": __import__("logging").getLogger(__name__),
+                    "TARGET_TOKENS_PER_ROUND": 4_000_000,
+                    "_ROUND_TOKENS": {"est": 1.0, "seen": 0},
+                    "_ROUND_WEIGHT": {"applied": 0.0},
+                    "_ROUND_TOKENS_FILE": Path(scratch.name) / "round_tokens.json",
+                })
+                ns["initialize_model"]()
+                startup_engram = ns["global_engram_weights"].vals
+                ns["global_engram_weights"] = None
+                fake_torch.seed = None
+                ns["_reset_weights_to_init"]()
+                reset_engram = ns["global_engram_weights"].vals
+                expected = [(43 + i + 1) * expected_std for i in range(4)]
+                self.assertEqual(startup_engram, expected)
+                self.assertEqual(reset_engram, startup_engram)
+
 
 class _Scalable:
     def __mul__(self, other):
