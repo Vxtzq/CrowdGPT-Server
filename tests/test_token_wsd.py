@@ -17,6 +17,43 @@ B = 1_000_000_000
 PEAK = 4e-4
 
 
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_unset_peak_uses_model_default(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("CROWDGPT_TARGET_LR", raising=False)
+    else:
+        monkeypatch.setenv("CROWDGPT_TARGET_LR", value)
+    assert server._configured_target_lr("v1.7") == PEAK
+    assert server._configured_target_lr("v1.6") == 1e-4
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("0.0001", 1e-4), (" 2e-4 ", 2e-4), ("0", 1e-4), ("-1", 1e-4),
+    ("1.1e-2", 1e-4), ("nan", 1e-4), ("inf", 1e-4), ("oops", 1e-4),
+])
+def test_explicit_peak_and_safe_fallback(monkeypatch, value, expected):
+    monkeypatch.setenv("CROWDGPT_TARGET_LR", value)
+    for version in ("v1.6", "v1.7"):
+        assert server._configured_target_lr(version) == expected
+
+
+def test_v17_default_requires_warmup_and_capable_peers(monkeypatch):
+    monkeypatch.delenv("CROWDGPT_TARGET_LR", raising=False)
+    caps = dict(supports_target_lr=True, supports_target_warmup=True)
+    pool = {"clients": ["a", "b"]}
+    with patch.multiple(server, WSD=None, client_hardware={"a": caps, "b": caps.copy()}), patch.dict(
+        server.CROSS_CHECK, TARGET_LR=server._configured_target_lr("v1.7"),
+        TARGET_WARMUP_STEPS=server.DEFAULT_TARGET_WARMUP_STEPS,
+    ):
+        assert server._pool_target_lr(pool) == PEAK
+        assert server._pool_target_warmup_steps(pool) == 10
+        for flag in caps:
+            with patch.dict(server.client_hardware["b"], {flag: False}):
+                assert server._pool_target_lr(pool) == 1e-4
+        server.CROSS_CHECK["TARGET_WARMUP_STEPS"] = 0
+        assert server._pool_target_lr(pool) == 1e-4
+
+
 def test_defaults_and_late_cutover():
     off = wsd.Schedule.from_env({})
     on = wsd.Schedule.from_env({"CROWDGPT_WSD": "1"})
@@ -117,7 +154,7 @@ def test_pool_offer_and_legacy_safety():
         assert server._wsd_status() == {}
 
 
-def test_default_peak_can_decay_below_legacy():
+def test_explicit_legacy_peak_can_decay_below_legacy():
     with patch.multiple(server, WSD=wsd.Schedule(True), _wsd_progress=wsd.Progress(600 * B),
                         client_hardware={"p": {"supports_target_lr": True}}), patch.dict(
             server.CROSS_CHECK, TARGET_LR=1e-4):

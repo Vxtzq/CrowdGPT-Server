@@ -2321,6 +2321,19 @@ MAX_TARGET_LR = 1e-2
 DEFAULT_TARGET_WARMUP_STEPS = 10
 MAX_TARGET_WARMUP_STEPS = 32
 
+
+def _configured_target_lr(model_version: str) -> float:
+    """Use the model default unless the operator supplied an explicit peak."""
+    raw = os.getenv("CROWDGPT_TARGET_LR", "").strip()
+    if not raw:
+        return 4e-4 if model_version == "v1.7" else LEGACY_CLIENT_LR
+    try:
+        peak = float(raw)
+    except ValueError:
+        return LEGACY_CLIENT_LR
+    return peak if 0.0 < peak <= MAX_TARGET_LR else LEGACY_CLIENT_LR
+
+
 CROSS_CHECK = {
     "ENABLED": os.getenv("CROWDGPT_CROSS_CHECK_ENABLED", "1") == "1",
     "COHORT_SIZE": _env_int("CROWDGPT_COHORT_SIZE", 3),
@@ -2330,7 +2343,7 @@ CROSS_CHECK = {
     "TARGET_LOCAL_STEPS": _env_int("CROWDGPT_TARGET_LOCAL_STEPS", 500),
     "TARGET_AUTOCAST": os.getenv("CROWDGPT_TARGET_AUTOCAST", "any").strip().lower(),
     "TARGET_OPTIMIZER": os.getenv("CROWDGPT_TARGET_OPTIMIZER", "any").strip().lower(),
-    "TARGET_LR": _env_float("CROWDGPT_TARGET_LR", 1e-4),
+    "TARGET_LR": _configured_target_lr(MODEL_VERSION),
     "TARGET_WARMUP_STEPS": _env_int("CROWDGPT_TARGET_WARMUP_STEPS", DEFAULT_TARGET_WARMUP_STEPS),
     # v2.0: threshold raised to 5.0 — cross-arch tolerated, same backend/prec/optim
     "DISTANCE_THRESHOLD_RATIO": _env_float("CROWDGPT_CROSS_CHECK_THRESHOLD", 5.0),
@@ -2365,10 +2378,6 @@ if CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"] < 1.01: CROSS_CHECK["DISTANCE_THRESHO
 if CROSS_CHECK["TARGET_AUTOCAST"] not in ("bf16", "fp32", "any"): CROSS_CHECK["TARGET_AUTOCAST"] = "bf16"
 if CROSS_CHECK["TARGET_OPTIMIZER"] not in ("adamw_fp32", "adamw8bit", "any"):
     CROSS_CHECK["TARGET_OPTIMIZER"] = "any"
-if (not math.isfinite(CROSS_CHECK["TARGET_LR"])
-        or CROSS_CHECK["TARGET_LR"] <= 0.0
-        or CROSS_CHECK["TARGET_LR"] > MAX_TARGET_LR):
-    CROSS_CHECK["TARGET_LR"] = LEGACY_CLIENT_LR
 if CROSS_CHECK["TARGET_WARMUP_STEPS"] < 0 or CROSS_CHECK["TARGET_WARMUP_STEPS"] > MAX_TARGET_WARMUP_STEPS:
     CROSS_CHECK["TARGET_WARMUP_STEPS"] = DEFAULT_TARGET_WARMUP_STEPS
 

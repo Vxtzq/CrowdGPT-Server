@@ -6,6 +6,8 @@ server.py and adds its entry here, and the running server shows its version in `
 
 ## 3.15 - 2026-12-23
 
+### Changed
+- New Crowd-v1.7 pools default to a client peak learning rate of 4e-4 after ten local optimizer steps of warmup. v1.6 and pools lacking rate or warmup support keep 1e-4. Set `CROWDGPT_TARGET_LR=0.0001` to retain the previous peak. A peak change clears the outer momentum buffer on next use.
 ### Fixed
 - A pool's token budget uses the batch size its members were told to train at instead of the hardware batch bucket, so a large card can no longer count up to 16 times its tokens. (#137)
 - With the loss check on in online mode, a round end runs the held-out loss check and writes its checkpoints again, and a rejected round rolls back the momentum, EMA and cached weights with it. Pools that finish while a round is closing are applied by the round end or right after it. (#138)
