@@ -5113,17 +5113,22 @@ def _publish_weight_snapshot() -> bool:
         if callable(_unlink_fn): _unlink_fn(old)
     return True
 
-def _release_weight_snapshot() -> None:
-    """Drop stale snapshots (and unlink disk snapshot files once active downloads finish)."""
+def _release_weight_snapshot(purge_ring: bool = False) -> None:
+    """Drop stale snapshots (and unlink disk snapshot files once active downloads finish).
+
+    Pass ``purge_ring=True`` after out-of-band admin weight swaps so cached ring entries
+    keyed by step number cannot keep serving pre-swap weights at the same step.
+    """
     global _WEIGHT_SNAPSHOT
+    clear_ring = purge_ring or SNAPSHOT_RING_MAX <= 1
     had_any = (_WEIGHT_SNAPSHOT.get("model") is not None or _WEIGHT_SNAPSHOT.get("engram") is not None
                or _WEIGHT_SNAPSHOT.get("model_path") is not None
-               or (SNAPSHOT_RING_MAX <= 1 and bool(_WEIGHT_SNAPSHOTS)))
+               or (clear_ring and bool(_WEIGHT_SNAPSHOTS)))
     if not had_any: return
     prev = _WEIGHT_SNAPSHOT
     _WEIGHT_SNAPSHOT = {"model": None, "engram": None, "model_path": None, "engram_path": None, "step": None, "refs": 0, "evicted": False}
     _unlink_fn = globals().get("_snapshot_unlink")
-    if SNAPSHOT_RING_MAX <= 1:
+    if clear_ring:
         if callable(_unlink_fn):
             _unlink_fn(prev)
             for old in list(_WEIGHT_SNAPSHOTS.values()):
@@ -11007,6 +11012,8 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
                 loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
             finally:
                 if _wl is not None: _wl.release()
+            _rel = globals().get("_release_weight_snapshot")
+            if callable(_rel): _rel(purge_ring=True)
         save_latest_checkpoint()
     finally:
         if _al is not None: _al.release()
@@ -11060,7 +11067,8 @@ def admin_promote_ema(request: Request = None, secret: str = "", push: int = 1):
                 gc.collect(); _trim_heap()
             finally:
                 if _wl is not None: _wl.release()
-            _release_weight_snapshot()
+            _rel = globals().get("_release_weight_snapshot")
+            if callable(_rel): _rel(purge_ring=True)
             loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
         save_latest_checkpoint()
     pushed = False
@@ -11233,6 +11241,8 @@ def admin_reset(request: Request = None, secret: str = "", push: int = 1):
                 _reset_weights_to_init()
             finally:
                 if _wl is not None: _wl.release()
+            _rel = globals().get("_release_weight_snapshot")
+            if callable(_rel): _rel(purge_ring=True)
         save_latest_checkpoint()
     finally:
         if _al is not None: _al.release()
@@ -11263,6 +11273,8 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
                     _reset_weights_to_init()
                 finally:
                     if _wl is not None: _wl.release()
+                _rel = globals().get("_release_weight_snapshot")
+                if callable(_rel): _rel(purge_ring=True)
                 if dataset:
                     data_position.update({"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
                                           "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
@@ -11272,14 +11284,28 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
                     cleared.append("dataset_position")
                 if pools_and_round:
                     pools.clear(); client_pool_map.clear(); ready_pools.clear()
+                    _oaq = globals().get("_online_agg_queue")
+                    if isinstance(_oaq, list): _oaq.clear()
+                    _iad = globals().get("_inflight_agg_deltas")
+                    if isinstance(_iad, dict): _iad.clear()
                     task_tickets.clear()
+                    _tbt = globals().get("tickets_by_task")
+                    if isinstance(_tbt, dict): _tbt.clear()
+                    _db = globals().get("db")
+                    if isinstance(_db, dict) and isinstance(_db.get("tasks"), dict): _db["tasks"].clear()
+                    _ss = globals().get("_STREAM_STEP")
+                    if isinstance(_ss, dict): _ss.clear()
                     round_state.update({"current_round": 1, "round_start_time": time.time(),
                                         "participating_clients": {}, "last_aggregation_time": 0.0, "force_end_at": None})
                     cleared.append("pools_and_round")
+                    _orch = globals().get("ORCH")
+                    if _orch is not None:
+                        try: _orch.scheduling.reset_run()
+                        except Exception as e: log.warning(f"⚠️ orchestrator reset_run failed: {e}")
+                try: _persist_round_state("open")
+                except Exception: pass
         finally:
             if _pl is not None: _pl.release()
-        try: _persist_round_state("open")
-        except Exception: pass
         save_latest_checkpoint()
     finally:
         if _al is not None: _al.release()
@@ -11885,31 +11911,79 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
             _wl = globals().get("weights_lock")
             if _wl is not None: _wl.acquire()
             try:
-                new_w = np.fromfile(tmp, dtype=np.float32)
-                if len(new_w) != MODEL_SIZE: raise ValueError(f"size {len(new_w):,} != {MODEL_SIZE:,}")
-                new_ew = None
-                if has_eng:
-                    new_ew = np.fromfile(tmp_e, dtype=np.float32)
-                    if len(new_ew) != ENG_PARAMS:
-                        new_ew = None
-                        has_eng = False
+                if tmp.stat().st_size != MODEL_SIZE * 4:
+                    raise ValueError(f"size {tmp.stat().st_size} != {MODEL_SIZE * 4}")
+                if has_eng and (not tmp_e.exists() or tmp_e.stat().st_size != ENG_PARAMS * 4):
+                    has_eng = False
                 os.replace(tmp, step_bin)
                 log.info(f"💾 Wrote {step_bin} ({step_bin.stat().st_size / 1024**2:.1f} MB)")
-                if has_eng and new_ew is not None:
+                if has_eng:
                     os.replace(tmp_e, step_eng)
-                global_weights = torch.from_numpy(new_w); del new_w
-                if has_eng and new_ew is not None:
-                    global_engram_weights = torch.from_numpy(new_ew); del new_ew
+                global_weights = None
+                gc.collect(); _trim_heap()
+                try:
+                    new_w = np.fromfile(step_bin, dtype=np.float32)
+                    if len(new_w) != MODEL_SIZE:
+                        raise ValueError(f"size {len(new_w):,} != {MODEL_SIZE:,}")
+                    global_weights = torch.from_numpy(new_w); del new_w
+                except Exception as exc:
+                    _lmw = globals().get("load_model_weights")
+                    if callable(_lmw):
+                        try: _lmw()
+                        except Exception: pass
+                    raise HTTPException(500, f"Failed to reload restored model weights: {exc}") from exc
+                _dpc = globals().get("_drop_page_cache")
+                if callable(_dpc): _dpc(step_bin)
+                if has_eng:
+                    global_engram_weights = None
+                    gc.collect(); _trim_heap()
+                    try:
+                        new_ew = np.fromfile(step_eng, dtype=np.float32)
+                        if len(new_ew) != ENG_PARAMS:
+                            raise ValueError(f"engram size {len(new_ew):,} != {ENG_PARAMS:,}")
+                        global_engram_weights = torch.from_numpy(new_ew); del new_ew
+                    except Exception as exc:
+                        _lmw = globals().get("load_model_weights")
+                        _lew = globals().get("load_engram_weights")
+                        if callable(_lmw):
+                            try: _lmw()
+                            except Exception: pass
+                        if callable(_lew):
+                            try: _lew()
+                            except Exception: pass
+                        raise HTTPException(500, f"Failed to reload restored engram weights: {exc}") from exc
+                    if callable(_dpc): _dpc(step_eng)
                     log.info(f"🧠 Restored engram step {step}")
                 with stats_lock:
                     global_step = step
                     if WSD is not None:
                         _wsd_progress = restored
+                _outer = globals().get("_OUTER")
+                if isinstance(_outer, dict):
+                    _outer.update(grad=None, rounds=0)
+                    _outer["wte_zeroed"] = False
+                _omf = globals().get("OUTER_MOMENTUM_FILE")
+                if _omf is not None:
+                    try:
+                        if _omf.exists(): _omf.unlink()
+                        _om_meta = _omf.with_suffix(".meta.json")
+                        if _om_meta.exists(): _om_meta.unlink()
+                    except Exception as e:
+                        log.warning(f"could not remove {_omf.name} on restore_from_hf: {e}")
+                _rst_ema = globals().get("_reset_weight_ema")
+                if callable(_rst_ema): _rst_ema()
                 if "_reset_round_base_digest" in globals():
                     _reset_round_base_digest()
+                _lrs = globals().get("loss_ratchet_state")
+                if isinstance(_lrs, dict):
+                    _lrs.update({"lastAcceptedLoss": None, "lastAcceptedStep": None})
+                    _sls = globals().get("_save_loss_state")
+                    if callable(_sls): _sls()
                 log.warning(f"🔧 global_weights ← step {step} (revision {revision[:12]})")
             finally:
                 if _wl is not None: _wl.release()
+            _rel = globals().get("_release_weight_snapshot")
+            if callable(_rel): _rel(purge_ring=True)
         if WSD is not None:
             # HF restore also replaces the numbered weights. Replace old metadata at
             # this step even when the revision came from a different run.

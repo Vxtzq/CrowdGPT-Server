@@ -158,6 +158,15 @@ class SchedulingService:
             conn.execute("DELETE FROM pool_members WHERE pool_id=?", (pool_id,))
             conn.execute("DELETE FROM pools WHERE pool_id=?", (pool_id,))
 
+    def reset_run(self) -> None:
+        """Clear durable round, pool, membership, ticket, and aggregation-queue state for a fresh run."""
+        with self.store.transaction() as conn:
+            conn.execute("DELETE FROM agg_queue")
+            conn.execute("DELETE FROM pool_members")
+            conn.execute("DELETE FROM pools")
+            conn.execute("DELETE FROM tickets")
+            conn.execute("DELETE FROM rounds")
+
     # ---- online aggregation queue ---------------------------------------
     def enqueue_aggregation(self, entry: dict) -> int:
         with self.store.transaction() as conn:

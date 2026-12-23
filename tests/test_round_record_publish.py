@@ -413,7 +413,7 @@ class RoundRecordPublishTest(unittest.TestCase):
             "_OUTER": {"grad": None, "rounds": 1, "wte_zeroed": True},
             "OUTER_MOMENTUM_FILE": root / "outer_momentum.f32",
             "_EMA": {"pending_dt": 0.5, "updates": 2, "step": 7},
-            "_release_weight_snapshot": lambda: None,
+            "_release_weight_snapshot": lambda purge_ring=False: None,
             "loss_ratchet_state": {"lastAcceptedLoss": 1.0, "lastAcceptedStep": 7},
             "_save_loss_state": lambda: None,
             "save_latest_checkpoint": lambda: None,
