@@ -16,6 +16,8 @@ For CUDA and ROCm the coordinator prefers pairs that can keep BF16 and the fused
 
 Set `CROWDGPT_V17_FAST_WAIT_S=0` to keep the ranking without the extra wait. The starvation threshold caps the window. All existing compatibility and verification rules still apply. In `/api/stats`, `matchmaking.trainingTargets` counts active pools by assigned precision and kernel. The hardware breakdown describes the original pool signature. New `pool_start` events include `deltaNetKernel`, `bf16Capable` and `flaCapable` for v1.7.
 
+Clients that send `X-Client-Engine` (crowdgpt-rs does) are counted per engine in `matchmaking.engines`, and `pool_start` events carry an `engines` field when a member sent one. Nothing else reads the header.
+
 ## Requirements
 
 - Python 3.11 or 3.12 (the Docker image uses `python:3.12-slim`).

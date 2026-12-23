@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.14 - 2026-12-23
+
+### New
+- Clients can name the program they run in an `X-Client-Engine` header, such as `crowdgpt-rs/0.1.0`. In `/api/stats`, `matchmaking.engines` counts members of forming and training pools per engine, and `pool_start` events list the engines of their members. Matching and verification ignore the header.
+
 ## 3.13 - 2026-12-23
 
 ### Changed
