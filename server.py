@@ -11648,6 +11648,10 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     if not HF_ENABLED: raise HTTPException(503, "HF disabled")
     if not revision: raise HTTPException(400, "revision required (commit SHA or tag)")
+    try:
+        step = int(step)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Invalid step")
     from huggingface_hub import hf_hub_download
     from safetensors.torch import load_file
     hf_cache = CHECKPOINT_DIR / "hf_cache"
@@ -11680,8 +11684,15 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
         arr = w.float().numpy().astype(np.float32)
         del w, tensors; gc.collect(); _trim_heap()
     except Exception as e: raise HTTPException(500, f"weights at {revision}: {e}")
-    step_bin = CHECKPOINT_DIR / f"model_step_{step}.bin"
-    tmp = step_bin.with_suffix('.bin.tmp')
+    ckpt_root = os.path.normpath(str(CHECKPOINT_DIR))
+    ckpt_prefix = ckpt_root if ckpt_root.endswith(os.sep) else ckpt_root + os.sep
+    def _ckpt_file(name: str) -> Path:
+        full = os.path.normpath(os.path.join(ckpt_root, name))
+        if not full.startswith(ckpt_prefix):
+            raise HTTPException(400, "Invalid checkpoint path")
+        return Path(full)
+    step_bin = _ckpt_file(f"model_step_{step}.bin")
+    tmp = _ckpt_file(f"model_step_{step}.bin.tmp")
     try:
         with open(tmp, 'wb') as f:
             for i in range(0, len(arr), 10_000_000): arr[i:i + 10_000_000].tofile(f)
@@ -11691,8 +11702,8 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
         raise HTTPException(500, f"write .bin: {e}")
     finally:
         del arr; gc.collect(); _trim_heap()
-    step_eng = CHECKPOINT_DIR / f"engram_step_{step}.bin"
-    tmp_e = step_eng.with_suffix('.bin.tmp')
+    step_eng = _ckpt_file(f"engram_step_{step}.bin")
+    tmp_e = _ckpt_file(f"engram_step_{step}.bin.tmp")
     has_eng = False
     try:
         eng_path = hf_hub_download(repo_id=HF_REPO_ID, filename="engram_bf16.safetensors",
@@ -11747,8 +11758,8 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
         if WSD is not None:
             # HF restore also replaces the numbered weights. Replace old metadata at
             # this step even when the revision came from a different run.
-            meta = step_bin.with_suffix(".json")
-            temp_meta = meta.with_suffix(".json.tmp")
+            meta = _ckpt_file(f"model_step_{step}.json")
+            temp_meta = _ckpt_file(f"model_step_{step}.json.tmp")
             temp_meta.write_text(json.dumps({"globalStep": step, "modelSize": MODEL_SIZE,
                                             "engramParams": ENG_PARAMS, "wsdProgress": restored.snapshot(),
                                             "savedAt": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")

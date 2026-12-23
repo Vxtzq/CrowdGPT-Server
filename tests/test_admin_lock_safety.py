@@ -394,7 +394,7 @@ class ReloadAndRestoreApplyLockTest(unittest.TestCase):
                     return True
 
                 ns = {
-                    "np": np, "os": os, "gc": gc, "json": json,
+                    "np": np, "os": os, "gc": gc, "json": json, "Path": Path,
                     "datetime": datetime, "timezone": timezone,
                     "torch": _FakeTorch, "HTTPException": _HTTPException,
                     "Request": object, "log": logging.getLogger("test_restore_hf"),
@@ -421,6 +421,11 @@ class ReloadAndRestoreApplyLockTest(unittest.TestCase):
                     "update_and_save_status": lambda push_hf=True: events.append(("status", apply_lock.is_held())),
                 }
                 _load(("admin_restore_from_hf",), ns)
+
+                # Non-integer step must be rejected before any HF download or file write.
+                with self.assertRaises(_HTTPException) as bad_step:
+                    ns["admin_restore_from_hf"](secret="ok", revision="abcdef123456", step="../evil")
+                self.assertEqual(bad_step.exception.status_code, 400)
 
                 # While aggregating: must reject with 409 without mutating weights or leaving temp files.
                 with self.assertRaises(_HTTPException) as cm:
