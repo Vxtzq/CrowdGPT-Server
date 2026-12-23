@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.13"
+SERVER_VERSION = "3.14"
 
 import numpy as np
 import torch
@@ -3039,6 +3039,15 @@ def _parse_tokens_per_sec(v) -> Optional[float]:
     if not math.isfinite(rate) or rate <= 0: return None
     return min(rate, float(HARDEN["MAX_TOKENS_PER_SEC"]))
 
+_ENGINE_RE = re.compile(r"[a-z0-9._/-]{1,40}")
+
+def _parse_client_engine(v) -> str:
+    """X-Client-Engine: the program behind a client, such as `crowdgpt-rs/0.1.0`. The Python
+    client and Burn send none. Empty when absent or not a short lowercase name. Only reported
+    in the stats and the pool log, never used to match or verify."""
+    s = str(v or "").strip().lower()
+    return s if _ENGINE_RE.fullmatch(s) else ""
+
 def _client_opt_caps(client_key: str) -> tuple:
     """Returns (can_fp32, can_8bit).
     Preference order:
@@ -4266,6 +4275,19 @@ def _training_targets(pool_list) -> dict:
     return counts
 
 
+def _engine_counts(pool_list) -> dict:
+    """Members of forming and training pools per reported engine, without its version."""
+    counts = {}
+    for pool in pool_list:
+        if pool.get("status") not in ("forming", "training"):
+            continue
+        for c in pool.get("clients", []):
+            name = str((client_hardware.get(c) or {}).get("engine") or "").split("/", 1)[0]
+            if name:
+                counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
 def _measured_tok_s(hw, precision: Optional[str] = None) -> Optional[float]:
     """Measured training throughput for one member in `precision` ('bf16' or 'fp32'), or None.
 
@@ -4487,6 +4509,9 @@ def _activate_pool(pool: dict):
         _clear_waiting(member)
     pace = {"tok_s": round(slowest_tok_s), "vram_steps": vram_steps} if slowest_tok_s else {}
     if tok_s_assumed: pace["tok_s_assumed"] = True
+    engines = _engine_counts([{"status": "training", "clients": pool["clients"]}])
+    if engines:
+        pace["engines"] = engines
     if pool_dn_kernel in ("fla", "torch"):
         members = [client_hardware.get(c) or {} for c in pool["clients"]]
         pace.update(deltaNetKernel=pool_dn_kernel,
@@ -6651,6 +6676,7 @@ def update_and_save_status(push_hf: bool = True):
             "readyPools": len(ready_pools)}
         mm_snapshot["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
         mm_snapshot["trainingTargets"] = _training_targets(pools.values())
+        mm_snapshot["engines"] = _engine_counts(pools.values())
     status_data = {"totalParticipants": total_participants,
                    **_wsd_status(),
         "totalContributions": lora_stats.get("total_submissions", 0),
@@ -9908,6 +9934,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
                             request.headers.get("X-Client-Gpu-Name") or "",
                             request.headers.get("X-Client-Backend") or "")),
         "client_ip": client_ip,             # ← NEW: used by same-actor pool check
+        "engine": _parse_client_engine(request.headers.get("X-Client-Engine")),
         "engram": request.headers.get("X-Client-Engram", "1") != "0",
         "engram_codec": (request.headers.get("X-Client-Engram-Codec") or "bf16").strip().lower(),
         "compiled": _parse_bool_header(request.headers.get("X-Client-Compiled")),
@@ -11671,6 +11698,7 @@ def get_stats(request: Request):
             "readyPools": len(ready_pools)}
         mm["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
         mm["trainingTargets"] = _training_targets(pools.values())
+        mm["engines"] = _engine_counts(pools.values())
         mm["poolTimes"] = _pool_times_summary()
     return {"serverVersion": SERVER_VERSION, "modelVersion": MODEL_VERSION,
         **_wsd_status(),

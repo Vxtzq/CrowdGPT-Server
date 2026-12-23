@@ -21,7 +21,7 @@ from typing import Dict, List, Optional, Tuple
 
 SERVER = Path(__file__).resolve().parents[1] / "server.py"
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
-NAMES = ("_parse_tokens_per_sec", "_measured_tok_s", "_effective_tok_s", "_throughput_step_cap", "_round_time_left_s", "_round_step_cap", "_activate_pool",
+NAMES = ("_parse_tokens_per_sec", "_measured_tok_s", "_effective_tok_s", "_throughput_step_cap", "_round_time_left_s", "_round_step_cap", "_activate_pool", "_engine_counts",
          "_pool_target_warmup_steps", "_pool_target_lr", "_clear_waiting", "_mark_waiting", "_waited_s")
 
 POOL_COMPLETE_S = 75 * 60
