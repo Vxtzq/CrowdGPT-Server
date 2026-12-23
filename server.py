@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.14"
+SERVER_VERSION = "3.15"
 
 import numpy as np
 import torch
@@ -3048,6 +3048,15 @@ def _parse_tokens_per_sec(v) -> Optional[float]:
     if not math.isfinite(rate) or rate <= 0: return None
     return min(rate, float(HARDEN["MAX_TOKENS_PER_SEC"]))
 
+_ENGINE_RE = re.compile(r"[a-z0-9._/-]{1,40}")
+
+def _parse_client_engine(v) -> str:
+    """X-Client-Engine: the program behind a client, such as `crowdgpt-rs/0.1.0`. The Python
+    client and Burn send none. Empty when absent or not a short lowercase name. Only reported
+    in the stats and the pool log, never used to match or verify."""
+    s = str(v or "").strip().lower()
+    return s if _ENGINE_RE.fullmatch(s) else ""
+
 def _client_opt_caps(client_key: str) -> tuple:
     """Returns (can_fp32, can_8bit).
     Preference order:
@@ -4275,6 +4284,19 @@ def _training_targets(pool_list) -> dict:
     return counts
 
 
+def _engine_counts(pool_list) -> dict:
+    """Members of forming and training pools per reported engine, without its version."""
+    counts = {}
+    for pool in pool_list:
+        if pool.get("status") not in ("forming", "training"):
+            continue
+        for c in pool.get("clients", []):
+            name = str((client_hardware.get(c) or {}).get("engine") or "").split("/", 1)[0]
+            if name:
+                counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
 def _measured_tok_s(hw, precision: Optional[str] = None) -> Optional[float]:
     """Measured training throughput for one member in `precision` ('bf16' or 'fp32'), or None.
 
@@ -4496,6 +4518,9 @@ def _activate_pool(pool: dict):
         _clear_waiting(member)
     pace = {"tok_s": round(slowest_tok_s), "vram_steps": vram_steps} if slowest_tok_s else {}
     if tok_s_assumed: pace["tok_s_assumed"] = True
+    engines = _engine_counts([{"status": "training", "clients": pool["clients"]}])
+    if engines:
+        pace["engines"] = engines
     if pool_dn_kernel in ("fla", "torch"):
         members = [client_hardware.get(c) or {} for c in pool["clients"]]
         pace.update(deltaNetKernel=pool_dn_kernel,
@@ -5176,17 +5201,22 @@ def _publish_weight_snapshot() -> bool:
         if callable(_unlink_fn): _unlink_fn(old)
     return True
 
-def _release_weight_snapshot() -> None:
-    """Drop stale snapshots (and unlink disk snapshot files once active downloads finish)."""
+def _release_weight_snapshot(purge_ring: bool = False) -> None:
+    """Drop stale snapshots (and unlink disk snapshot files once active downloads finish).
+
+    Pass ``purge_ring=True`` after out-of-band admin weight swaps so cached ring entries
+    keyed by step number cannot keep serving pre-swap weights at the same step.
+    """
     global _WEIGHT_SNAPSHOT
+    clear_ring = purge_ring or SNAPSHOT_RING_MAX <= 1
     had_any = (_WEIGHT_SNAPSHOT.get("model") is not None or _WEIGHT_SNAPSHOT.get("engram") is not None
                or _WEIGHT_SNAPSHOT.get("model_path") is not None
-               or (SNAPSHOT_RING_MAX <= 1 and bool(_WEIGHT_SNAPSHOTS)))
+               or (clear_ring and bool(_WEIGHT_SNAPSHOTS)))
     if not had_any: return
     prev = _WEIGHT_SNAPSHOT
     _WEIGHT_SNAPSHOT = {"model": None, "engram": None, "model_path": None, "engram_path": None, "step": None, "refs": 0, "evicted": False}
     _unlink_fn = globals().get("_snapshot_unlink")
-    if SNAPSHOT_RING_MAX <= 1:
+    if clear_ring:
         if callable(_unlink_fn):
             _unlink_fn(prev)
             for old in list(_WEIGHT_SNAPSHOTS.values()):
@@ -5885,11 +5915,15 @@ def _complete_pool_sync(pool: dict):
             merged = _merge_pool_deltas(pool_id, survivors)
         with pool_lock:
             _sig = pool.get("hardware_sig")
-            _pool_bs = (
-                int(_sig[1])
-                if isinstance(_sig, (tuple, list)) and len(_sig) > 1 and _sig[1]
-                else CROSS_CHECK["TARGET_BATCH_SIZE"]
-            )
+            _target_bs = int(CROSS_CHECK.get("TARGET_BATCH_SIZE") or 0)
+            # Strict mode (TARGET_BATCH_SIZE > 0) trains every member at TARGET_BATCH_SIZE;
+            # only per_client_bs mode (TARGET_BATCH_SIZE == 0) uses the pool's hardware batch bucket.
+            if _target_bs > 0:
+                _pool_bs = _target_bs
+            elif isinstance(_sig, (tuple, list)) and len(_sig) > 1 and _sig[1]:
+                _pool_bs = int(_sig[1])
+            else:
+                _pool_bs = 0
             _pool_weight_step = pool.get("weight_step") if pool.get("weight_step") is not None else pool.get("base_step")
             if power_solo:
                 if online:
@@ -6660,6 +6694,7 @@ def update_and_save_status(push_hf: bool = True):
             "readyPools": len(ready_pools)}
         mm_snapshot["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
         mm_snapshot["trainingTargets"] = _training_targets(pools.values())
+        mm_snapshot["engines"] = _engine_counts(pools.values())
     status_data = {"totalParticipants": total_participants,
                    **_wsd_status(),
         "totalContributions": lora_stats.get("total_submissions", 0),
@@ -9845,6 +9880,28 @@ def _parse_client_batch_sizes(headers, model_version: str = "v1.6") -> Tuple[int
         bs_decl = 0
     return bs, bs_decl
 
+def _parse_nonneg_int_header(v, default: int = 0, max_val: int = 1_000_000) -> int:
+    if v is None:
+        return default
+    try:
+        n = int(str(v).strip())
+    except (TypeError, ValueError):
+        return default
+    if n < 0:
+        return default
+    return min(n, max_val)
+
+def _parse_nonneg_float_header(v, default: float = 0.0, max_val: float = 4096.0) -> float:
+    if v is None:
+        return default
+    try:
+        x = float(str(v).strip())
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(x) or x < 0.0:
+        return default
+    return min(x, max_val)
+
 def _reconcile_training_assignment(client_key: str, reported_kernel: str) -> bool:
     """Release an incompatible FLA task and report whether a live assignment remains."""
     with pool_lock:
@@ -9899,8 +9956,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         # Declared at startup; an OOM downscale lowers "bs" but not this, so a
         # volunteer that runs out of VRAM keeps one identity for its whole life.
         "bs_declared": _cli_bs_decl,
-        "oom_downscales": int(request.headers.get("X-Client-Oom-Downscales") or 0),
-        "vram_gb":   float(request.headers.get("X-Client-Vram-Gb")   or 0.0),
+        "oom_downscales": _parse_nonneg_int_header(request.headers.get("X-Client-Oom-Downscales")),
+        "vram_gb":   _parse_nonneg_float_header(request.headers.get("X-Client-Vram-Gb")),
         # Measured training throughput; None from clients that do not send it (or send junk).
         "tok_s":     _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec")),
         "tok_s_bf16": _parse_tokens_per_sec(request.headers.get("X-Client-Tokens-Per-Sec-Bf16")),
@@ -9917,6 +9974,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
                             request.headers.get("X-Client-Gpu-Name") or "",
                             request.headers.get("X-Client-Backend") or "")),
         "client_ip": client_ip,             # ← NEW: used by same-actor pool check
+        "engine": _parse_client_engine(request.headers.get("X-Client-Engine")),
         "engram": request.headers.get("X-Client-Engram", "1") != "0",
         "engram_codec": (request.headers.get("X-Client-Engram-Codec") or "bf16").strip().lower(),
         "compiled": _parse_bool_header(request.headers.get("X-Client-Compiled")),
@@ -10220,11 +10278,22 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
         _assert_upload_owner(up, request)
         up_dir = up["dir"]; up["last_activity"] = time.time()
         chunk_limit = up["chunk_size"]
-    part_tmp = up_dir / f"part_{index:06d}.tmp"
-    part_final = up_dir / f"part_{index:06d}.bin"
+    up_root = os.path.normpath(str(up_dir))
+    up_prefix = up_root if up_root.endswith(os.sep) else up_root + os.sep
+    def _chunk_path(name: str) -> Path:
+        full = os.path.normpath(os.path.join(up_root, name))
+        if not full.startswith(up_prefix):
+            raise HTTPException(400, "Invalid chunk path")
+        return Path(full)
+    part_tmp = _chunk_path(f"part_{index:06d}.{uuid.uuid4().hex}.tmp")
+    part_final = _chunk_path(f"part_{index:06d}.bin")
     h = hashlib.sha256(); size = 0
     try:
-        with open(part_tmp, 'wb') as f:
+        try:
+            f = open(part_tmp, 'wb')
+        except FileNotFoundError:
+            raise HTTPException(404, "Unknown uploadId")
+        with f:
             try:
                 async for chunk in request.stream():
                     size += len(chunk)
@@ -10236,40 +10305,26 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
         expected_sha = request.headers.get("X-Chunk-Sha256")
         if expected_sha and expected_sha.lower() != h.hexdigest():
             raise HTTPException(400, "Checksum mismatch")
-        try:
-            os.replace(part_tmp, part_final)
-        except FileNotFoundError:
-            # Concurrent retry for the same (uploadId, index) already won the race
-            # and renamed the file. If the resulting .bin looks right, treat this
-            # request as a successful duplicate instead of a 500.
-            if not (part_final.exists() and part_final.stat().st_size == size):
-                raise
-            with uploads_lock:
-                up = _active_uploads.get(uploadId)
-                if up:
-                    old = up["chunk_sizes"].get(index, 0)
-                    up["chunk_sizes"][index] = size
-                    up["bytes_received"] = up["bytes_received"] - old + size
-                    up["received"].add(index)
-                    up["last_activity"] = time.time()
-            return {"ok": True, "index": index, "size": size, "duplicate": True,
-                    "receivedChunks": len(up["received"]) if up else 0,
-                    "totalChunks": up["chunks"] if up else 0}
         with uploads_lock:
             up = _active_uploads.get(uploadId)
             if not up: raise HTTPException(404, "Unknown uploadId")
+            if up.get("status") != "open": raise HTTPException(409, "Upload not open")
             old = up["chunk_sizes"].get(index, 0)
             if up["bytes_received"] - old + size > up["total_bytes"]:
-                part_final.unlink(missing_ok=True)
                 raise HTTPException(413, "Upload larger than declared totalBytes")
+            try:
+                os.replace(part_tmp, part_final)
+            except FileNotFoundError:
+                raise HTTPException(404, "Unknown uploadId")
             up["chunk_sizes"][index] = size
             up["bytes_received"] = up["bytes_received"] - old + size
             up["received"].add(index); up["last_activity"] = time.time()
+            received_chunks = len(up["received"]); total_chunks = up["chunks"]
         if ORCH is not None:
             try: ORCH.submission.mark_chunk(uploadId, index, size=size)
             except Exception as e: log.warning(f"⚠️ chunk persist failed: {e}")
         return {"ok": True, "index": index, "size": size,
-                "receivedChunks": len(up["received"]), "totalChunks": up["chunks"]}
+                "receivedChunks": received_chunks, "totalChunks": total_chunks}
     finally:
         try:
             if part_tmp.exists(): part_tmp.unlink()
@@ -11074,6 +11129,8 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
                 loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
             finally:
                 if _wl is not None: _wl.release()
+            _rel = globals().get("_release_weight_snapshot")
+            if callable(_rel): _rel(purge_ring=True)
         save_latest_checkpoint()
     finally:
         if _al is not None: _al.release()
@@ -11127,7 +11184,8 @@ def admin_promote_ema(request: Request = None, secret: str = "", push: int = 1):
                 gc.collect(); _trim_heap()
             finally:
                 if _wl is not None: _wl.release()
-            _release_weight_snapshot()
+            _rel = globals().get("_release_weight_snapshot")
+            if callable(_rel): _rel(purge_ring=True)
             loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
         save_latest_checkpoint()
     pushed = False
@@ -11300,6 +11358,8 @@ def admin_reset(request: Request = None, secret: str = "", push: int = 1):
                 _reset_weights_to_init()
             finally:
                 if _wl is not None: _wl.release()
+            _rel = globals().get("_release_weight_snapshot")
+            if callable(_rel): _rel(purge_ring=True)
         save_latest_checkpoint()
     finally:
         if _al is not None: _al.release()
@@ -11330,6 +11390,8 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
                     _reset_weights_to_init()
                 finally:
                     if _wl is not None: _wl.release()
+                _rel = globals().get("_release_weight_snapshot")
+                if callable(_rel): _rel(purge_ring=True)
                 if dataset:
                     data_position.update({"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
                                           "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
@@ -11339,14 +11401,28 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
                     cleared.append("dataset_position")
                 if pools_and_round:
                     pools.clear(); client_pool_map.clear(); ready_pools.clear()
+                    _oaq = globals().get("_online_agg_queue")
+                    if isinstance(_oaq, list): _oaq.clear()
+                    _iad = globals().get("_inflight_agg_deltas")
+                    if isinstance(_iad, dict): _iad.clear()
                     task_tickets.clear()
+                    _tbt = globals().get("tickets_by_task")
+                    if isinstance(_tbt, dict): _tbt.clear()
+                    _db = globals().get("db")
+                    if isinstance(_db, dict) and isinstance(_db.get("tasks"), dict): _db["tasks"].clear()
+                    _ss = globals().get("_STREAM_STEP")
+                    if isinstance(_ss, dict): _ss.clear()
                     round_state.update({"current_round": 1, "round_start_time": time.time(),
                                         "participating_clients": {}, "last_aggregation_time": 0.0, "force_end_at": None})
                     cleared.append("pools_and_round")
+                    _orch = globals().get("ORCH")
+                    if _orch is not None:
+                        try: _orch.scheduling.reset_run()
+                        except Exception as e: log.warning(f"⚠️ orchestrator reset_run failed: {e}")
+                try: _persist_round_state("open")
+                except Exception: pass
         finally:
             if _pl is not None: _pl.release()
-        try: _persist_round_state("open")
-        except Exception: pass
         save_latest_checkpoint()
     finally:
         if _al is not None: _al.release()
@@ -11680,6 +11756,7 @@ def get_stats(request: Request):
             "readyPools": len(ready_pools)}
         mm["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
         mm["trainingTargets"] = _training_targets(pools.values())
+        mm["engines"] = _engine_counts(pools.values())
         mm["poolTimes"] = _pool_times_summary()
     return {"serverVersion": SERVER_VERSION, "modelVersion": MODEL_VERSION,
         **_wsd_status(),
@@ -11953,31 +12030,79 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
             _wl = globals().get("weights_lock")
             if _wl is not None: _wl.acquire()
             try:
-                new_w = np.fromfile(tmp, dtype=np.float32)
-                if len(new_w) != MODEL_SIZE: raise ValueError(f"size {len(new_w):,} != {MODEL_SIZE:,}")
-                new_ew = None
-                if has_eng:
-                    new_ew = np.fromfile(tmp_e, dtype=np.float32)
-                    if len(new_ew) != ENG_PARAMS:
-                        new_ew = None
-                        has_eng = False
+                if tmp.stat().st_size != MODEL_SIZE * 4:
+                    raise ValueError(f"size {tmp.stat().st_size} != {MODEL_SIZE * 4}")
+                if has_eng and (not tmp_e.exists() or tmp_e.stat().st_size != ENG_PARAMS * 4):
+                    has_eng = False
                 os.replace(tmp, step_bin)
                 log.info(f"💾 Wrote {step_bin} ({step_bin.stat().st_size / 1024**2:.1f} MB)")
-                if has_eng and new_ew is not None:
+                if has_eng:
                     os.replace(tmp_e, step_eng)
-                global_weights = torch.from_numpy(new_w); del new_w
-                if has_eng and new_ew is not None:
-                    global_engram_weights = torch.from_numpy(new_ew); del new_ew
+                global_weights = None
+                gc.collect(); _trim_heap()
+                try:
+                    new_w = np.fromfile(step_bin, dtype=np.float32)
+                    if len(new_w) != MODEL_SIZE:
+                        raise ValueError(f"size {len(new_w):,} != {MODEL_SIZE:,}")
+                    global_weights = torch.from_numpy(new_w); del new_w
+                except Exception as exc:
+                    _lmw = globals().get("load_model_weights")
+                    if callable(_lmw):
+                        try: _lmw()
+                        except Exception: pass
+                    raise HTTPException(500, f"Failed to reload restored model weights: {exc}") from exc
+                _dpc = globals().get("_drop_page_cache")
+                if callable(_dpc): _dpc(step_bin)
+                if has_eng:
+                    global_engram_weights = None
+                    gc.collect(); _trim_heap()
+                    try:
+                        new_ew = np.fromfile(step_eng, dtype=np.float32)
+                        if len(new_ew) != ENG_PARAMS:
+                            raise ValueError(f"engram size {len(new_ew):,} != {ENG_PARAMS:,}")
+                        global_engram_weights = torch.from_numpy(new_ew); del new_ew
+                    except Exception as exc:
+                        _lmw = globals().get("load_model_weights")
+                        _lew = globals().get("load_engram_weights")
+                        if callable(_lmw):
+                            try: _lmw()
+                            except Exception: pass
+                        if callable(_lew):
+                            try: _lew()
+                            except Exception: pass
+                        raise HTTPException(500, f"Failed to reload restored engram weights: {exc}") from exc
+                    if callable(_dpc): _dpc(step_eng)
                     log.info(f"🧠 Restored engram step {step}")
                 with stats_lock:
                     global_step = step
                     if WSD is not None:
                         _wsd_progress = restored
+                _outer = globals().get("_OUTER")
+                if isinstance(_outer, dict):
+                    _outer.update(grad=None, rounds=0)
+                    _outer["wte_zeroed"] = False
+                _omf = globals().get("OUTER_MOMENTUM_FILE")
+                if _omf is not None:
+                    try:
+                        if _omf.exists(): _omf.unlink()
+                        _om_meta = _omf.with_suffix(".meta.json")
+                        if _om_meta.exists(): _om_meta.unlink()
+                    except Exception as e:
+                        log.warning(f"could not remove {_omf.name} on restore_from_hf: {e}")
+                _rst_ema = globals().get("_reset_weight_ema")
+                if callable(_rst_ema): _rst_ema()
                 if "_reset_round_base_digest" in globals():
                     _reset_round_base_digest()
+                _lrs = globals().get("loss_ratchet_state")
+                if isinstance(_lrs, dict):
+                    _lrs.update({"lastAcceptedLoss": None, "lastAcceptedStep": None})
+                    _sls = globals().get("_save_loss_state")
+                    if callable(_sls): _sls()
                 log.warning(f"🔧 global_weights ← step {step} (revision {revision[:12]})")
             finally:
                 if _wl is not None: _wl.release()
+            _rel = globals().get("_release_weight_snapshot")
+            if callable(_rel): _rel(purge_ring=True)
         if WSD is not None:
             # HF restore also replaces the numbered weights. Replace old metadata at
             # this step even when the revision came from a different run.

@@ -794,7 +794,7 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "_persist_pool_activated": lambda pool: None,
             "_WAITERS": {"u1": {"since": 1}},
         }
-        _load(("_reconcile_chunk_indices", "_ensure_dataset_initialized", "_clear_waiting", "_activate_pool"), ns)
+        _load(("_reconcile_chunk_indices", "_ensure_dataset_initialized", "_clear_waiting", "_activate_pool", "_engine_counts"), ns)
         pool = {"pool_id": "p_cold", "clients": ["u1"], "status": "forming", "deltas": {}}
         # A failed preflight must not cause another lookup during activation,
         # even when the cleanup loop tries to activate an existing pool.
