@@ -120,6 +120,9 @@ def test_resolve_momentum_parses_and_clamps():
     assert resolve_momentum("5") == MAX_MOMENTUM    # clamped, not accepted
     assert resolve_momentum("-2") == 0.0
     assert resolve_momentum("nan") == 0.0
+    assert resolve_momentum("inf") == 0.0
+    assert resolve_momentum("-inf") == 0.0
+    assert resolve_momentum("inf", default=DEFAULT_MOMENTUM) == DEFAULT_MOMENTUM
     assert resolve_momentum("garbage") == 0.0
     assert resolve_momentum("garbage", default=DEFAULT_MOMENTUM) == DEFAULT_MOMENTUM
 

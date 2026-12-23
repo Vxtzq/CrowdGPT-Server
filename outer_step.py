@@ -49,7 +49,7 @@ def resolve_momentum(raw, *, default: float = 0.0) -> float:
         value = float(raw)
     except (TypeError, ValueError):
         return float(default)
-    if value != value:                      # NaN
+    if not math.isfinite(value):            # NaN / +-inf
         return float(default)
     return max(0.0, min(MAX_MOMENTUM, value))
 

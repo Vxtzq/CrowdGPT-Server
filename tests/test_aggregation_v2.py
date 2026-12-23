@@ -672,12 +672,6 @@ class AggregationV2Test(unittest.TestCase):
         self.assertAlmostEqual(server.expected_init_norm(real), 512.95, places=1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-
-
 class RoundRefStepsTest(unittest.TestCase):
     """A3's reference: the optimizer steps a round of N chunks contains, derived from mainline's
     own accumulation target (TARGET_ACCUM_STEPS=32)."""
@@ -698,3 +692,7 @@ class RoundRefStepsTest(unittest.TestCase):
             self.assertEqual(server._round_ref_steps(500), 32)
         finally:
             server.CROSS_CHECK.clear(); server.CROSS_CHECK.update(old)
+
+
+if __name__ == "__main__":
+    unittest.main()

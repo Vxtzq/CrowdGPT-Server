@@ -13,12 +13,18 @@ Files written next to server.py:
   loss_history.json     {"rounds": [...], "pools": [last 2000]}   (what your site graphs)
   public_log_salt.txt   secret salt for the pseudonyms (do NOT publish)
 """
-import json, os, re, secrets, threading, time, hashlib, collections
+import ipaddress, json, os, re, secrets, threading, time, hashlib, collections
 from datetime import datetime, timezone
 from pathlib import Path
 
 _IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?\b")
-_IPV6 = re.compile(r"\b(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b")
+_IPV6 = re.compile(
+    r"(?:(?<![0-9A-Za-z:_])|(?<![0-9A-Fa-f:]:)(?<=:))"
+    r"(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}"
+    r"(?:\.\d{1,3}){0,3}(?:/\d{1,3})?"
+    r"(?:%[0-9A-Za-z_-]+(?:\.[0-9A-Za-z_-]+)*)?"
+    r"(?![0-9A-Za-z:_])"
+)
 _BAD_KEYS = ("ipv4", "ipv6", "ipaddr", "key", "secret", "token", "email", "password", "subnet", "client")
 _BAD_KEY_WORDS = frozenset({"ip", "ips"})
 _IP_UPPER = re.compile(r"(?<![A-Z])IP(s)?(?=$|[^a-z])")
@@ -41,9 +47,28 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _replace_ipv6(match: re.Match) -> str:
+    token = match.group(0)
+    raw = token.split("%", 1)[0]
+    if "/" in raw:
+        addr_part, prefix = raw.split("/", 1)
+        try:
+            if not (0 <= int(prefix) <= 128):
+                return token
+        except ValueError:
+            return token
+    else:
+        addr_part = raw
+    try:
+        ipaddress.IPv6Address(addr_part)
+        return "[ip]"
+    except ValueError:
+        return token
+
+
 def _scrub(s: str, limit: int = 140) -> str:
-    s = _IPV4.sub("[ip]", str(s))
-    s = _IPV6.sub("[ip]", s)
+    s = _IPV6.sub(_replace_ipv6, str(s))
+    s = _IPV4.sub("[ip]", s)
     return s.replace("\n", " ").replace("\r", " ")[:limit]
 
 
@@ -107,9 +132,18 @@ class PublicLog:
 
     @staticmethod
     def _atomic_write(path: Path, text: str):
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+        tmp = path.with_name(
+            f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+        )
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
 
     # ---------- identity ----------
     def who(self, client_key_or_uuid, username: str = None) -> str:
