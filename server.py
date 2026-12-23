@@ -5779,7 +5779,8 @@ def _drain_online_agg_queue(force: bool = False) -> None:
     """
     with _apply_lock:
         while True:
-            if not force and (globals().get("round_state") or {}).get("is_aggregating"):
+            _rs = globals().get("round_state")
+            if not force and isinstance(_rs, dict) and _rs.get("is_aggregating"):
                 break
             with pool_lock:
                 if not _online_agg_queue:
@@ -5788,7 +5789,8 @@ def _drain_online_agg_queue(force: bool = False) -> None:
                 del _online_agg_queue[:ONLINE_AGG_MAX_BATCH]
             _persist_agg_started(batch)
             try:
-                if (globals().get("HARDEN") or {}).get("LOSS_CHECK_MODE") == "enforce":
+                _h = globals().get("HARDEN")
+                if isinstance(_h, dict) and _h.get("LOSS_CHECK_MODE") == "enforce":
                     _erb = globals().get("_ensure_rollback_point")
                     if callable(_erb): _erb()
                 _wait_no_serving()
@@ -6300,8 +6302,9 @@ def _should_periodic_hf_upload(now_ts: Optional[float] = None) -> bool:
     """Return True when online steps have drifted far enough behind HF to push a bf16 update."""
     if not HF_ENABLED or round_state.get("is_aggregating") or hf_upload_lock.locked():
         return False
+    _h = globals().get("HARDEN")
     if (globals().get("CROWDGPT_AGG_MODE") == "online"
-            and (globals().get("HARDEN") or {}).get("LOSS_CHECK_MODE") == "enforce"):
+            and isinstance(_h, dict) and _h.get("LOSS_CHECK_MODE") == "enforce"):
         return False
     if int(global_step) <= 0:
         return False
@@ -7282,7 +7285,8 @@ def round_watchdog():
                             try: _drain(force=True)
                             except TypeError: _drain()
                         success = _ROUND_TOKENS["seen"] > 0
-                        _lc_mode = (globals().get("HARDEN") or {}).get("LOSS_CHECK_MODE", "off")
+                        _h = globals().get("HARDEN")
+                        _lc_mode = _h.get("LOSS_CHECK_MODE", "off") if isinstance(_h, dict) else "off"
                         if not success: log.warning("⚠️ Round ended with no completed pools")
                         elif _lc_mode != "off":
                             step_before = None
@@ -11204,7 +11208,8 @@ def admin_loss_ratchet(request: Request = None, secret: str = "", mode: str = ""
                 _sl = globals().get("shard_lock")
                 if _sl is not None: _sl.acquire()
                 try:
-                    if (globals().get("round_state") or {}).get("is_aggregating"):
+                    _rs_chk = globals().get("round_state")
+                    if isinstance(_rs_chk, dict) and _rs_chk.get("is_aggregating"):
                         raise HTTPException(409, "Aggregation in progress, retry in a minute")
                 finally:
                     if _sl is not None: _sl.release()

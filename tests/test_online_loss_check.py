@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -96,6 +97,27 @@ class DrainOnlineRollbackPointTests(unittest.TestCase):
         events_forced, queue_forced = self._run_drain("enforce", is_aggregating=True, force=True)
         self.assertIn("apply", events_forced)
         self.assertEqual(queue_forced, [])
+
+    def test_non_dict_round_state_mock_does_not_block_drain(self):
+        events = []
+        queue = [{"pool_id": "p1", "deltas": []}]
+        ns = {
+            "pool_lock": threading.Lock(),
+            "_apply_lock": threading.Lock(),
+            "_online_agg_queue": queue,
+            "ONLINE_AGG_MAX_BATCH": 4,
+            "HARDEN": mock.MagicMock(name="HARDEN"),
+            "round_state": mock.MagicMock(name="round_state"),
+            "_persist_agg_started": lambda batch: events.append("started"),
+            "_wait_no_serving": lambda: events.append("wait_no_serving"),
+            "apply_round_aggregation": lambda batch: events.append("apply"),
+            "_persist_agg_finished": lambda batch: events.append("finished"),
+            "_release_agg_deltas": lambda batch: events.append("release"),
+        }
+        _load(("_drain_online_agg_queue",), ns)
+        ns["_drain_online_agg_queue"]()
+        self.assertIn("apply", events)
+        self.assertEqual(queue, [])
 
 
 class PeriodicHfUploadEnforceGatingTests(unittest.TestCase):
