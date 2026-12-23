@@ -111,6 +111,68 @@ class ResetClearsMomentumTest(unittest.TestCase):
         source = ast.unparse(_function("reload_checkpoint"))
         self.assertIn("_OUTER.update(grad=None, rounds=0)", source)
 
+    def test_reset_engram_init_matches_initialize_model_for_v16_and_v17(self):
+        class _Vec:
+            def __init__(self, vals):
+                self.vals = list(vals)
+
+            def __mul__(self, scale):
+                return _Vec([v * scale for v in self.vals])
+
+            def float(self):
+                return self
+
+        class _DetTorch:
+            def __init__(self):
+                self.seed = None
+
+            def manual_seed(self, seed):
+                self.seed = seed
+
+            def randn(self, n):
+                # Deterministic draw depending on seed so seed mismatches are caught too.
+                return _Vec([float((self.seed or 0) + i + 1) for i in range(n)])
+
+        for label, cfg, expected_std in (
+            ("v1.6", {"architecture": "SotaGPT"}, 0.02),
+            ("v1.7", {"architecture": "CrowdV17", "modelVersion": "v1.7"}, 0.01),
+        ):
+            with self.subTest(model=label):
+                scratch = tempfile.TemporaryDirectory()
+                self.addCleanup(scratch.cleanup)
+                fake_torch = _DetTorch()
+                ns = _load(("_is_v17_config", "initialize_model", "_reset_weights_to_init"), {
+                    "Optional": __import__("typing").Optional,
+                    "MODEL_CONFIG": cfg,
+                    "MODEL_SIZE": 8,
+                    "ENG_PARAMS": 4,
+                    "INIT_MODE": "ln_identity",
+                    "build_init_weights": lambda ft=fake_torch: (ft.manual_seed(42), "init")[1],
+                    "flat_norm": lambda w: 1.0,
+                    "expected_init_norm": lambda c: 1.0,
+                    "torch": fake_torch,
+                    "loss_ratchet_state": {},
+                    "_save_loss_state": lambda: None,
+                    "_WN_CACHE": {},
+                    "_OUTER": {"grad": None, "rounds": 0},
+                    "OUTER_MOMENTUM_FILE": Path(scratch.name) / "outer_momentum.f32",
+                    "os": __import__("os"),
+                    "log": __import__("logging").getLogger(__name__),
+                    "TARGET_TOKENS_PER_ROUND": 4_000_000,
+                    "_ROUND_TOKENS": {"est": 1.0, "seen": 0},
+                    "_ROUND_WEIGHT": {"applied": 0.0},
+                    "_ROUND_TOKENS_FILE": Path(scratch.name) / "round_tokens.json",
+                })
+                ns["initialize_model"]()
+                startup_engram = ns["global_engram_weights"].vals
+                ns["global_engram_weights"] = None
+                fake_torch.seed = None
+                ns["_reset_weights_to_init"]()
+                reset_engram = ns["global_engram_weights"].vals
+                expected = [(43 + i + 1) * expected_std for i in range(4)]
+                self.assertEqual(startup_engram, expected)
+                self.assertEqual(reset_engram, startup_engram)
+
 
 class _Scalable:
     def __mul__(self, other):
@@ -154,6 +216,136 @@ class BanFreesPoolSeatTest(unittest.TestCase):
         self.assertEqual(joined, ["user:u2"])
         self.assertEqual(ns["client_pool_map"], {"user:u2": "pair"})
         self.assertEqual(pools["busy"]["clients"], ["user:u3"])
+
+
+class PoolRemovalPersistenceTest(unittest.TestCase):
+    def _make_orch(self):
+        from orchestrator.scheduling import SchedulingService
+        from orchestrator.state import StateStore
+
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        store = StateStore(Path(scratch.name) / "state.sqlite3")
+        self.addCleanup(store.close)
+        return SimpleNamespace(scheduling=SchedulingService(store))
+
+    def test_duplicate_actor_dissolve_persists_pool_removal(self):
+        now = time.time()
+        cases = (
+            ("same_user", "dup-user", ["user:u1:dev:a", "user:u1:dev:b"],
+             lambda k: k.split(":")[1] if k.startswith("user:") else None,
+             lambda k: "10.0.0.1" if k.endswith(":a") else "10.0.0.2"),
+            ("same_ip", "dup-ip", ["ip:203.0.113.5", "user:u2"],
+             lambda k: k.split(":")[1] if k.startswith("user:") else None,
+             lambda k: "203.0.113.5"),
+        )
+        for label, pid, clients, uid_fn, ip_fn in cases:
+            with self.subTest(case=label):
+                orch = self._make_orch()
+                orch.scheduling.save_round(1, state="open", started_at=now - 10)
+                orch.scheduling.create_pool(pid, 1, clients[0], _sig(True), status="forming", created_at=now - 5)
+                orch.scheduling.join_pool(pid, clients[1], 1)
+                self.assertEqual([p.pool_id for p in orch.scheduling.load_pools(round_no=1)], [pid])
+
+                pools = {
+                    pid: {
+                        "pool_id": pid,
+                        "status": "forming",
+                        "clients": list(clients),
+                        "hardware_sig": _sig(True),
+                        "created_at": now - 5,
+                        "deltas": {},
+                    }
+                }
+                client_pool_map = {c: pid for c in clients}
+                ns = _load(("_persist_pool_removed", "_pool_cleanup_tick"), {
+                    "time": time,
+                    "pool_lock": threading.Lock(),
+                    "pools": pools,
+                    "client_pool_map": client_pool_map,
+                    "active_clients": {c: now for c in clients},
+                    "FL_CONFIG": {"IP_TIMEOUT_S": 900},
+                    "MATCHMAKING": {"FORMING_TIMEOUT_S": 60, "BF16_SOLO_DISSOLVE_S": 60, "FP32_SOLO_DISSOLVE_S": 60},
+                    "_user_id_from_key": uid_fn,
+                    "_client_ip_for": ip_fn,
+                    "_activate_pool": lambda p: self.fail("duplicate-actor pool must not activate"),
+                    "_spawn_pool_completion": lambda p: self.fail("forming pool must not complete"),
+                    "ORCH": orch,
+                    "log": SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+                })
+
+                ns["_pool_cleanup_tick"]()
+
+                self.assertNotIn(pid, pools)
+                self.assertEqual(client_pool_map, {})
+                self.assertEqual(orch.scheduling.load_pools(round_no=1), [])
+
+    def test_round_watchdog_drop_persists_pool_removal(self):
+        class _StopWatchdog(BaseException):
+            pass
+
+        now = time.time()
+        orch = self._make_orch()
+        orch.scheduling.save_round(1, state="open", started_at=now - 7200)
+        orch.scheduling.create_pool("p-form", 1, "user:u1", _sig(True), status="forming", created_at=now - 30)
+        orch.scheduling.create_pool("p-empty-train", 1, "user:u2", _sig(True), status="training", created_at=now - 60)
+
+        pools = {
+            "p-form": {"pool_id": "p-form", "status": "forming", "clients": ["user:u1"], "deltas": {}},
+            "p-empty-train": {"pool_id": "p-empty-train", "status": "training", "clients": ["user:u2"], "deltas": {}},
+        }
+        client_pool_map = {"user:u1": "p-form", "user:u2": "p-empty-train"}
+        sleeps = []
+
+        def fake_sleep(_s):
+            sleeps.append(_s)
+            if len(sleeps) > 1:
+                raise _StopWatchdog()
+
+        ns = _load(("_persist_pool_removed", "round_watchdog"), {
+            "os": __import__("os"),
+            "time": SimpleNamespace(time=lambda: now, sleep=fake_sleep),
+            "shard_lock": threading.Lock(),
+            "pool_lock": threading.Lock(),
+            "round_state": {
+                "current_round": 1,
+                "round_start_time": now - 7200,
+                "round_duration_hours": 1.0,
+                "participating_clients": {},
+                "is_aggregating": False,
+                "force_end_at": None,
+                "aggregations_this_round": 0,
+                "last_aggregation_time": 0.0,
+            },
+            "ROUND_CONFIG": {"ULTIMATUM_THRESHOLD": 0.9, "ULTIMATUM_TIMEOUT_MIN": 10},
+            "FL_CONFIG": {"IP_TIMEOUT_S": 900},
+            "active_clients": {},
+            "pools": pools,
+            "client_pool_map": client_pool_map,
+            "ready_pools": [],
+            "CROWDGPT_AGG_MODE": "online",
+            "_ROUND_TOKENS": {"seen": 0, "est": 1000.0},
+            "_ROUND_WEIGHT": {"applied": 0.0},
+            "ONLINE_STEP_TOKENS": 0,
+            "ROUND_WEIGHT_BUDGET": 1.0,
+            "TARGET_TOKENS_PER_ROUND": 1000.0,
+            "global_step": 0,
+            "HF_ENABLED": False,
+            "ORCH": orch,
+            "_note_pool_end": lambda *a, **k: None,
+            "_complete_pool_sync": lambda p: None,
+            "_persist_round_state": lambda: None,
+            "_pub_round_end": lambda *a, **k: None,
+            "update_and_save_status": lambda **k: None,
+            "log": SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None),
+        })
+
+        with self.assertRaises(_StopWatchdog):
+            ns["round_watchdog"]()
+
+        self.assertEqual(pools, {})
+        self.assertEqual(client_pool_map, {})
+        self.assertEqual(orch.scheduling.load_pools(round_no=1), [])
 
 
 if __name__ == "__main__":

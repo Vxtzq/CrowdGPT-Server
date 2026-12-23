@@ -19,7 +19,22 @@ from pathlib import Path
 
 _IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?\b")
 _IPV6 = re.compile(r"\b(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b")
-_BAD_KEYS = ("ip", "key", "secret", "token", "email", "password", "subnet", "client")
+_BAD_KEYS = ("ipv4", "ipv6", "ipaddr", "key", "secret", "token", "email", "password", "subnet", "client")
+_BAD_KEY_WORDS = frozenset({"ip", "ips"})
+_IP_UPPER = re.compile(r"(?<![A-Z])IP(s)?(?=$|[^a-z])")
+_CAMEL_1 = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_WORD_SEP = re.compile(r"[^a-z]+")
+
+
+def _is_bad_key(key: str) -> bool:
+    low = key.lower()
+    if any(b in low for b in _BAD_KEYS):
+        return True
+    s = _IP_UPPER.sub(lambda m: f"_ip{(m.group(1) or '').lower()}_", key)
+    s = _CAMEL_1.sub(r"\1_\2", s)
+    s = _CAMEL_2.sub(r"\1_\2", s)
+    return any(part in _BAD_KEY_WORDS for part in _WORD_SEP.split(s.lower()) if part)
 
 
 def _now_iso() -> str:
@@ -143,7 +158,7 @@ class PublicLog:
         try:
             ev = {"t": _now_iso(), "ts": int(time.time()), "type": str(etype)[:32]}
             for k, v in fields.items():
-                if any(b in k.lower() for b in _BAD_KEYS): continue
+                if _is_bad_key(k): continue
                 if k == "workIds" and (type(v) is not int or v <= 0): continue
                 if isinstance(v, bool) or v is None: ev[k] = v
                 elif isinstance(v, int): ev[k] = v

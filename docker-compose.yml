@@ -42,7 +42,7 @@ services:
       # and are lost when the container is recreated. See docs/DEPLOYMENT.md
       # for bind mounts that persist them.
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5006/api/stats', timeout=4)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5006/health', timeout=4)"]
       interval: 30s
       timeout: 5s
       retries: 3

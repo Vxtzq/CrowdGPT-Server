@@ -84,7 +84,7 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
             norm("v1.8")
 
     def test_missing_model_flag_selects_v17_repos_and_explicit_v16_still_works(self):
-        names = {"_DG_MODEL_VERSION", "_DG_IS_V17", "MODEL_VERSION", "HF_REPO_ID", "DATASET_REPO_ID"}
+        names = {"MODEL_VERSION", "HF_REPO_ID", "DATASET_REPO_ID"}
         assignments = [n for n in TREE.body if isinstance(n, ast.Assign)
                        and isinstance(n.targets[0], ast.Name) and n.targets[0].id in names]
         code = compile(ast.Module(body=assignments, type_ignores=[]), str(SERVER), "exec")
@@ -95,7 +95,6 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
             exec(code, ns)
             legacy = flag == "v1.6"
             self.assertEqual(ns["MODEL_VERSION"], "v1.6" if legacy else "v1.7")
-            self.assertEqual(ns["_DG_IS_V17"], not legacy)
             self.assertEqual(ns["HF_REPO_ID"], "Vxtzq/Crowd-v1.6" if legacy else "CrowdGPT/Crowd-v1.7")
             self.assertEqual(ns["DATASET_REPO_ID"], "Vxtzq/CrowdGPT" if legacy else "CrowdGPT/CrowdGPT-v2-600B")
 
@@ -793,8 +792,9 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
             "_round_step_cap": lambda pid, clients, steps, precision=None: (steps, ""),
             "_round_time_left_s": lambda: 3600.0,
             "_persist_pool_activated": lambda pool: None,
+            "_WAITERS": {"u1": {"since": 1}},
         }
-        _load(("_reconcile_chunk_indices", "_ensure_dataset_initialized", "_activate_pool"), ns)
+        _load(("_reconcile_chunk_indices", "_ensure_dataset_initialized", "_clear_waiting", "_activate_pool"), ns)
         pool = {"pool_id": "p_cold", "clients": ["u1"], "status": "forming", "deltas": {}}
         # A failed preflight must not cause another lookup during activation,
         # even when the cleanup loop tries to activate an existing pool.
@@ -802,10 +802,12 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
         with pool_lock:
             self.assertFalse(ns["_activate_pool"](pool))
         self.assertEqual(pool["status"], "forming")
+        self.assertIn("u1", ns["_WAITERS"])
         self.assertEqual(ns["db"]["tasks"], {})
         self.assertTrue(ns["_ensure_dataset_initialized"]())
         with pool_lock:
             self.assertTrue(ns["_activate_pool"](pool))
+        self.assertNotIn("u1", ns["_WAITERS"])
         self.assertTrue(dataset_info["initialized"])
         self.assertEqual(pool["status"], "training")
         self.assertEqual(events, [("hf", False, False), ("local", False, False)] * 2)
