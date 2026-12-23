@@ -4,6 +4,14 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.9 - 2026-12-23
+
+### Fixed
+- Two requests for the same upload at the same time can no longer overwrite each other's chunks or finalize it twice, and a repeated submission gets the original record back. (#122)
+- Reloading, resetting or restoring the weights from the admin tools now waits for a running aggregation instead of racing it, and a full run reset can no longer lock up the server. (#123)
+- Resetting a Crowd-v1.7 run gives the engram the same starting values as a fresh start. (#124)
+- Expired task tickets are now cleared from memory instead of piling up. (#125)
+
 ## 3.8 - 2026-12-22
 
 ### New
