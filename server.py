@@ -272,7 +272,8 @@ def _open_orchestrator():
             rec = local_node_record(ORCH.identity,
                 endpoints=[CROWDGPT_PUBLIC_URL or "http://localhost:5006"],
                 roles=["leader", "witness", "validator"],
-                software_version="3.2", started_at=datetime.now(timezone.utc).isoformat())
+                software_version=globals().get("SERVER_VERSION", "unknown"),
+                started_at=datetime.now(timezone.utc).isoformat())
             reg.register(rec)
             NODE_ID = rec["node_id"]
             log.info(f"🪪 Node identity: {NODE_ID}")
@@ -5539,6 +5540,64 @@ def _pub_pool_result(pool: dict, survivors) -> None:
                   power_solo=bool(pool.get("power")), rescued=bool(pool.get("rescue")))
     except Exception: pass
 
+# Pre-mutation base_weights digest for the active round, carried forward from the
+# previous round's aggregate_weights or captured lazily before the first weight update
+# of the round so base_weights reflects pre-round weights without hashing 4 GB twice.
+_ROUND_BASE_STATE: Dict[str, Optional[str]] = {"digest": None}
+
+def _reset_round_base_digest() -> None:
+    state = globals().get("_ROUND_BASE_STATE")
+    if isinstance(state, dict):
+        state["digest"] = None
+
+def _capture_round_base_digest() -> Optional[str]:
+    """Snapshot pre-mutation base_weights once per round when ORCH is active.
+
+    Mid-round restarts lose in-memory _ROUND_BASE_STATE, so a round that already
+    applied online steps before a restart starts its next capture from live weights.
+    """
+    state = globals().get("_ROUND_BASE_STATE")
+    if not isinstance(state, dict):
+        return None
+    if state.get("digest") is not None:
+        return state["digest"]
+    if globals().get("ORCH") is None or globals().get("global_weights") is None:
+        return None
+    try:
+        lock = globals().get("weights_lock")
+        if lock is not None:
+            with lock:
+                h = _model_digest()
+                step = int(globals().get("global_step", 0))
+        else:
+            h = _model_digest()
+            step = int(globals().get("global_step", 0))
+        state["digest"] = digest_of({"model": h, "step": step})
+    except Exception as e:
+        log.warning(f"⚠️ round base digest capture failed: {e}")
+    return state.get("digest")
+
+def _snapshot_round_digests_locked(step: int, success: bool) -> tuple[Optional[str], str, str]:
+    """Hash live weights and roll _ROUND_BASE_STATE forward to the next round.
+
+    Caller must hold _apply_lock so neither online aggregation nor admin weight
+    mutations can interleave with the digest snapshot and state rollover.
+    """
+    state = globals().get("_ROUND_BASE_STATE")
+    lock = globals().get("weights_lock")
+    if lock is not None:
+        with lock:
+            weights_hash = _model_digest()
+    else:
+        weights_hash = _model_digest()
+    agg_weights = digest_of({"model": weights_hash, "step": int(step)})
+    base_weights = state.get("digest") if isinstance(state, dict) else None
+    if not base_weights and not success:
+        base_weights = agg_weights
+    if isinstance(state, dict):
+        state["digest"] = agg_weights
+    return base_weights, agg_weights, weights_hash
+
 def _model_digest() -> str:
     h = hashlib.sha256()
     for t in (global_weights, global_engram_weights):
@@ -5632,30 +5691,55 @@ def _write_nutrition(rec: dict, rnd: int, eval_result: Optional[dict]) -> None:
         log.warning(f"⚠️ nutrition write failed: {exc}")
 
 def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools: int,
-                          held=None) -> None:
+                          held=None, weight_digests=None) -> None:
     if ORCH is None: return
     try:
+        base_state = globals().get("_ROUND_BASE_STATE")
         view = ORCH.scheduling.load_round(rnd)
-        if view is None: return
+        if view is None:
+            if weight_digests is None and isinstance(base_state, dict):
+                _al = globals().get("_apply_lock")
+                if _al is not None: _al.acquire()
+                try:
+                    base_state["digest"] = None
+                finally:
+                    if _al is not None: _al.release()
+            return
         opened = datetime.fromtimestamp(view.started_at, tz=timezone.utc).isoformat()
         closed = datetime.now(timezone.utc).isoformat()
         tickets_root, submissions_root, deltas_root = _round_roots(rnd)
         prev = None
         prior = ORCH.publication.all_rounds()
         if prior: prev = record_hash(prior[-1]["record"])
-        weights_hash = _model_digest()
+        if weight_digests is not None:
+            base_weights, agg_weights, weights_hash = weight_digests
+        else:
+            _al = globals().get("_apply_lock")
+            if _al is not None: _al.acquire()
+            try:
+                base_weights, agg_weights, weights_hash = _snapshot_round_digests_locked(
+                    view.global_step, success
+                )
+            finally:
+                if _al is not None: _al.release()
+        if not base_weights:
+            if not success:
+                base_weights = agg_weights
+            elif prior:
+                base_weights = prior[-1]["record"].get("aggregate_weights")
+            if not base_weights:
+                base_weights = digest_of({"model": weights_hash,
+                                          "step": view.global_step - (1 if success else 0)})
         rec = build_round_record(
             round_no=rnd, opened_at=opened, closed_at=closed,
-            base_weights=digest_of({"model": weights_hash,
-                                    "step": view.global_step - (1 if success else 0)}),
-            aggregate_weights=digest_of({"model": weights_hash,
-                                         "step": view.global_step}),
+            base_weights=base_weights,
+            aggregate_weights=agg_weights,
             leader=NODE_ID or "node-unknown", witnesses=(),
             tickets_root=tickets_root, submissions_root=submissions_root,
             deltas_root=deltas_root, prev_record_hash=prev, eval=_round_eval(held),
             bytes_down=max(0, CONTROL_PLANE["bytesOut"] - ROUND_BYTES_START["bytesOut"]),
             bytes_up=max(0, CONTROL_PLANE["bytesIn"] - ROUND_BYTES_START["bytesIn"]),
-            code_versions=("3.2",))
+            code_versions=(globals().get("SERVER_VERSION", "unknown"),))
         rec = sign_record(rec, ORCH.identity, NODE_ID or "node-unknown")
         ORCH.publication.publish_round(rnd, rec)
         _write_nutrition(rec, rnd, rec.get("eval"))
@@ -5671,14 +5755,16 @@ def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools:
     except Exception as e:
         log.warning(f"⚠️ signed round record failed: {e}")
 
-def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int) -> None:
+def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int,
+                   weight_digests=None) -> None:
     try:
         held = loss_ratchet_state.get("lastAcceptedLoss") if HARDEN["LOSS_CHECK_MODE"] != "off" else None
         row = PUB.end_round(rnd, global_step, bool(success), heldout=held)
         PUB.event("round_end", round=rnd, step=global_step, pools=n_pools, applied=bool(success),
                   rolled_back=bool(loss_rejected), loss=row.get("loss"), heldout=held)
         PUB.event("round_start", round=rnd + 1, step=global_step)
-        _publish_round_record(rnd, success, loss_rejected, n_pools, held=held)
+        _publish_round_record(rnd, success, loss_rejected, n_pools, held=held,
+                              weight_digests=weight_digests)
         PUB.export_static()
     except Exception: pass
 
@@ -7124,50 +7210,70 @@ def round_watchdog():
                         if not success: log.warning("⚠️ Round ended with no completed pools")
                     else: log.warning("⚠️ Round ended with no completed pools")
                     ended_round_started_at = round_state["round_start_time"]
-                    with shard_lock:
-                        # Smooth next round's per-pool token denominator with a 50/50 EMA
-                        # floored at 10% of TARGET_TOKENS_PER_ROUND so one quiet round cannot
-                        # collapse `est` and zero out most of the next round's pools.
-                        _spent = _ROUND_WEIGHT["applied"]
-                        _seen_tokens = _ROUND_TOKENS["seen"]
-                        if _seen_tokens > 0:
-                            _floor = max(1.0, 0.1 * float(TARGET_TOKENS_PER_ROUND))
-                            _ema = 0.5 * float(_ROUND_TOKENS["est"]) + 0.5 * float(_seen_tokens)
-                            _ROUND_TOKENS["est"] = max(_floor, _ema)
-                            _save_round_tokens()
-                        _ROUND_TOKENS["seen"] = 0
-                        _ROUND_WEIGHT["applied"] = 0.0
-                        if ONLINE_STEP_TOKENS > 0:
-                            log.info(f"🔢 Round outer steps: {_spent:.2f} DiLoCo step(s) applied "
-                                     f"(unit={ONLINE_STEP_TOKENS:,} tokens, round={_seen_tokens:,} tokens)")
-                        else:
-                            log.info(f"🔢 Round budget: {_spent:.3f} weight applied of "
-                                     f"{ROUND_WEIGHT_BUDGET:.2f}; next round est="
-                                     f"{_ROUND_TOKENS['est']:,.0f} tokens")
-                        if success or loss_rejected:
-                            current_data_shard["consumed"] = True
-                            if data_position.get("permutation"):
-                                data_position["consumed_through_pos"] = data_position["permutationPos"] - 1
-                                log.info(f"✅ Pools consumed through pos {data_position['consumed_through_pos']}")
-                        round_state["current_round"] += 1
-                        round_state["round_start_time"] = time.time()
-                        round_state["participating_clients"] = {}
-                        round_state["aggregations_this_round"] = 0
-                        round_state["last_aggregation_time"] = time.time()
-                        round_state["is_aggregating"] = False
-                        round_state["force_end_at"] = None
+                    ended_step = global_step
+                    round_digests = None
+                    _al = globals().get("_apply_lock")
+                    if _al is not None: _al.acquire()
+                    try:
+                        with shard_lock:
+                            if not ready and CROWDGPT_AGG_MODE == "online":
+                                success = _ROUND_TOKENS["seen"] > 0
+                            ended_step = global_step
+                            # Smooth next round's per-pool token denominator with a 50/50 EMA
+                            # floored at 10% of TARGET_TOKENS_PER_ROUND so one quiet round cannot
+                            # collapse `est` and zero out most of the next round's pools.
+                            _spent = _ROUND_WEIGHT["applied"]
+                            _seen_tokens = _ROUND_TOKENS["seen"]
+                            if _seen_tokens > 0:
+                                _floor = max(1.0, 0.1 * float(TARGET_TOKENS_PER_ROUND))
+                                _ema = 0.5 * float(_ROUND_TOKENS["est"]) + 0.5 * float(_seen_tokens)
+                                _ROUND_TOKENS["est"] = max(_floor, _ema)
+                                _save_round_tokens()
+                            _ROUND_TOKENS["seen"] = 0
+                            _ROUND_WEIGHT["applied"] = 0.0
+                            if ONLINE_STEP_TOKENS > 0:
+                                log.info(f"🔢 Round outer steps: {_spent:.2f} DiLoCo step(s) applied "
+                                         f"(unit={ONLINE_STEP_TOKENS:,} tokens, round={_seen_tokens:,} tokens)")
+                            else:
+                                log.info(f"🔢 Round budget: {_spent:.3f} weight applied of "
+                                         f"{ROUND_WEIGHT_BUDGET:.2f}; next round est="
+                                         f"{_ROUND_TOKENS['est']:,.0f} tokens")
+                            if success or loss_rejected:
+                                current_data_shard["consumed"] = True
+                                if data_position.get("permutation"):
+                                    data_position["consumed_through_pos"] = data_position["permutationPos"] - 1
+                                    log.info(f"✅ Pools consumed through pos {data_position['consumed_through_pos']}")
+                            round_state["current_round"] += 1
+                            round_state["round_start_time"] = time.time()
+                            round_state["participating_clients"] = {}
+                            round_state["aggregations_this_round"] = 0
+                            round_state["last_aggregation_time"] = time.time()
+                            round_state["is_aggregating"] = False
+                            round_state["force_end_at"] = None
+                        if ORCH is not None and globals().get("global_weights") is not None:
+                            _snap = globals().get("_snapshot_round_digests_locked")
+                            if callable(_snap):
+                                try:
+                                    round_digests = _snap(ended_step, success)
+                                except Exception as e:
+                                    log.warning(f"⚠️ round digest snapshot failed: {e}")
+                                    _rst = globals().get("_reset_round_base_digest")
+                                    if callable(_rst): _rst()
+                    finally:
+                        if _al is not None: _al.release()
                     if ORCH is not None:
                         try: ORCH.scheduling.save_round(current_round_ending, state="closed",
                                                         started_at=ended_round_started_at,
                                                         duration_hours=round_state["round_duration_hours"],
                                                         last_aggregation_at=round_state["last_aggregation_time"],
-                                                        force_end_at=None, global_step=global_step,
+                                                        force_end_at=None, global_step=ended_step,
                                                         participating=dict(round_state["participating_clients"]))
                         except Exception as e: log.warning(f"⚠️ close-round persist failed: {e}")
                     _persist_round_state()
                     if success or loss_rejected: save_dataset_state()
-                    _pub_round_end(current_round_ending, success, loss_rejected, len(ready))
-                    log.info(f"🚀 Round {round_state['current_round']} started (step {global_step})")
+                    _pub_round_end(current_round_ending, success, loss_rejected, len(ready),
+                                   weight_digests=round_digests)
+                    log.info(f"🚀 Round {round_state['current_round']} started (step {ended_step})")
                     try: update_and_save_status(push_hf=False)
                     except Exception as e: log.error(f"❌ Status write error: {e}")
                     if HF_ENABLED and not loss_rejected:
@@ -7175,13 +7281,20 @@ def round_watchdog():
                 except Exception as agg_err:
                     log.error(f"❌ Aggregation Failed: {agg_err}")
                     import traceback; traceback.print_exc()
-                    with shard_lock:
-                        round_state["is_aggregating"] = False
-                        round_state["force_end_at"] = None
-                        round_state["current_round"] += 1
-                        round_state["round_start_time"] = time.time()
-                        round_state["participating_clients"] = {}
-                        _persist_round_state()
+                    _al = globals().get("_apply_lock")
+                    if _al is not None: _al.acquire()
+                    try:
+                        with shard_lock:
+                            round_state["is_aggregating"] = False
+                            round_state["force_end_at"] = None
+                            round_state["current_round"] += 1
+                            round_state["round_start_time"] = time.time()
+                            round_state["participating_clients"] = {}
+                            _persist_round_state()
+                        _rst = globals().get("_reset_round_base_digest")
+                        if callable(_rst): _rst()
+                    finally:
+                        if _al is not None: _al.release()
             elif _should_periodic_hf_upload(time.time()):
                 globals()["_last_periodic_hf_attempt"] = time.time()
                 log.info(f"🤗 Triggering periodic HF bf16 sync (step={global_step}, hfStep={hf_revision_global_step}, lag={global_step - hf_revision_global_step})")
@@ -9140,6 +9253,9 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     else:
         wte_oscale = None
     t_val = time.monotonic() - t_agg0
+    _cap_base = globals().get("_capture_round_base_digest")
+    if callable(_cap_base):
+        _cap_base()
     t_base0 = time.monotonic()
     t_eng = 0.0
     _use_banded = (_open_base_delta_band_reader is not None)
@@ -10883,6 +10999,8 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
                         log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on reload: {e}")
                 if "_reset_weight_ema" in globals():
                     _reset_weight_ema()
+                if "_reset_round_base_digest" in globals():
+                    _reset_round_base_digest()
                 loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
             finally:
                 if _wl is not None: _wl.release()
@@ -10934,6 +11052,8 @@ def admin_promote_ema(request: Request = None, secret: str = "", push: int = 1):
                     except Exception as e:
                         log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on promote_ema: {e}")
                 _EMA["pending_dt"] = 0.0
+                if "_reset_round_base_digest" in globals():
+                    _reset_round_base_digest()
                 gc.collect(); _trim_heap()
             finally:
                 if _wl is not None: _wl.release()
@@ -11091,6 +11211,8 @@ def _reset_weights_to_init():
         log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name}: {e}")
     if "_reset_weight_ema" in globals():
         _reset_weight_ema()
+    if "_reset_round_base_digest" in globals():
+        _reset_round_base_digest()
 
 @app.post("/api/admin/reset")
 def admin_reset(request: Request = None, secret: str = "", push: int = 1):
@@ -11780,6 +11902,8 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
                     global_step = step
                     if WSD is not None:
                         _wsd_progress = restored
+                if "_reset_round_base_digest" in globals():
+                    _reset_round_base_digest()
                 log.warning(f"🔧 global_weights ← step {step} (revision {revision[:12]})")
             finally:
                 if _wl is not None: _wl.release()
