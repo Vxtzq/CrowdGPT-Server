@@ -394,6 +394,57 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
         self.assertFalse(ok(rocm_engram, cuda_engram, allow_fallback=True))
         self.assertFalse(ok(cuda_noeng, cuda_engram, allow_fallback=True))
 
+    @staticmethod
+    def _engine_client(ns, key, ip, engine=None):
+        hw = {"backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+              "optim_can_fp32": True, "optim_can_8bit": True,
+              "gpu": "RTX 4090", "compute_cap": "sm_89", "engram": True, "client_ip": ip}
+        if engine is not None:
+            hw["engine"] = engine
+        ns["client_hardware"][key] = hw
+
+    def test_engine_name_keeps_programs_apart_even_after_fallback(self):
+        ns = self._make_mm_ns(pool_bf16="arch", fallback_wait_s=90)
+        self._engine_client(ns, "user:py", "1.1.1.1")
+        self._engine_client(ns, "user:rs", "2.2.2.2", "crowdgpt-rs/0.1.0")
+        p_py = ns["_matchmake"]("user:py")
+        p_rs = ns["_matchmake"]("user:rs")
+        self.assertNotEqual(p_rs["pool_id"], p_py["pool_id"])
+        p_py["created_at"] = time.time() - 120
+        ns["_WAITERS"]["user:rs"]["since"] = time.time() - 120
+        again = ns["_matchmake"]("user:rs")
+        self.assertNotEqual(again["pool_id"], p_py["pool_id"])
+        self.assertEqual(p_py["clients"], ["user:py"])
+
+    def test_same_engine_name_pools_whatever_the_version(self):
+        ns = self._make_mm_ns(pool_bf16="arch", fallback_wait_s=90)
+        self._engine_client(ns, "user:rs1", "1.1.1.1", "crowdgpt-rs/0.1.0")
+        self._engine_client(ns, "user:rs2", "2.2.2.2", "crowdgpt-rs/0.2.0")
+        first = ns["_matchmake"]("user:rs1")
+        second = ns["_matchmake"]("user:rs2")
+        self.assertEqual(second["pool_id"], first["pool_id"])
+        self.assertEqual(second["status"], "training")
+
+    def test_signature_only_grows_when_a_client_names_its_engine(self):
+        for version, base_len in (("v1.6", 9), ("v1.7", 10)):
+            with self.subTest(model=version):
+                ns = self._make_mm_ns(pool_bf16="arch", fallback_wait_s=90)
+                ns["MODEL_VERSION"] = version
+                self._engine_client(ns, "user:py", "1.1.1.1")
+                self._engine_client(ns, "user:blank", "2.2.2.2", "")
+                self._engine_client(ns, "user:rs", "3.3.3.3", "crowdgpt-rs/0.1.0")
+                sig_py = ns["_hw_signature"]("user:py")
+                self.assertEqual(len(sig_py), base_len)
+                self.assertEqual(ns["_hw_signature"]("user:blank"), sig_py)
+                sig_rs = ns["_hw_signature"]("user:rs")
+                self.assertEqual(len(sig_rs), 11)
+                self.assertEqual(sig_rs[:base_len], sig_py)
+                self.assertEqual(sig_rs[10], "crowdgpt-rs")
+                ok = ns["_pools_compatible"]
+                self.assertFalse(ok(sig_rs, sig_py, allow_fallback=True))
+                self.assertFalse(ok(sig_py, sig_rs, allow_fallback=True))
+                self.assertTrue(ok(sig_rs, sig_rs))
+
     def test_upload_concurrency_default_raised(self):
         self.assertIn('_env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6)', SOURCE)
 

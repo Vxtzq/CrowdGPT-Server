@@ -3052,8 +3052,9 @@ _ENGINE_RE = re.compile(r"[a-z0-9._/-]{1,40}")
 
 def _parse_client_engine(v) -> str:
     """X-Client-Engine: the program behind a client, such as `crowdgpt-rs/0.1.0`. The Python
-    client and Burn send none. Empty when absent or not a short lowercase name. Only reported
-    in the stats and the pool log, never used to match or verify."""
+    client and Burn send none. Empty when absent or not a short lowercase name. Reported in
+    the stats and the pool log, and its name (not the version) is part of _hw_signature, so
+    clients only pool with the same program. Verification ignores it."""
     s = str(v or "").strip().lower()
     return s if _ENGINE_RE.fullmatch(s) else ""
 
@@ -4107,7 +4108,13 @@ def _hw_signature(client_key: str) -> tuple:
     sig = (backend, bucket, autocast, optim, arch, card, cc, engram, compiled)
     if globals().get("MODEL_VERSION") == "v1.7":
         dn_kernel = (hw.get("deltanet_kernel") or "").strip().lower() or None
-        return sig + (dn_kernel,)
+        sig = sig + (dn_kernel,)
+    # The program from X-Client-Engine, without its version, at index 10. crowdgpt-rs trains
+    # with its own kernels, so it only pools with itself. The Python client and Burn send no
+    # engine and keep the signature they always had.
+    engine = str(hw.get("engine") or "").split("/", 1)[0]
+    if engine:
+        sig = sig + (None,) * (10 - len(sig)) + (engine,)
     return sig
 
 def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: bool = False) -> bool:
@@ -4151,6 +4158,13 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: boo
     c_dn = client_sig[9] if len(client_sig) > 9 else None
     p_dn = pool_sig[9] if len(pool_sig) > 9 else None
     if not allow_fallback and c_dn is not None and p_dn is not None and c_dn != p_dn:
+        return False
+
+    # A different engine never pools, not even under fallback: nothing aligns two programs'
+    # kernels the way the pool targets align precision, optimizer and DeltaNet kernel.
+    c_engine = client_sig[10] if len(client_sig) > 10 else None
+    p_engine = pool_sig[10] if len(pool_sig) > 10 else None
+    if (c_engine or None) != (p_engine or None):
         return False
 
     def _norm_opt(s):
