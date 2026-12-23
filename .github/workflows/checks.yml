@@ -28,6 +28,13 @@ jobs:
       - name: Python files compile
         run: python -m py_compile server.py
 
+      # crowdgpt.net copies CHANGELOG.md with this check and keeps its old copy when it fails.
+      - name: Changelog passes the site's check
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/changelog.py" \
+            https://raw.githubusercontent.com/Vxtzq/CrowdGPT/main/scripts/changelog.py
+          python3 -I "$RUNNER_TEMP/changelog.py" server-check CHANGELOG.md
+
   tests:
     runs-on: ubuntu-latest
     steps:
