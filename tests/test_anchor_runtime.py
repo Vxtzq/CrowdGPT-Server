@@ -79,6 +79,15 @@ class WireFromEnvTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             anchor_runtime.wire_from_env(self._register, env=self.env)
 
+    def test_non_integer_or_blank_anchor_every_uses_resolve_every(self):
+        self.env["CROWDGPT_ANCHOR_FACTORY"] = "fake_anchor_deployment:make_step"
+        for raw, expected in (("2.0", 2), ("   ", 0), ("inf", 0), ("junk", 0)):
+            with self.subTest(raw=raw):
+                self.registered.clear()
+                self.env["CROWDGPT_ANCHOR_EVERY"] = raw
+                state = anchor_runtime.wire_from_env(self._register, env=self.env)
+                self.assertEqual(state["every"], expected)
+
 
 @unittest.skipIf(torch is None, f"needs torch: {_torch_missing}")
 class MakeAnchorStepTest(unittest.TestCase):

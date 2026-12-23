@@ -24,6 +24,8 @@ behaviour is testable without a server, a socket or a clock.
 
 from __future__ import annotations
 
+import math
+
 MAX_OVERFLOW = 8          # nobody needs more than a handful of rescue seats
 MAX_STARVED_S = 24 * 60 * 60
 
@@ -34,9 +36,12 @@ def resolve_overflow_max(raw) -> int:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return default
     try:
-        value = int(float(str(raw).strip()))
+        parsed = float(str(raw).strip())
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(parsed):
+        return default
+    value = int(parsed)
     if value < 0:
         return 0
     return min(value, MAX_OVERFLOW)
@@ -48,9 +53,12 @@ def resolve_starved_s(raw) -> int:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return default
     try:
-        value = int(float(str(raw).strip()))
+        parsed = float(str(raw).strip())
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(parsed):
+        return default
+    value = int(parsed)
     if value < 0:
         return 0
     return min(value, MAX_STARVED_S)

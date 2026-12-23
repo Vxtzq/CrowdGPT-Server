@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from public_log import PublicLog, _is_bad_key
+from public_log import PublicLog, _is_bad_key, _scrub
 
 
 class PublicLogKeyFilterTest(unittest.TestCase):
@@ -115,6 +115,71 @@ class PublicLogKeyFilterTest(unittest.TestCase):
             ev = pub.tail(1)[0]
             self.assertEqual(set(ev), {"t", "ts", "type", "clipped"})
             self.assertEqual(ev["clipped"], 4)
+
+    def test_ipv6_scrubs_loopback_and_mapped_without_corrupting_timestamps(self):
+        self.assertEqual(_scrub("peer ::1 joined"), "peer [ip] joined")
+        self.assertEqual(_scrub("ip:2001:db8::1"), "ip:[ip]")
+        self.assertEqual(_scrub("ip:::1"), "ip:[ip]")
+        self.assertEqual(_scrub("peer:fe80::1"), "peer:[ip]")
+        self.assertEqual(_scrub("ip:::ffff:192.0.2.1"), "ip:[ip]")
+        self.assertEqual(_scrub("addr ::ffff:192.0.2.1"), "addr [ip]")
+        self.assertEqual(_scrub("fe80::1%eth0."), "[ip].")
+        self.assertEqual(_scrub("2001:db8::/32 subnet"), "[ip] subnet")
+        self.assertEqual(_scrub("2001:0db8:85a3:0000:0000:8a2e:0370:7334"), "[ip]")
+        self.assertEqual(_scrub("[::1]:8080"), "[[ip]]:8080")
+        self.assertEqual(_scrub("started at 12:34:56 UTC"), "started at 12:34:56 UTC")
+        self.assertEqual(_scrub("2026-12-23T12:34:56Z"), "2026-12-23T12:34:56Z")
+        self.assertEqual(_scrub("foo::bar"), "foo::bar")
+        self.assertEqual(_scrub("1:2:3:4:5:6:7:8:9"), "1:2:3:4:5:6:7:8:9")
+
+    def test_concurrent_atomic_write_and_export_static_use_unique_temp_files(self):
+        import os
+        import threading
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "public_log.json"
+            seen_tmps = []
+            real_replace = os.replace
+
+            def _spy_replace(src, dst):
+                seen_tmps.append(Path(src).name)
+                return real_replace(src, dst)
+
+            with mock.patch("public_log.os.replace", side_effect=_spy_replace):
+                if os.name != "nt":
+                    errors = []
+                    barrier = threading.Barrier(8)
+
+                    def worker(idx: int):
+                        try:
+                            barrier.wait(timeout=5.0)
+                            for j in range(10):
+                                PublicLog._atomic_write(target, f'{{"w":{idx},"j":{j}}}')
+                        except BaseException as exc:
+                            errors.append(exc)
+
+                    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=10.0)
+                    self.assertEqual(errors, [])
+                    self.assertEqual(len(seen_tmps), 80)
+                else:
+                    for i in range(8):
+                        PublicLog._atomic_write(target, f'{{"i":{i}}}')
+                    self.assertEqual(len(seen_tmps), 8)
+
+                self.assertEqual(len(set(seen_tmps)), len(seen_tmps))
+                self.assertNotIn("public_log.json.tmp", seen_tmps)
+
+            pub = PublicLog(tmp)
+            pub.event("round_start", round=1)
+            pub.export_static()
+            self.assertTrue(pub.public_file.exists())
+            self.assertTrue(pub.loss_file.exists())
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
 
 
 if __name__ == "__main__":
