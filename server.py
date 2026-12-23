@@ -6951,10 +6951,30 @@ def _cleanup_tick():
         if ban.get("until") and ban["until"] < now: banned_users.pop(k, None)
     task_timeout_ms = 72 * 60 * 60 * 1000
     expired_tasks = [tid for tid, meta in list(db["tasks"].items()) if now_ms - meta.get("createdAt", now_ms) > task_timeout_ms]
-    _tbt = globals().get("tickets_by_task")
+    expired_set = set(expired_tasks)
     for tid in expired_tasks:
         db["tasks"].pop(tid, None)
-        if isinstance(_tbt, dict): _tbt.pop(tid, None)
+    _tbt = globals().get("tickets_by_task")
+    if isinstance(_tbt, dict) and _tbt:
+        _sl = globals().get("shard_lock")
+        if _sl is not None: _sl.acquire()
+        try:
+            for k, v in list(_tbt.items()):
+                exp = getattr(v, "expires_at", None)
+                if (
+                    (isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp < now)
+                    or (
+                        expired_set
+                        and (
+                            k in expired_set
+                            or getattr(v, "task_id", None) in expired_set
+                            or (isinstance(k, str) and "|" in k and k.rsplit("|", 1)[1] in expired_set)
+                        )
+                    )
+                ):
+                    _tbt.pop(k, None)
+        finally:
+            if _sl is not None: _sl.release()
     _tt = globals().get("task_tickets")
     if isinstance(_tt, dict):
         for k in list(_tt.keys()):
