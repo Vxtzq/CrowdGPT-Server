@@ -2716,8 +2716,8 @@ shard_lock = threading.RLock()
 # Separate lock for multi-second global_weights/global_engram_weights mutations during
 # aggregation so /fl/task, _activate_pool (which holds pool_lock!), /fl/submit/finalize,
 # and /fl/round_status never stall behind disk-backed outer momentum or aggregation passes.
-# Lock hierarchy: pool_lock -> shard_lock -> weights_lock (never acquire shard_lock while
-# holding weights_lock).
+# Lock hierarchy: hf_upload_lock -> _apply_lock -> pool_lock -> shard_lock -> weights_lock -> stats_lock
+# (never acquire shard_lock while holding weights_lock, or pool_lock while holding shard_lock).
 weights_lock = threading.RLock()
 # In online mode apply_round_aggregation is called from the per-pool completion threads, so
 # several can be in flight at once.  shard_lock only serialises individual writes: pre_norm and
@@ -10787,77 +10787,82 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
     if type(step) is not int or step < -1:
         raise HTTPException(400, "Invalid checkpoint step")
     # Admin routes run in the threadpool, so a reload could otherwise swap the weights in the middle of a merge.
-    with shard_lock:
-        if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
-        _wl = globals().get("weights_lock")
-        if _wl is not None: _wl.acquire()
-        try:
-            if step == -1:
-                # Check the clock before replacing any in-memory training state.
-                if globals().get("WSD"):
-                    try:
-                        step_on_disk = json.loads(GLOBAL_STATE_FILE.read_text(encoding="utf-8"))["globalStep"]
-                        restored = _read_wsd_checkpoint(step_on_disk)
-                    except (OSError, ValueError, KeyError, TypeError) as exc:
-                        raise HTTPException(409, f"Cannot restore WSD progress: {exc}") from exc
-                load_global_state(); load_model_weights(); load_engram_weights()
-            else:
-                # The request selects an existing directory entry. Never use a
-                # request-derived path or follow links for any numbered artifact.
-                names = {f"model_step_{step}.bin", f"engram_step_{step}.bin"}
-                if globals().get("WSD"):
-                    names.add(f"model_step_{step}.json")
-                files = {}
-                for entry in CHECKPOINT_DIR.iterdir():
-                    if entry.name in names:
-                        if entry.is_symlink() or not entry.is_file():
-                            raise HTTPException(409, "Invalid checkpoint file")
-                        files[entry.name] = entry
-                cp_file = files.get(f"model_step_{step}.bin")
-                cp_eng_file = files.get(f"engram_step_{step}.bin")
-                if cp_file is None: raise HTTPException(404, "Not found")
-                if cp_file.stat().st_size != MODEL_SIZE * 4: raise HTTPException(400, "Size mismatch")
-                if globals().get("WSD"):
-                    meta = files.get(f"model_step_{step}.json")
-                    try:
-                        info = json.loads(meta.read_text(encoding="utf-8")) if meta is not None else {}
-                        restored = token_wsd.Progress.restore(info, step, WSD.enabled)
-                    except (OSError, ValueError, KeyError, TypeError) as exc:
-                        raise HTTPException(409, f"Cannot restore WSD progress: {exc}") from exc
-                globals()["global_weights"] = None
-                _gt = globals().get("_gc_trim")
-                if callable(_gt): _gt()
-                buf = np.fromfile(cp_file, dtype=np.float32)
-                if len(buf) != MODEL_SIZE: raise HTTPException(400, "Size mismatch")
-                global_weights = torch.from_numpy(buf); del buf
-                _dpc = globals().get("_drop_page_cache")
-                if callable(_dpc): _dpc(cp_file)
-                if cp_eng_file is not None and cp_eng_file.stat().st_size == ENG_PARAMS * 4:
-                    globals()["global_engram_weights"] = None
+    _al = globals().get("_apply_lock")
+    if _al is not None: _al.acquire()
+    try:
+        with shard_lock:
+            if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
+            _wl = globals().get("weights_lock")
+            if _wl is not None: _wl.acquire()
+            try:
+                if step == -1:
+                    # Check the clock before replacing any in-memory training state.
+                    if globals().get("WSD"):
+                        try:
+                            step_on_disk = json.loads(GLOBAL_STATE_FILE.read_text(encoding="utf-8"))["globalStep"]
+                            restored = _read_wsd_checkpoint(step_on_disk)
+                        except (OSError, ValueError, KeyError, TypeError) as exc:
+                            raise HTTPException(409, f"Cannot restore WSD progress: {exc}") from exc
+                    load_global_state(); load_model_weights(); load_engram_weights()
+                else:
+                    # The request selects an existing directory entry. Never use a
+                    # request-derived path or follow links for any numbered artifact.
+                    names = {f"model_step_{step}.bin", f"engram_step_{step}.bin"}
+                    if globals().get("WSD"):
+                        names.add(f"model_step_{step}.json")
+                    files = {}
+                    for entry in CHECKPOINT_DIR.iterdir():
+                        if entry.name in names:
+                            if entry.is_symlink() or not entry.is_file():
+                                raise HTTPException(409, "Invalid checkpoint file")
+                            files[entry.name] = entry
+                    cp_file = files.get(f"model_step_{step}.bin")
+                    cp_eng_file = files.get(f"engram_step_{step}.bin")
+                    if cp_file is None: raise HTTPException(404, "Not found")
+                    if cp_file.stat().st_size != MODEL_SIZE * 4: raise HTTPException(400, "Size mismatch")
+                    if globals().get("WSD"):
+                        meta = files.get(f"model_step_{step}.json")
+                        try:
+                            info = json.loads(meta.read_text(encoding="utf-8")) if meta is not None else {}
+                            restored = token_wsd.Progress.restore(info, step, WSD.enabled)
+                        except (OSError, ValueError, KeyError, TypeError) as exc:
+                            raise HTTPException(409, f"Cannot restore WSD progress: {exc}") from exc
+                    globals()["global_weights"] = None
+                    _gt = globals().get("_gc_trim")
                     if callable(_gt): _gt()
-                    buf_eng = np.fromfile(cp_eng_file, dtype=np.float32)
-                    if len(buf_eng) == ENG_PARAMS:
-                        global_engram_weights = torch.from_numpy(buf_eng)
-                        if callable(_dpc): _dpc(cp_eng_file)
-                    del buf_eng
-                global_step = step
-            if globals().get("WSD"):
-                _wsd_progress = restored
-            _OUTER.update(grad=None, rounds=0)  # momentum from the replaced weights would push the reloaded ones
-            _OUTER["wte_zeroed"] = False
-            if "OUTER_MOMENTUM_FILE" in globals():
-                try:
-                    if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
-                    _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
-                    if _om_meta.exists(): _om_meta.unlink()
-                except Exception as e:
-                    log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on reload: {e}")
-            if "_reset_weight_ema" in globals():
-                _reset_weight_ema()
-            loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
-            save_latest_checkpoint()
-        finally:
-            if _wl is not None: _wl.release()
+                    buf = np.fromfile(cp_file, dtype=np.float32)
+                    if len(buf) != MODEL_SIZE: raise HTTPException(400, "Size mismatch")
+                    global_weights = torch.from_numpy(buf); del buf
+                    _dpc = globals().get("_drop_page_cache")
+                    if callable(_dpc): _dpc(cp_file)
+                    if cp_eng_file is not None and cp_eng_file.stat().st_size == ENG_PARAMS * 4:
+                        globals()["global_engram_weights"] = None
+                        if callable(_gt): _gt()
+                        buf_eng = np.fromfile(cp_eng_file, dtype=np.float32)
+                        if len(buf_eng) == ENG_PARAMS:
+                            global_engram_weights = torch.from_numpy(buf_eng)
+                            if callable(_dpc): _dpc(cp_eng_file)
+                        del buf_eng
+                    global_step = step
+                if globals().get("WSD"):
+                    _wsd_progress = restored
+                _OUTER.update(grad=None, rounds=0)  # momentum from the replaced weights would push the reloaded ones
+                _OUTER["wte_zeroed"] = False
+                if "OUTER_MOMENTUM_FILE" in globals():
+                    try:
+                        if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
+                        _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
+                        if _om_meta.exists(): _om_meta.unlink()
+                    except Exception as e:
+                        log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on reload: {e}")
+                if "_reset_weight_ema" in globals():
+                    _reset_weight_ema()
+                loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
+            finally:
+                if _wl is not None: _wl.release()
+        save_latest_checkpoint()
+    finally:
+        if _al is not None: _al.release()
     sync_huggingface_state(); update_and_save_status(push_hf=True)
     return {"status": "reloaded", "step": global_step}
 
@@ -11064,15 +11069,20 @@ def admin_reset(request: Request = None, secret: str = "", push: int = 1):
     """Weights back to init; step, tokens, contributions and loss state to 0.
     push=0 skips the Hugging Face upload (use it if HF_REPO_ID is not the repo you want overwritten)."""
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
-    with shard_lock:
-        if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
-        _wl = globals().get("weights_lock")
-        if _wl is not None: _wl.acquire()
-        try:
-            _reset_weights_to_init()
-        finally:
-            if _wl is not None: _wl.release()
-    save_latest_checkpoint()
+    _al = globals().get("_apply_lock")
+    if _al is not None: _al.acquire()
+    try:
+        with shard_lock:
+            if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
+            _wl = globals().get("weights_lock")
+            if _wl is not None: _wl.acquire()
+            try:
+                _reset_weights_to_init()
+            finally:
+                if _wl is not None: _wl.release()
+        save_latest_checkpoint()
+    finally:
+        if _al is not None: _al.release()
     if push:
         sync_huggingface_state(); update_and_save_status(push_hf=True)
     else:
@@ -11085,31 +11095,41 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
     live pools/round. Users, tokens and the leaderboard are NOT touched. HF push is off by default."""
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     cleared = ["weights", "step", "tokens", "contributions", "loss_state"]
-    with shard_lock:
-        if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
-        _wl = globals().get("weights_lock")
-        if _wl is not None: _wl.acquire()
+    _al = globals().get("_apply_lock")
+    if _al is not None: _al.acquire()
+    try:
+        # Lock hierarchy: _apply_lock -> pool_lock -> shard_lock -> weights_lock.
+        _pl = pool_lock if pools_and_round else None
+        if _pl is not None: _pl.acquire()
         try:
-            _reset_weights_to_init()
+            with shard_lock:
+                if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
+                _wl = globals().get("weights_lock")
+                if _wl is not None: _wl.acquire()
+                try:
+                    _reset_weights_to_init()
+                finally:
+                    if _wl is not None: _wl.release()
+                if dataset:
+                    data_position.update({"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
+                                          "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
+                    dataset_stats.update({"totalShardsProcessed": 0, "epochsCompleted": 0, "samplesProcessed": 0, "lastUpdate": None})
+                    try: save_dataset_state()
+                    except Exception as e: log.warning(f"save_dataset_state: {e}")
+                    cleared.append("dataset_position")
+                if pools_and_round:
+                    pools.clear(); client_pool_map.clear(); ready_pools.clear()
+                    task_tickets.clear()
+                    round_state.update({"current_round": 1, "round_start_time": time.time(),
+                                        "participating_clients": {}, "last_aggregation_time": 0.0, "force_end_at": None})
+                    cleared.append("pools_and_round")
         finally:
-            if _wl is not None: _wl.release()
-        if dataset:
-            data_position.update({"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
-                                  "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
-            dataset_stats.update({"totalShardsProcessed": 0, "epochsCompleted": 0, "samplesProcessed": 0, "lastUpdate": None})
-            try: save_dataset_state()
-            except Exception as e: log.warning(f"save_dataset_state: {e}")
-            cleared.append("dataset_position")
-        if pools_and_round:
-            with pool_lock:
-                pools.clear(); client_pool_map.clear(); ready_pools.clear()
-            task_tickets.clear()
-            round_state.update({"current_round": 1, "round_start_time": time.time(),
-                                "participating_clients": {}, "last_aggregation_time": 0.0, "force_end_at": None})
-            cleared.append("pools_and_round")
-    try: _persist_round_state("open")
-    except Exception: pass
-    save_latest_checkpoint()
+            if _pl is not None: _pl.release()
+        try: _persist_round_state("open")
+        except Exception: pass
+        save_latest_checkpoint()
+    finally:
+        if _al is not None: _al.release()
     if push:
         sync_huggingface_state(); update_and_save_status(push_hf=True)
     else:
@@ -11665,53 +11685,85 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
     try:
         with open(tmp, 'wb') as f:
             for i in range(0, len(arr), 10_000_000): arr[i:i + 10_000_000].tofile(f)
-        os.replace(tmp, step_bin)
-        log.info(f"💾 Wrote {step_bin} ({step_bin.stat().st_size / 1024**2:.1f} MB)")
     except Exception as e:
         try: tmp.unlink(missing_ok=True)
-        except: pass
+        except Exception: pass
         raise HTTPException(500, f"write .bin: {e}")
-    try:
-        new_w = np.fromfile(step_bin, dtype=np.float32)
-        if len(new_w) != MODEL_SIZE: raise ValueError(f"size {len(new_w):,} != {MODEL_SIZE:,}")
-        with shard_lock:
-            global_weights = torch.from_numpy(new_w.copy())
-            with stats_lock: global_step = step
-            if WSD is not None:
-                _wsd_progress = restored
-        log.warning(f"🔧 global_weights ← step {step} (revision {revision[:12]})")
     finally:
         del arr; gc.collect(); _trim_heap()
+    step_eng = CHECKPOINT_DIR / f"engram_step_{step}.bin"
+    tmp_e = step_eng.with_suffix('.bin.tmp')
+    has_eng = False
     try:
         eng_path = hf_hub_download(repo_id=HF_REPO_ID, filename="engram_bf16.safetensors",
             revision=revision, token=HF_TOKEN, cache_dir=str(hf_cache))
         et = load_file(eng_path)
-        if "weights" in et:
-            ew = et["weights"]
-            if ew.numel() == ENG_PARAMS:
-                with shard_lock: global_engram_weights = ew.float().cpu()
-                step_eng = CHECKPOINT_DIR / f"engram_step_{step}.bin"
-                tmp_e = step_eng.with_suffix('.bin.tmp')
-                with open(tmp_e, 'wb') as f:
-                    for i in range(0, ENG_PARAMS, 10_000_000):
-                        global_engram_weights[i:i+10_000_000].float().numpy().astype(np.float32).tofile(f)
-                os.replace(tmp_e, step_eng)
-                log.info(f"🧠 Restored engram step {step}")
-    except Exception as e: log.warning(f"⚠️ Engram restore skipped: {e}")
-    if WSD is not None:
-        # HF restore also replaces the numbered weights. Replace old metadata at
-        # this step even when the revision came from a different run.
-        meta = step_bin.with_suffix(".json")
-        temp_meta = meta.with_suffix(".json.tmp")
-        temp_meta.write_text(json.dumps({"globalStep": step, "modelSize": MODEL_SIZE,
-                                        "engramParams": ENG_PARAMS, "wsdProgress": restored.snapshot(),
-                                        "savedAt": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
-        os.replace(temp_meta, meta)
-    save_latest_checkpoint()
+        ew = None
+        try:
+            if "weights" in et:
+                ew = et["weights"]
+                if ew.numel() == ENG_PARAMS:
+                    with open(tmp_e, 'wb') as f:
+                        for i in range(0, ENG_PARAMS, 10_000_000):
+                            ew[i:i+10_000_000].float().cpu().numpy().astype(np.float32).tofile(f)
+                    has_eng = True
+        finally:
+            del ew, et; gc.collect(); _trim_heap()
+    except Exception as e:
+        try: tmp_e.unlink(missing_ok=True)
+        except Exception: pass
+        log.warning(f"⚠️ Engram restore skipped: {e}")
+    _al = globals().get("_apply_lock")
+    if _al is not None: _al.acquire()
+    try:
+        with shard_lock:
+            if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
+            _wl = globals().get("weights_lock")
+            if _wl is not None: _wl.acquire()
+            try:
+                new_w = np.fromfile(tmp, dtype=np.float32)
+                if len(new_w) != MODEL_SIZE: raise ValueError(f"size {len(new_w):,} != {MODEL_SIZE:,}")
+                new_ew = None
+                if has_eng:
+                    new_ew = np.fromfile(tmp_e, dtype=np.float32)
+                    if len(new_ew) != ENG_PARAMS:
+                        new_ew = None
+                        has_eng = False
+                os.replace(tmp, step_bin)
+                log.info(f"💾 Wrote {step_bin} ({step_bin.stat().st_size / 1024**2:.1f} MB)")
+                if has_eng and new_ew is not None:
+                    os.replace(tmp_e, step_eng)
+                global_weights = torch.from_numpy(new_w); del new_w
+                if has_eng and new_ew is not None:
+                    global_engram_weights = torch.from_numpy(new_ew); del new_ew
+                    log.info(f"🧠 Restored engram step {step}")
+                with stats_lock:
+                    global_step = step
+                    if WSD is not None:
+                        _wsd_progress = restored
+                log.warning(f"🔧 global_weights ← step {step} (revision {revision[:12]})")
+            finally:
+                if _wl is not None: _wl.release()
+        if WSD is not None:
+            # HF restore also replaces the numbered weights. Replace old metadata at
+            # this step even when the revision came from a different run.
+            meta = step_bin.with_suffix(".json")
+            temp_meta = meta.with_suffix(".json.tmp")
+            temp_meta.write_text(json.dumps({"globalStep": step, "modelSize": MODEL_SIZE,
+                                            "engramParams": ENG_PARAMS, "wsdProgress": restored.snapshot(),
+                                            "savedAt": datetime.now(timezone.utc).isoformat()}), encoding="utf-8")
+            os.replace(temp_meta, meta)
+        save_latest_checkpoint()
+        wte_norm = flat_norm(global_weights[:MODEL_CONFIG["vocabSize"] * MODEL_CONFIG["dim"]])
+    finally:
+        try: tmp.unlink(missing_ok=True)
+        except Exception: pass
+        try: tmp_e.unlink(missing_ok=True)
+        except Exception: pass
+        if _al is not None: _al.release()
     pushed = upload_to_huggingface()
     try: update_and_save_status(push_hf=True)
     except Exception as e: log.error(f"status: {e}")
-    wte_norm = flat_norm(global_weights[:MODEL_CONFIG["vocabSize"] * MODEL_CONFIG["dim"]])
     return {"status": "restored", "revision": revision, "step": step, "hf_step": hf_step,
         "model_size": MODEL_SIZE, "wte_norm": wte_norm, "pushed_to_hf": pushed}
 
