@@ -702,23 +702,23 @@ def _v17_param_layout(cfg: dict):
     _add(max_loops, "const", 0.8)                    # loop_cond.loop_alpha
     _add(d, "const", 1.0)                            # loop_cond.loop_norm.weight
 
-    # 4. final RMSNorm
+    # 4. final RMSNorm + optional untied lm_head (before mtp_head & engram, matching CrowdV17)
     _add(d, "const", 1.0)                            # norm.weight
+    if not cfg.get("weightTying", True):
+        _add(int(cfg["vocabSize"]) * d, "rand")      # untied lm_head.weight
 
-    # 5. mtp_head
-    _add(d, "const", 1.0)                            # mtp_head.norm_h.weight
-    _add(d, "const", 1.0)                            # mtp_head.norm_e.weight
-    _add(d * (2 * d), "rand")                        # mtp_head.proj.weight
-    _add(d, "const", 1.0)                            # mtp_head.out_norm.weight
+    # 5. mtp_head (only registered when mtpWeight > 0, matching CrowdV17)
+    if float(cfg.get("mtpWeight", 0.2) or 0.0) > 0.0:
+        _add(d, "const", 1.0)                        # mtp_head.norm_h.weight
+        _add(d, "const", 1.0)                        # mtp_head.norm_e.weight
+        _add(d * (2 * d), "rand")                    # mtp_head.proj.weight
+        _add(d, "const", 1.0)                        # mtp_head.out_norm.weight
 
     # 6. engram core projections (engram.table lives separately in engram_bf16)
     if eng_buckets > 0:
         _add(1, "const", 0.0)                        # engram.gate
         _add(eng_dim, "const", 1.0)                  # engram.norm.weight
         _add(d * eng_dim, "eng_proj", 0.5)           # engram.proj.weight (std=0.01)
-
-    if not cfg.get("weightTying", True):
-        _add(int(cfg["vocabSize"]) * d, "rand")      # untied lm_head.weight
     return out
 
 
@@ -3418,6 +3418,13 @@ _block_unversioned = os.getenv("CROWDGPT_BLOCK_UNVERSIONED", "1") == "1"
 _EMB_SHARED_AT = os.getenv("CROWDGPT_EMB_SHARED_AT", "2026-12-05T18:00:00Z")
 
 def _projection_required() -> bool:
+    mc = globals().get("MODEL_CONFIG")
+    if isinstance(mc, dict):
+        try:
+            if float(mc.get("embShared", 0.1)) >= 1.0:
+                return False
+        except (TypeError, ValueError):
+            pass
     try:
         anchor = datetime.fromisoformat(_EMB_SHARED_AT.replace("Z", "+00:00"))
         return datetime.now(timezone.utc) >= anchor
@@ -10143,29 +10150,42 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             pool = _power_solo_start(client_key, _matchmake(client_key, power=True))
     else:
         pool = _matchmake(client_key)
-    if pool["status"] == "forming":
-        return Response(
-            content=json.dumps({"status": "wait",
-                "message": f"Matching pool ({len(pool['clients'])}/{MATCHMAKING['POOL_SIZE']})",
-                "poolId": pool["pool_id"], "poolFill": len(pool["clients"]),
-                "poolSize": MATCHMAKING["POOL_SIZE"]}).encode(),
-            media_type="application/json",
-            headers={"X-Status": "wait", "X-Pool-Id": pool["pool_id"], "X-Pool-Fill": str(len(pool["clients"]))})
-    task_id = pool["task_id"]
-    _note_task_issued(client_key, pool)
-    _issue_ticket(client_key, task_id)
-    metadata = _build_task_payload(pool, client_key)
+    with pool_lock:
+        if pool["status"] == "forming":
+            _fill = len(pool["clients"])
+            _pool_size = MATCHMAKING["POOL_SIZE"]
+            return Response(
+                content=json.dumps({"status": "wait",
+                    "message": f"Matching pool ({_fill}/{_pool_size})",
+                    "poolId": pool["pool_id"], "poolFill": _fill,
+                    "poolSize": _pool_size}).encode(),
+                media_type="application/json",
+                headers={"X-Status": "wait", "X-Pool-Id": pool["pool_id"],
+                         "X-Pool-Fill": str(_fill), "X-Pool-Size": str(_pool_size)})
+        if pool["status"] != "training" or client_key not in pool["clients"]:
+            return Response(
+                content=json.dumps({"status": "wait", "message": "Pool updated; retrying matchmaking"}).encode(),
+                media_type="application/json",
+                headers={"X-Status": "wait"})
+        task_id = pool["task_id"]
+        pool_id = pool["pool_id"]
+        pool_size = len(pool["clients"])
+        pool_base_step = pool.get("base_step")
+        _note_task_issued(client_key, pool)
+        _issue_ticket(client_key, task_id)
+        metadata = _build_task_payload(pool, client_key)
     with shard_lock:
         entry = round_state["participating_clients"].get(client_key)
         if entry is None:
             round_state["participating_clients"][client_key] = {"joined": time.time(), "submitted": False,
-                "ultimatum_sent": False, "poolId": pool["pool_id"]}
+                "ultimatum_sent": False, "poolId": pool_id}
             _persist_round_state()
         else:
             entry["ultimatum_sent"] = False
-            entry["poolId"] = pool["pool_id"]
+            entry["poolId"] = pool_id
     headers = {"X-Task-Id": task_id, "X-Round": str(round_state["current_round"]),
-        "X-Global-Step": str(metadata.get("globalStep", global_step)), "X-Pool-Id": pool["pool_id"]}
+        "X-Global-Step": str(metadata.get("globalStep", global_step)),
+        "X-Pool-Id": pool_id, "X-Pool-Size": str(pool_size)}
     if skip_weights:
         _TASK_FLOW["metadata_only"] += 1
         _STREAM_STEP.pop(client_key, None)
@@ -10180,7 +10200,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             headers={"X-Status": "wait"},
         )
     _TASK_FLOW["streams"] += 1
-    return StreamingResponse(_stream_task_weights(metadata, format, client_key, target_step=pool.get("base_step")),
+    return StreamingResponse(_stream_task_weights(metadata, format, client_key, target_step=pool_base_step),
         media_type="application/octet-stream", headers=headers)
 
 @app.put("/fl/object/{key:path}")
