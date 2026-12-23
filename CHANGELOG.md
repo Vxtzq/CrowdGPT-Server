@@ -4,6 +4,13 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.11 - 2026-12-23
+
+### Fixed
+- A pool dissolved for duplicate members or dropped at the end of a round is also removed from the saved state, so a restart no longer brings it back. (#133)
+- Each request records the client's country once instead of twice, and `/health` no longer records it at all. (#134)
+- Signed round records and the node record carry the real server version, and a round record's base weights are the weights the round started from. (#135)
+
 ## 3.10 - 2026-12-23
 
 ### Fixed
