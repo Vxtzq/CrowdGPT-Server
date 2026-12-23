@@ -7586,7 +7586,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             except Exception: loss_float = None
             if loss_float is not None and not plausible_loss(loss_float):
                 log.warning(f"🚫 {client_key}: implausible reported loss {loss_float}")
-                PUB.event("implausible_loss", client=PUB.who(client_key), loss=loss_float)
+                PUB.event("implausible_loss", user=PUB.who(client_key), loss=loss_float)
                 raise HTTPException(status_code=400, detail={"reason": "implausible_loss"})
             max_allowed = compute_max_allowed_norm(local_steps, rank)
             abs_max = max(FL_CONFIG["DELTA_NORM_ABSOLUTE_MAX"], max_allowed * 3)
@@ -9423,7 +9423,7 @@ async def _count_refusals(request: Request, call_next):
                     _REFUSED.pop(k, None)
         if n == 1 or n % 25 == 0:
             PUB.event("refused", path=request.url.path, status=response.status_code,
-                      detail=detail or "?", n=n, client=PUB.who(get_client_key(request)),
+                      detail=detail or "?", n=n, user=PUB.who(get_client_key(request)),
                       version=request.headers.get("X-Client-Version"),
                       codec=request.headers.get("X-Client-Delta-Codec"))
     except Exception:
