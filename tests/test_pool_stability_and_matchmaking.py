@@ -185,7 +185,8 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
             "_pool_ccs", "_pool_archs", "_pool_cards",
             "_client_opt_caps", "_norm_opt", "_pool_target_optimizer",
             "_hw_signature", "_pools_compatible", "_autocast_rank",
-            "_pool_target_autocast", "_mark_waiting", "_clear_waiting", "_waited_s",
+            "_pool_target_autocast", "_pool_target_deltanet_kernel", "_v17_match_cost",
+            "_mark_waiting", "_clear_waiting", "_waited_s",
             "_matchmake",
         ), ns)
 
@@ -314,6 +315,75 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
         joined = ns["_matchmake"]("user:joiner")
         self.assertEqual(joined["pool_id"], p_old4090["pool_id"])
         self.assertEqual(joined["target_autocast"], "bf16")
+
+    def _rocm_join(self, peers, version="v1.7", wait=0, left=7200, waited=0, fallback=90):
+        ns = self._make_mm_ns(fallback_wait_s=fallback)
+        ns.update(MODEL_VERSION=version, ROUND_END_MARGIN_S=300, ROUND_END_MIN_TRAIN_S=600,
+                  _round_time_left_s=lambda: left)
+        ns["MATCHMAKING"]["V17_FAST_WAIT_S"] = wait
+        ns["_WAITERS"]["me"] = {"since": time.time() - waited}
+        base = dict(backend="ROCM", gpu="AMD Radeon AI PRO R9700", compute_cap="gfx_unknown",
+                    autocast="bf16", bs=2, engram=True, optim="adamw8bit", optim_can_fp32=True,
+                    optim_can_8bit=True, compiled=False, deltanet_kernel="fla")
+        ns["client_hardware"]["me"] = base
+        for key, age, hw in peers:
+            ns["client_hardware"][key] = {**base, **hw}
+            ns["pools"][key] = dict(pool_id=key, clients=[key], status="forming", round=1, deltas={},
+                                    hardware_sig=ns["_hw_signature"](key), created_at=time.time()-age)
+            ns["client_pool_map"][key] = key
+        joined = ns["_matchmake"]("me")
+        if joined["status"] == "forming":
+            return "waiting", None
+        return joined["pool_id"], ns["_pool_target_deltanet_kernel"](joined)
+
+    def test_fla_preserved_across_eligible_fallbacks(self):
+        slow = ("torch", 160, dict(deltanet_kernel="torch"))
+        fast = ("fla", 120, dict(compiled=True))
+        self.assertEqual(self._rocm_join([slow, fast]), ("fla", "fla"))
+        self.assertEqual(self._rocm_join([slow]), ("torch", "torch"))
+        self.assertEqual(self._rocm_join([slow, fast], "v1.6"), ("torch", None))
+
+    def test_kernel_preference_respects_precision_age_and_strict_matches(self):
+        slow = ("torch", 160, dict(deltanet_kernel="torch"))
+        fast = ("fla", 120, dict(compiled=True))
+        other = ("other", 170, dict(compiled=True, compute_cap="other"))
+        self.assertEqual(self._rocm_join([other, fast]), ("fla", "fla"))
+        self.assertEqual(self._rocm_join([other]), ("other", "torch"))
+        self.assertEqual(self._rocm_join([slow, ("fresh", 1, dict(compiled=True))]), ("torch", "torch"))
+        urgent = ("old", 650, dict(deltanet_kernel="torch"))
+        self.assertEqual(self._rocm_join([urgent, fast]), ("old", "torch"))
+        self.assertEqual(self._rocm_join([urgent, ("strict", 1, {})]), ("strict", "fla"))
+
+    def test_prefer_fast_path_only_until_older_side_reaches_limit(self):
+        slow = ("torch", 95, dict(deltanet_kernel="torch"))
+        self.assertEqual(self._rocm_join([slow], wait=120), ("waiting", None))
+        self.assertEqual(self._rocm_join([slow], wait=120, waited=120), ("torch", "torch"))
+        self.assertEqual(self._rocm_join([("old", 120, slow[2])], wait=120), ("old", "torch"))
+        self.assertEqual(self._rocm_join([slow], wait=120, left=950), ("torch", "torch"))
+        self.assertEqual(self._rocm_join([slow], wait=120, waited=400, fallback=0), ("waiting", None))
+        self.assertEqual(self._rocm_join([slow, ("native", 1, {})], wait=120), ("native", "fla"))
+
+    def test_bf16_preferred_over_strict_fp32_without_relaxing_compatibility(self):
+        fp32 = ("fp32", 10, dict(autocast="fp32"))
+        bf16 = ("bf16", 1, {})
+        self.assertEqual(self._rocm_join([fp32, bf16]), ("bf16", "fla"))
+        self.assertEqual(self._rocm_join([fp32], wait=120), ("waiting", None))
+        self.assertEqual(self._rocm_join([fp32], wait=120, waited=120), ("fp32", "torch"))
+        self.assertEqual(self._rocm_join([fp32], wait=0), ("fp32", "torch"))
+        self.assertEqual(self._rocm_join([fp32], "v1.6", wait=120), ("fp32", None))
+        mixed = ("other", 95, dict(compute_cap="other"))
+        self.assertEqual(self._rocm_join([mixed], wait=120), ("waiting", None))
+        self.assertEqual(self._rocm_join([mixed], wait=120, waited=121), ("other", "torch"))
+
+    def test_counts_use_assigned_targets_and_skip_forming_pools(self):
+        ns = {}
+        _load(("_training_targets",), ns)
+        rows = [dict(status="training", hardware_sig=("CUDA", 2, "bf16"),
+                     target_autocast="fp32", target_deltanet_kernel="torch"),
+                dict(status="training", target_autocast="bf16", target_deltanet_kernel="fla"),
+                dict(status="training"), dict(status="forming", target_autocast="fp32")]
+        self.assertEqual(ns["_training_targets"](rows),
+                         {"fp32-torch": 1, "bf16-fla": 1, "unknown": 1})
 
     def test_cross_backend_and_engram_mismatch_never_fallback(self):
         ns = self._make_mm_ns(pool_bf16="arch", fallback_wait_s=10)

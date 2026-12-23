@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.11"
+SERVER_VERSION = "3.12"
 
 import numpy as np
 import torch
@@ -2471,6 +2471,9 @@ MATCHMAKING = {
     # and mixed-hardware fleets don't deadlock for 30 min. Same-actor guard and mandatory
     # cross-check remain strictly enforced. 0 disables fallback.
     "FALLBACK_WAIT_S": _env_int("CROWDGPT_MATCH_FALLBACK_S", 90),
+    # Total preference window from the older waiter's arrival, not an extra
+    # timeout after FALLBACK_WAIT_S. Zero keeps ranking but adds no delay.
+    "V17_FAST_WAIT_S": max(0, _env_int("CROWDGPT_V17_FAST_WAIT_S", 180)),
     # When a duo is left with one useful member (the other went silent, handed its task back,
     # or is too slow for POOL_COMPLETE_S), the empty seat is offered with the SAME task to
     # another client instead of discarding the delta already delivered.  Unlike the old
@@ -2525,9 +2528,8 @@ def _waited_s(client_key: str) -> float:
 # how long each pool member takes from activation to its delta (download, training and upload), how
 # far apart a pool's deltas land, how long completion takes, and how pools end. In memory only, over
 # the last POOL_TIMES_HOURS. A wait starts when /fl/task first hears from a client without a task,
-# so "server aggregating" and "round closing" answers count too. It has its own stamp instead of
-# _WAITERS: the member whose join activates a pool gets its task without passing _clear_waiting,
-# so its _WAITERS entry stays.
+# so "server aggregating" and "round closing" answers count too. This stamp ends on task
+# delivery. The matchmaking wait ends earlier, when the pool activates.
 POOL_TIMES_HOURS = 24
 POOL_TIMES_MAX = 5000
 _POOL_TIMES = {"waits": [], "members": [], "pools": [], "missing": []}
@@ -4234,6 +4236,36 @@ def _pool_target_deltanet_kernel(pool: dict, target_autocast: Optional[str] = No
         return "fla"
     return "torch"
 
+def _v17_match_cost(pool: dict, joiner: str) -> int:
+    """Rank already eligible matches by the fast path they would give up."""
+    trial = {**pool, "clients": [*pool["clients"], joiner]}
+    bf16 = [client_hardware[c] for c in trial["clients"]
+            if (client_hardware.get(c) or {}).get("autocast") == "bf16"]
+    if not bf16:
+        return 0
+    ac = _pool_target_autocast(trial)
+    if ac != "bf16":
+        return 2
+    if any(hw.get("deltanet_kernel") == "fla" for hw in bf16):
+        return int(_pool_target_deltanet_kernel(trial, ac) != "fla")
+    return 0
+
+
+def _training_targets(pool_list) -> dict:
+    """Count assignments, separately from the original hardware signatures."""
+    counts = {}
+    for pool in pool_list:
+        if pool.get("status") != "training":
+            continue
+        ac = pool.get("target_autocast")
+        kernel = pool.get("target_deltanet_kernel")
+        key = ac if ac in ("bf16", "fp32") else "unknown"
+        if kernel in ("fla", "torch"):
+            key += "-" + kernel
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 def _measured_tok_s(hw, precision: Optional[str] = None) -> Optional[float]:
     """Measured training throughput for one member in `precision` ('bf16' or 'fp32'), or None.
 
@@ -4449,8 +4481,17 @@ def _activate_pool(pool: dict):
             "assignedClients": list(pool["clients"]), "createdAt": int(time.time() * 1000),
             "round": round_state["current_round"], "consumed": False})
     _persist_pool_activated(pool)
+    # The last joiner can get its assignment immediately, without a second
+    # poll. Training time must not count towards the next fallback timeout.
+    for member in pool["clients"]:
+        _clear_waiting(member)
     pace = {"tok_s": round(slowest_tok_s), "vram_steps": vram_steps} if slowest_tok_s else {}
     if tok_s_assumed: pace["tok_s_assumed"] = True
+    if pool_dn_kernel in ("fla", "torch"):
+        members = [client_hardware.get(c) or {} for c in pool["clients"]]
+        pace.update(deltaNetKernel=pool_dn_kernel,
+                    bf16Capable=sum(h.get("autocast") == "bf16" for h in members),
+                    flaCapable=sum(h.get("deltanet_kernel") == "fla" for h in members))
     PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx,
               steps=target_steps, batchSize=CROSS_CHECK["TARGET_BATCH_SIZE"], seqLen=MODEL_CONFIG["maxSeqLen"],
               autocast=pool_autocast, target_lr=pool_lr, target_warmup_steps=pool_warmup,
@@ -4709,6 +4750,12 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         now_mm = time.time()
         fallback_s = float(MATCHMAKING.get("FALLBACK_WAIT_S", 90))
         client_waited = _waited_s(client_key)
+        prefer_fast = (globals().get("MODEL_VERSION") == "v1.7" and not power
+                       and hw_sig[0] in ("CUDA", "ROCM") and POOL_BF16 != "off")
+        fast_wait = min(MATCHMAKING.get("V17_FAST_WAIT_S", 0), MATCHMAKING["STARVED_ADMIT_S"])
+        if (prefer_fast and fast_wait
+                and _round_time_left_s() <= ROUND_END_MARGIN_S + ROUND_END_MIN_TRAIN_S + fast_wait):
+            fast_wait = 0
         my_can_fp32, my_8bit = _client_opt_caps(client_key)
         for pool in pools.values():
             if pool is existing_solo: continue
@@ -4742,13 +4789,20 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 log.info(f"🚫 {client_key}: skipping pool {pool['pool_id']} (same actor already present)")
                 continue
             if power and not POWER["JOIN_ANY_POOL"] and n_pool + 1 < MATCHMAKING["POOL_SIZE"]: continue
-            candidates.append((pool, used_fallback))
+            cost = 0
+            if prefer_fast and n_pool == 1:
+                age = max(0.0, now_mm - float(pool.get("created_at", now_mm)))
+                if age < MATCHMAKING["STARVED_ADMIT_S"]:
+                    cost = _v17_match_cost(pool, client_key)
+                    if cost and max(age, client_waited) < fast_wait:
+                        continue
+            candidates.append((pool, used_fallback, cost))
 
         best = None
         best_fallback = False
         if candidates:
             def _priority(item):
-                p, is_fb = item
+                p, is_fb, cost = item
                 pccs = _pool_ccs(p)
                 # 0 = same-cc (all pool members share my cc) → bf16 fast path
                 # 1 = anything else (mixed or unknown) → will be forced to fp32 at activation
@@ -4767,11 +4821,11 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                     # We can only do fp32; any pool we join becomes fp32 anyway.
                     opt_pref = 0
 
-                # Strict native matches always beat starvation fallbacks; within equal
-                # compatibility, oldest waiting pool (FIFO) is filled first to prevent starvation.
-                return (1 if is_fb else 0, same_cc, opt_pref, _autocast_rank(p),
+                # Strict FP32 pools can admit BF16 peers. Prefer a legal match
+                # retaining their precision, then use the existing tie breakers.
+                return (cost, 1 if is_fb else 0, same_cc, opt_pref, _autocast_rank(p),
                         -len(p["clients"]), float(p.get("created_at", 0.0)))
-            best, best_fallback = min(candidates, key=_priority)
+            best, best_fallback, _ = min(candidates, key=_priority)
 
         if best is not None:
             if existing_solo is not None:
@@ -4796,7 +4850,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
             pool_ac = (best["hardware_sig"][2] if len(best["hardware_sig"]) > 2 else "any")
             log.info(f"👥 {client_key} → pool {best['pool_id']} ({n}/{MATCHMAKING['POOL_SIZE']}, "
                      f"backend={hw_sig[0]}, client_ac={hw_sig[2]}, optim={hw_sig[3]}, "
-                     f"pool_ac={pool_ac}, priority={'fallback-fp32' if best_fallback else 'fp32-first'})")
+                     f"pool_ac={pool_ac}, priority={'fallback' if best_fallback else 'strict'})")
             target = POOL_POLICY.activation_target(
                 pool_size=MATCHMAKING["POOL_SIZE"],
                 overflow_max=MATCHMAKING["POOL_OVERFLOW_MAX"],
@@ -6593,6 +6647,7 @@ def update_and_save_status(push_hf: bool = True):
             "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
             "readyPools": len(ready_pools)}
         mm_snapshot["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
+        mm_snapshot["trainingTargets"] = _training_targets(pools.values())
     status_data = {"totalParticipants": total_participants,
                    **_wsd_status(),
         "totalContributions": lora_stats.get("total_submissions", 0),
@@ -11612,6 +11667,7 @@ def get_stats(request: Request):
             "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
             "readyPools": len(ready_pools)}
         mm["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
+        mm["trainingTargets"] = _training_targets(pools.values())
         mm["poolTimes"] = _pool_times_summary()
     return {"serverVersion": SERVER_VERSION, "modelVersion": MODEL_VERSION,
         **_wsd_status(),
