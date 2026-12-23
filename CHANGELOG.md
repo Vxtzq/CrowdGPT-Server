@@ -9,10 +9,10 @@ server.py and adds its entry here, and the running server shows its version in `
 ### Changed
 - New Crowd-v1.7 pools default to a client peak learning rate of 4e-4 after ten local optimizer steps of warmup. v1.6 and pools lacking rate or warmup support keep 1e-4. Set `CROWDGPT_TARGET_LR=0.0001` to retain the previous peak. A peak change clears the outer momentum buffer on next use.
 ### Fixed
-- A pool's token budget uses the batch size its members were told to train at instead of the hardware batch bucket, so a large card can no longer count up to 16 times its tokens. (#137)
-- With the loss check on in online mode, a round end runs the held-out loss check and writes its checkpoints again, and a rejected round rolls back the momentum, EMA and cached weights with it. Pools that finish while a round is closing are applied by the round end or right after it. (#138)
-- Every admin weight swap drops all cached weight snapshots, so a task can no longer get the old weights at the same step. A run reset with pools_and_round also clears queued aggregations, tickets and the saved round and pool state, and a restore from Hugging Face no longer holds two copies of the weights in memory. (#139)
-- Two retries of the same upload chunk no longer share a temp file, and a chunk that arrives once finalize has started gets 409 instead of replacing a part. Bad X-Client-Oom-Downscales and X-Client-Vram-Gb values are ignored instead of failing the task request. (#140)
+- A pool's token budget uses the batch size its members were told to train at instead of the hardware batch bucket, so a large card can no longer count up to 16 times its tokens (#137).
+- With the loss check on in online mode, a round end runs the held-out loss check and writes its checkpoints again, and a rejected round rolls back the momentum, EMA and cached weights with it. Pools that finish while a round is closing are applied by the round end or right after it (#138).
+- Every admin weight swap drops all cached weight snapshots, so a task can no longer get the old weights at the same step. A run reset with pools_and_round also clears queued aggregations, tickets and the saved round and pool state, and a restore from Hugging Face no longer holds two copies of the weights in memory (#139).
+- Two retries of the same upload chunk no longer share a temp file, and a chunk that arrives once finalize has started gets 409 instead of replacing a part. Bad X-Client-Oom-Downscales and X-Client-Vram-Gb values are ignored instead of failing the task request (#140).
 
 ## 3.14 - 2026-12-23
 
@@ -35,26 +35,26 @@ server.py and adds its entry here, and the running server shows its version in `
 ## 3.11 - 2026-12-23
 
 ### Fixed
-- A pool dissolved for duplicate members or dropped at the end of a round is also removed from the saved state, so a restart no longer brings it back. (#133)
-- Each request records the client's country once instead of twice, and `/health` no longer records it at all. (#134)
-- Signed round records and the node record carry the real server version, and a round record's base weights are the weights the round started from. (#135)
+- A pool dissolved for duplicate members or dropped at the end of a round is also removed from the saved state, so a restart no longer brings it back (#133).
+- Each request records the client's country once instead of twice, and `/health` no longer records it at all (#134).
+- Signed round records and the node record carry the real server version, and a round record's base weights are the weights the round started from (#135).
 
 ## 3.10 - 2026-12-23
 
 ### Fixed
-- The public log keeps fields that only look like an address, such as the clipped count of an aggregation, and names the account in refused and implausible-loss events like every other event does. (#127)
-- A task ticket can no longer be used twice by two requests that arrive at the same moment. (#128)
-- Looking up the ticket for a task is now safe while another request changes the ticket list. (#129)
-- `from orchestrator import LeaderboardService` works. (#130)
-- The Docker healthcheck probes `/health` instead of `/api/stats`, so a busy round no longer makes the container look unhealthy. (#131)
+- The public log keeps fields that only look like an address, such as the clipped count of an aggregation, and names the account in refused and implausible-loss events like every other event does (#127).
+- A task ticket can no longer be used twice by two requests that arrive at the same moment (#128).
+- Looking up the ticket for a task is now safe while another request changes the ticket list (#129).
+- `from orchestrator import LeaderboardService` works (#130).
+- The Docker healthcheck probes `/health` instead of `/api/stats`, so a busy round no longer makes the container look unhealthy (#131).
 
 ## 3.9 - 2026-12-23
 
 ### Fixed
-- Two requests for the same upload at the same time can no longer overwrite each other's chunks or finalize it twice, and a repeated submission gets the original record back. (#122)
-- Reloading, resetting or restoring the weights from the admin tools now waits for a running aggregation instead of racing it, and a full run reset can no longer lock up the server. (#123)
-- Resetting a Crowd-v1.7 run gives the engram the same starting values as a fresh start. (#124)
-- Expired task tickets are now cleared from memory instead of piling up. (#125)
+- Two requests for the same upload at the same time can no longer overwrite each other's chunks or finalize it twice, and a repeated submission gets the original record back (#122).
+- Reloading, resetting or restoring the weights from the admin tools now waits for a running aggregation instead of racing it, and a full run reset can no longer lock up the server (#123).
+- Resetting a Crowd-v1.7 run gives the engram the same starting values as a fresh start (#124).
+- Expired task tickets are now cleared from memory instead of piling up (#125).
 
 ## 3.8 - 2026-12-22
 
