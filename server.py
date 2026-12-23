@@ -1937,12 +1937,18 @@ def _remember_ticket(client_key: str, task_id: str, ticket) -> None:
 def _ticket_for_task(client_key: str, task_id: str):
     """The ticket this client was given for this exact task, if it is still valid."""
     if not task_id: return None
-    t = tickets_by_task.get(_ticket_key(client_key, task_id))
-    if t is None: return None
-    if getattr(t, "expires_at", 0) < time.time():
-        tickets_by_task.pop(_ticket_key(client_key, task_id), None)
-        return None
-    return t
+    key = _ticket_key(client_key, task_id)
+    lock = globals().get("shard_lock")
+    if lock is not None: lock.acquire()
+    try:
+        t = tickets_by_task.get(key)
+        if t is None: return None
+        if getattr(t, "expires_at", 0) < time.time():
+            tickets_by_task.pop(key, None)
+            return None
+        return t
+    finally:
+        if lock is not None: lock.release()
 
 def _persist_ticket(client_key: str, task_id: str, pool: Optional[dict] = None):
     if ORCH is None: return None

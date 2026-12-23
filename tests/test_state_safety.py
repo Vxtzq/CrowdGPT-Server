@@ -225,6 +225,60 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 
+class TicketForTaskLockTest(unittest.TestCase):
+    def test_ticket_for_task_acquires_shard_lock_for_lookup_and_expiry_pop(self):
+        events = []
+
+        class _TrackLock:
+            def acquire(self):
+                events.append("acquire")
+
+            def release(self):
+                events.append("release")
+
+        class _Ticket:
+            def __init__(self, expires_at):
+                self.expires_at = expires_at
+
+        now = time.time()
+        live = _Ticket(now + 3600)
+        expired = _Ticket(now - 10)
+        ns = _load(("_ticket_key", "_ticket_for_task"), {
+            "time": time,
+            "shard_lock": _TrackLock(),
+            "tickets_by_task": {},
+        })
+        tkey = ns["_ticket_key"]
+        ns["tickets_by_task"][tkey("user:a", "task_live")] = live
+        ns["tickets_by_task"][tkey("user:a", "task_old")] = expired
+
+        self.assertIsNone(ns["_ticket_for_task"]("user:a", ""))
+        self.assertEqual(events, [])
+
+        self.assertIs(ns["_ticket_for_task"]("user:a", "task_live"), live)
+        self.assertEqual(events, ["acquire", "release"])
+
+        self.assertIsNone(ns["_ticket_for_task"]("user:a", "task_old"))
+        self.assertNotIn(tkey("user:a", "task_old"), ns["tickets_by_task"])
+        self.assertEqual(events, ["acquire", "release", "acquire", "release"])
+
+        self.assertIsNone(ns["_ticket_for_task"]("user:a", "missing"))
+        self.assertEqual(events, ["acquire", "release"] * 3)
+
+    def test_ticket_for_task_works_without_shard_lock_in_isolated_namespace(self):
+        class _Ticket:
+            def __init__(self, expires_at):
+                self.expires_at = expires_at
+
+        live = _Ticket(time.time() + 3600)
+        ns = _load(("_ticket_key", "_ticket_for_task"), {
+            "time": time,
+            "tickets_by_task": {},
+        })
+        ns["tickets_by_task"][ns["_ticket_key"]("user:b", "task_1")] = live
+        self.assertIs(ns["_ticket_for_task"]("user:b", "task_1"), live)
+
+
 class LoadWeightsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
