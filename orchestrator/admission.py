@@ -84,22 +84,23 @@ class AdmissionService:
         return _ticket(row) if row else None
 
     def consume(self, client_key: str, task_id: Optional[str] = None) -> bool:
-        now = time.time()
-        row = self.store.query_one("SELECT * FROM tickets WHERE client_key=?", (client_key,))
-        if not row:
-            return False
-        if task_id is not None and row["task_id"] != task_id:
-            return False
-        if row["consumed_at"] is not None:
-            return False
-        if row["expires_at"] < now:
-            return False
         with self.store.transaction() as conn:
-            conn.execute(
-                "UPDATE tickets SET consumed_at=? WHERE client_key=? AND consumed_at IS NULL",
-                (now, client_key),
-            )
-        return True
+            now = time.time()
+            if task_id is not None:
+                cur = conn.execute(
+                    "UPDATE tickets SET consumed_at=? "
+                    "WHERE client_key=? AND task_id=? "
+                    "AND consumed_at IS NULL AND expires_at >= ?",
+                    (now, client_key, task_id, now),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE tickets SET consumed_at=? "
+                    "WHERE client_key=? "
+                    "AND consumed_at IS NULL AND expires_at >= ?",
+                    (now, client_key, now),
+                )
+            return cur.rowcount == 1
 
     def purge_expired(self, now: Optional[float] = None) -> int:
         now = time.time() if now is None else now
