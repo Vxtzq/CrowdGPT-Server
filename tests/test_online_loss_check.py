@@ -139,7 +139,7 @@ class PeriodicHfUploadEnforceGatingTests(unittest.TestCase):
             "HF_UPLOAD_MIN_INTERVAL_S": 60.0,
             "HF_UPLOAD_INTERVAL_HOURS": 0.0,
         }
-        _load(("_should_periodic_hf_upload",), ns)
+        _load(("_should_periodic_hf_upload", "_hf_upload_steps"), ns)
         return ns["_should_periodic_hf_upload"](now_ts=10_000.0)
 
     def test_periodic_hf_upload_disabled_in_online_enforce_mode(self):
