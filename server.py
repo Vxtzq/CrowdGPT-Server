@@ -5901,11 +5901,15 @@ def _complete_pool_sync(pool: dict):
             merged = _merge_pool_deltas(pool_id, survivors)
         with pool_lock:
             _sig = pool.get("hardware_sig")
-            _pool_bs = (
-                int(_sig[1])
-                if isinstance(_sig, (tuple, list)) and len(_sig) > 1 and _sig[1]
-                else CROSS_CHECK["TARGET_BATCH_SIZE"]
-            )
+            _target_bs = int(CROSS_CHECK.get("TARGET_BATCH_SIZE") or 0)
+            # Strict mode (TARGET_BATCH_SIZE > 0) trains every member at TARGET_BATCH_SIZE;
+            # only per_client_bs mode (TARGET_BATCH_SIZE == 0) uses the pool's hardware batch bucket.
+            if _target_bs > 0:
+                _pool_bs = _target_bs
+            elif isinstance(_sig, (tuple, list)) and len(_sig) > 1 and _sig[1]:
+                _pool_bs = int(_sig[1])
+            else:
+                _pool_bs = 0
             _pool_weight_step = pool.get("weight_step") if pool.get("weight_step") is not None else pool.get("base_step")
             if power_solo:
                 if online:
