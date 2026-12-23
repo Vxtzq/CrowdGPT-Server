@@ -23,8 +23,8 @@ RUN useradd --system --uid 10001 --create-home --home-dir /data crowdgpt \
 
 USER crowdgpt
 EXPOSE 5006
-# server.py has no dedicated health route; /api/stats is unauthenticated and cheap.
+# /health is unauthenticated, lock-free, and touches neither the model nor disk.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5006/api/stats', timeout=4)"
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5006/health', timeout=4)"
 # No shell, no PID 1 signal surprises.
 CMD ["python", "server.py"]
