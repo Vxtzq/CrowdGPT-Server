@@ -5,9 +5,11 @@ training step. Installing it with scheduling disabled lets you turn it on later.
 
 ## What lives where
 
-`server.py` derives every path from its own location: the SQLite database, the
+The server derives every path from `CROWDGPT_HOME`, or, when that is unset,
+from the directory it is started from (its working directory): the SQLite database, the
 node key, checkpoints, in-progress uploads, `users.json` and `server.log` are
-created next to the script. `CROWDGPT_ORCHESTRATOR_DB` and `CROWDGPT_OBJECT_DIR`
+created there. Docker starts it in `/app` and the systemd unit in `/opt/crowdgpt`.
+`CROWDGPT_ORCHESTRATOR_DB` and `CROWDGPT_OBJECT_DIR`
 can move the database and the local object store elsewhere; nothing else is
 configurable.
 
@@ -37,7 +39,7 @@ curl -fsS http://127.0.0.1:5006/api/stats >/dev/null && echo ok
 
 The compose file puts the orchestrator database and the object store on the
 named volume `crowdgpt-data` (`/data`). Checkpoints, `data/`, `pending_uploads/`,
-`work_tmp/`, `users.json` and logs are written next to `server.py` in `/app`
+`work_tmp/`, `users.json` and logs are written to the working directory, `/app`,
 and do **not** survive container recreation. To keep them, add bind mounts:
 
 ```yaml

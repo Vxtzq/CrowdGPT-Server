@@ -118,6 +118,7 @@ import token_wsd
 from solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_round_modules,
                         check_round_paradigms, gate_state, select_by_objective,
                         summarise, verdict_by_replay)
+from paths import home as _home
 from public_log import PUB, PublicLog   # public event log + loss history
 from password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer, mailbox, recovery_page
 
@@ -176,7 +177,9 @@ DATA_ROOT = (os.getenv("CROWDGPT_DATA_ROOT", "") or "").strip()
 
 # ============ CONFIGURATION ============
 PORT = 5006
-BASE_DIR = Path(__file__).parent
+# Checkpoints, users.json, logs and the orchestrator files: CROWDGPT_HOME, else the working directory
+# (paths.home). Never beside this source file.
+BASE_DIR = _home()
 STATE_DIR = _resolve_state_dir(BASE_DIR, MODEL_VERSION, os.getenv("CROWDGPT_STATE_DIR", ""), DATA_ROOT)
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 if STATE_DIR.resolve() != BASE_DIR.resolve():
@@ -12477,6 +12480,7 @@ def _bind_host():
 
 if __name__ == "__main__":
     import uvicorn
+    log.info(f"📁 State directory: {BASE_DIR}")
     wire_anchor_from_env()
     from logging.handlers import RotatingFileHandler
     log_file = BASE_DIR / "server.log"
