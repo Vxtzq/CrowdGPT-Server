@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-SERVER_PY = Path(__file__).resolve().parent.parent / "server.py"
+from server_source import SERVER_PY
 
 # Real functions taken verbatim from server.py.
 EXTRACTED = (

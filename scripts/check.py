@@ -22,7 +22,7 @@ SHELLCHECK_ABSENT = not _SHELL_SCRIPTS
 # argv is either a single command list, or a list of command lists (run in order).
 CHECKS = [
     {"name": "py_compile", "tier": "fast", "tool": None, "required": True,
-     "argv": [sys.executable, "-m", "py_compile", "server.py"], "hint": "run with the project interpreter (python3.11 in CI)"},
+     "argv": [sys.executable, "-m", "py_compile", "src/crowdgpt_server/server.py"], "hint": "run with the project interpreter (python3.11 in CI)"},
     {"name": "yaml_parse", "tier": "fast", "tool": None, "required": False,
      "argv": [sys.executable, "-c", "import yaml"], "hint": "pip install pyyaml"},
     {"name": "secret_literals", "tier": "fast", "tool": None, "required": True,

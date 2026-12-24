@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-SERVER_PY = Path(__file__).resolve().parents[1] / "server.py"
+from server_source import SERVER_PY
 SOURCE = SERVER_PY.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE, filename=str(SERVER_PY))
 

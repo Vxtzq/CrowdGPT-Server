@@ -1,7 +1,7 @@
 import numpy as np
 
-from orchestrator.fingerprints import block_fingerprint, fingerprint_root
-from orchestrator.validation import ValidationService, replay_fraction, sample_indices
+from crowdgpt_server.orchestrator.fingerprints import block_fingerprint, fingerprint_root
+from crowdgpt_server.orchestrator.validation import ValidationService, replay_fraction, sample_indices
 
 
 def _blocks(seed=4, n=4):

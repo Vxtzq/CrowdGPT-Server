@@ -14,9 +14,8 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import krum_stream as K  # noqa: E402
-import server  # noqa: E402
+from crowdgpt_server import krum_stream as K  # noqa: E402
+from crowdgpt_server import server  # noqa: E402
 
 N = 4096
 

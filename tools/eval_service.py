@@ -33,7 +33,7 @@ async def evaluate_round(body: dict):
     manifest = os.getenv("CROWDGPT_EVAL_MANIFEST", "")
     if not manifest:
         raise HTTPException(503, {"reason": "eval_manifest_not_configured"})
-    checkpoint = body.get("checkpoint") or str(ROOT / "checkpoints" / "model_latest.bin")
+    checkpoint = body.get("checkpoint") or str(Path.cwd() / "checkpoints" / "model_latest.bin")   # the server's working directory
     root = os.getenv("CROWDGPT_EVAL_ROOT") or str(Path(manifest).parent)
     cmd = [sys.executable, str(ROOT / "tools" / "eval_local.py"),
            "--manifest", manifest, "--root", root, "--checkpoint", checkpoint,

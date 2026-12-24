@@ -8,7 +8,8 @@ FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    CROWDGPT_DATA_ROOT=/data
+    CROWDGPT_DATA_ROOT=/data \
+    PYTHONPATH=/app
 
 WORKDIR /app
 COPY requirements.txt ./
@@ -17,6 +18,7 @@ RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/wh
         -r requirements.txt
 
 COPY . .
+RUN pip install --no-cache-dir --no-deps .
 RUN useradd --system --uid 10001 --create-home --home-dir /data crowdgpt \
     && mkdir -p /data \
     && chown -R crowdgpt:crowdgpt /app /data
@@ -27,4 +29,4 @@ EXPOSE 5006
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5006/health', timeout=4)"
 # No shell, no PID 1 signal surprises.
-CMD ["python", "server.py"]
+CMD ["crowdgpt-server"]

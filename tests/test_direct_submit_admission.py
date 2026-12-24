@@ -11,7 +11,7 @@ from unittest import mock
 
 try:  # the CI job is standard-library only
     import torch  # noqa: F401
-    import server
+    from crowdgpt_server import server
     from fastapi import HTTPException
     from starlette.requests import Request
 except ImportError as _missing:  # pragma: no cover

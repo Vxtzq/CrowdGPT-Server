@@ -12,36 +12,14 @@ import types
 import unittest
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-SERVER_PATH = REPO_ROOT / "server.py"
+from server_source import SERVER_PY as SERVER_PATH
 
 
 def _load_orchestrator_scheduling():
-    """Import StateStore and SchedulingService without requiring cryptography."""
-    try:
-        from orchestrator.scheduling import SchedulingService
-        from orchestrator.state import StateStore
+    from crowdgpt_server.orchestrator.scheduling import SchedulingService
+    from crowdgpt_server.orchestrator.state import StateStore
 
-        return StateStore, SchedulingService
-    except ModuleNotFoundError:
-        orch_dir = REPO_ROOT / "orchestrator"
-        pkg_name = "_orch_stdlib_test"
-        if pkg_name not in sys.modules:
-            pkg = types.ModuleType(pkg_name)
-            pkg.__path__ = [str(orch_dir)]
-            sys.modules[pkg_name] = pkg
-        loaded = {}
-        for mod in ("domain", "state", "scheduling"):
-            full = f"{pkg_name}.{mod}"
-            if full in sys.modules:
-                loaded[mod] = sys.modules[full]
-                continue
-            spec = importlib.util.spec_from_file_location(full, orch_dir / f"{mod}.py")
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[full] = module
-            spec.loader.exec_module(module)
-            loaded[mod] = module
-        return loaded["state"].StateStore, loaded["scheduling"].SchedulingService
+    return StateStore, SchedulingService
 
 
 def _load_pool_target_lr():

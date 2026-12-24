@@ -12,7 +12,7 @@ import time
 import unittest
 from pathlib import Path
 
-SERVER = Path(__file__).resolve().parents[1] / "server.py"
+from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 HELPERS = ("_times_append", "_note_task_ask", "_note_task_issued", "_note_pool_end", "_pool_times_summary")
 CONSTANTS = ("POOL_TIMES_HOURS", "POOL_TIMES_MAX", "_POOL_TIMES", "_POOL_TIMES_LOCK", "_TASK_WAIT_SINCE")

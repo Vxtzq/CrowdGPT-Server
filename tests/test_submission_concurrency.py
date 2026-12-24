@@ -7,12 +7,8 @@ import threading
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from orchestrator.state import StateStore
-from orchestrator.submission import SubmissionService
+from crowdgpt_server.orchestrator.state import StateStore
+from crowdgpt_server.orchestrator.submission import SubmissionService
 
 
 class SubmissionConcurrencyTest(unittest.TestCase):

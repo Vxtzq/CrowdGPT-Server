@@ -13,11 +13,9 @@ from pathlib import Path
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
-import outer_step  # noqa: E402
+from crowdgpt_server import outer_step  # noqa: E402
+from server_source import SERVER_PY
 
 
 def _sim_round(grads_per_step, *, lr=0.7, beta=0.9, nesterov=True):
@@ -134,7 +132,7 @@ class FractionalOuterMomentumTests(unittest.TestCase):
 class ServerOnlineDilocoContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.src = (REPO_ROOT / "server.py").read_text(encoding="utf-8")
+        cls.src = SERVER_PY.read_text(encoding="utf-8")
         cls.tree = ast.parse(cls.src)
 
     def _load_fn(self, names, ns):

@@ -5,7 +5,7 @@ import re
 import unittest
 from pathlib import Path
 
-SERVER = Path(__file__).resolve().parents[1] / "server.py"
+from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 NAMES = ("_infer_compute_cap", "_infer_xpu_family", "_gpu_arch_class",
          "_gpu_card_class", "_hw_signature", "_pools_compatible")

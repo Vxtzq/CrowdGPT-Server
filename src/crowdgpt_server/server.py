@@ -99,27 +99,28 @@ def read_exact(file_obj, num_bytes):
         data.extend(chunk)
     return bytes(data)
 
-import spk3
-from krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
+from crowdgpt_server import spk3
+from crowdgpt_server.krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
                           read_engram_tail, open_delta, streaming_pairwise_sq_l2,
                           _parse_sparse as _parse_sparse_block)
 try:
-    from krum_stream import (sparse_norm_and_validate as _sparse_norm_and_validate,
+    from crowdgpt_server.krum_stream import (sparse_norm_and_validate as _sparse_norm_and_validate,
                              open_base_delta_band_reader as _open_base_delta_band_reader)
 except ImportError:
     _sparse_norm_and_validate = None
     _open_base_delta_band_reader = None
-from anchor_step import (anchor_state as _anchor_state, resolve_every as _resolve_anchor_every,
+from crowdgpt_server.anchor_step import (anchor_state as _anchor_state, resolve_every as _resolve_anchor_every,
                          should_anchor as _should_anchor)
-from outer_step import nesterov_update as _outer_nesterov_update, resolve_momentum as _resolve_outer_momentum, \
+from crowdgpt_server.outer_step import nesterov_update as _outer_nesterov_update, resolve_momentum as _resolve_outer_momentum, \
     streaming_scales as _outer_scales, buffer_bytes as _outer_buffer_bytes
-import pool_policy as POOL_POLICY
-import token_wsd
-from solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_round_modules,
+from crowdgpt_server import pool_policy as POOL_POLICY
+from crowdgpt_server import token_wsd
+from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_round_modules,
                         check_round_paradigms, gate_state, select_by_objective,
                         summarise, verdict_by_replay)
-from public_log import PUB, PublicLog   # public event log + loss history
-from password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer, mailbox, recovery_page
+from crowdgpt_server.paths import home as _home
+from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
+from crowdgpt_server.password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer, mailbox, recovery_page
 
 def _normalize_model_version(raw: Optional[str]) -> str:
     """Default to Crowd-v1.7. Legacy runs must explicitly select v1.6."""
@@ -176,7 +177,9 @@ DATA_ROOT = (os.getenv("CROWDGPT_DATA_ROOT", "") or "").strip()
 
 # ============ CONFIGURATION ============
 PORT = 5006
-BASE_DIR = Path(__file__).parent
+# Checkpoints, users.json, logs and the orchestrator files: CROWDGPT_HOME, else the working directory
+# (crowdgpt_server.paths). Never beside this source file.
+BASE_DIR = _home()
 STATE_DIR = _resolve_state_dir(BASE_DIR, MODEL_VERSION, os.getenv("CROWDGPT_STATE_DIR", ""), DATA_ROOT)
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 if STATE_DIR.resolve() != BASE_DIR.resolve():
@@ -201,12 +204,12 @@ tempfile.tempdir = str(WORK_TMP)   # NamedTemporaryFile(...) now lands here: swe
 # Durable orchestrator core (P1.1).  The package is optional so a deployment
 # that only copied server.py still boots; persistence is then a no-op.
 try:
-    from orchestrator import Orchestrator
-    from orchestrator.objects import LocalObjectStore
-    from orchestrator.nodes import NodeRegistry, local_node_record, node_id_for
-    from orchestrator.records import (build_round_record, digest_of, merkle_root,
+    from crowdgpt_server.orchestrator import Orchestrator
+    from crowdgpt_server.orchestrator.objects import LocalObjectStore
+    from crowdgpt_server.orchestrator.nodes import NodeRegistry, local_node_record, node_id_for
+    from crowdgpt_server.orchestrator.records import (build_round_record, digest_of, merkle_root,
                                       record_hash, sign_record)
-    from orchestrator.adversarial import plausible_loss
+    from crowdgpt_server.orchestrator.adversarial import plausible_loss
 except Exception as _orch_import_err:  # pragma: no cover - exercised by legacy deployments
     Orchestrator = None
     _ORCH_IMPORT_ERROR = _orch_import_err
@@ -12456,7 +12459,7 @@ def wire_anchor_from_env() -> dict | None:
     anchoring is an optimisation, not a correctness requirement of a round.
     """
     try:
-        import anchor_runtime
+        from crowdgpt_server import anchor_runtime
         state = anchor_runtime.wire_from_env(set_anchor_step)
     except Exception as exc:                              # noqa: BLE001 - env wiring
         log.error("❌ Anchor factory wiring failed: %s", exc)
@@ -12475,8 +12478,10 @@ def _bind_host():
     except OSError:
         return "0.0.0.0"          # no IPv6 in this container
 
-if __name__ == "__main__":
+def main():
+    """Run the coordinator (the `crowdgpt-server` command)."""
     import uvicorn
+    log.info(f"📁 State directory: {BASE_DIR}")
     wire_anchor_from_env()
     from logging.handlers import RotatingFileHandler
     log_file = BASE_DIR / "server.log"
@@ -12492,3 +12497,7 @@ if __name__ == "__main__":
              f"nproc_soft={_np}")
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info",
                 access_log=os.environ.get("CROWDGPT_ACCESS_LOG", "1") == "1")
+
+
+if __name__ == "__main__":
+    main()

@@ -20,8 +20,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import server  # noqa: E402
+from crowdgpt_server import server
 
 
 MODEL_SIZE = 8          # tiny stand-in for 657,787,392
@@ -181,7 +180,7 @@ class AggregationV2Test(unittest.TestCase):
         ``apply_round_aggregation`` the server uses, with ``sync_in``/``sync_out``
         bound to the server's own flat weight buffer.
         """
-        import anchor_runtime
+        from crowdgpt_server import anchor_runtime
 
         torch.manual_seed(0)
         vocab, dim = 2, 3               # 3*2 + 2 == MODEL_SIZE, so the buffer fits

@@ -25,9 +25,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "CrowdGPT"))
-import server  # noqa: E402
+from crowdgpt_server import server  # noqa: E402
 
 MODEL_SIZE = 8
 ENG_DIM = 2
@@ -593,7 +592,7 @@ class UploadToAggregationTest(unittest.TestCase):
 
     def test_spk3_requires_capability_and_preserves_a_small_gate(self):
         from unittest.mock import patch
-        import spk3
+        from crowdgpt_server import spk3
 
         # A single 4096-element matrix chunk with one protected scalar in its middle.
         layout = struct.pack("<II", 2000, 1)
@@ -617,7 +616,7 @@ class UploadToAggregationTest(unittest.TestCase):
             self._submit_raw(meta, raw)
             df = server.open_delta(server.pools["p1"]["deltas"][CLIENT_KEY], 4097)
             self.assertEqual(df.base_bytes, spk3.block_bytes())
-            from krum_stream import load_sparse_vec
+            from crowdgpt_server.krum_stream import load_sparse_vec
             indices, values = load_sparse_vec(df)
             self.assertEqual(values[indices == 2000].item(), gate.item())
 
