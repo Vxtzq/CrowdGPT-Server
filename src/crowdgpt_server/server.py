@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.15"
+SERVER_VERSION = "3.23"
 
 import numpy as np
 import torch
@@ -99,27 +99,28 @@ def read_exact(file_obj, num_bytes):
         data.extend(chunk)
     return bytes(data)
 
-import spk3
-from krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
+from crowdgpt_server import spk3
+from crowdgpt_server.krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
                           read_engram_tail, open_delta, streaming_pairwise_sq_l2,
                           _parse_sparse as _parse_sparse_block)
 try:
-    from krum_stream import (sparse_norm_and_validate as _sparse_norm_and_validate,
+    from crowdgpt_server.krum_stream import (sparse_norm_and_validate as _sparse_norm_and_validate,
                              open_base_delta_band_reader as _open_base_delta_band_reader)
 except ImportError:
     _sparse_norm_and_validate = None
     _open_base_delta_band_reader = None
-from anchor_step import (anchor_state as _anchor_state, resolve_every as _resolve_anchor_every,
+from crowdgpt_server.anchor_step import (anchor_state as _anchor_state, resolve_every as _resolve_anchor_every,
                          should_anchor as _should_anchor)
-from outer_step import nesterov_update as _outer_nesterov_update, resolve_momentum as _resolve_outer_momentum, \
+from crowdgpt_server.outer_step import nesterov_update as _outer_nesterov_update, resolve_momentum as _resolve_outer_momentum, \
     streaming_scales as _outer_scales, buffer_bytes as _outer_buffer_bytes
-import pool_policy as POOL_POLICY
-import token_wsd
-from solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_round_modules,
+from crowdgpt_server import pool_policy as POOL_POLICY
+from crowdgpt_server import token_wsd
+from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_round_modules,
                         check_round_paradigms, gate_state, select_by_objective,
                         summarise, verdict_by_replay)
-from public_log import PUB, PublicLog   # public event log + loss history
-from password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer, mailbox, recovery_page
+from crowdgpt_server.paths import home as _home
+from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
+from crowdgpt_server.password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer, mailbox, recovery_page
 
 def _normalize_model_version(raw: Optional[str]) -> str:
     """Default to Crowd-v1.7. Legacy runs must explicitly select v1.6."""
@@ -176,7 +177,9 @@ DATA_ROOT = (os.getenv("CROWDGPT_DATA_ROOT", "") or "").strip()
 
 # ============ CONFIGURATION ============
 PORT = 5006
-BASE_DIR = Path(__file__).parent
+# Checkpoints, users.json, logs and the orchestrator files: CROWDGPT_HOME, else the working directory
+# (crowdgpt_server.paths). Never beside this source file.
+BASE_DIR = _home()
 STATE_DIR = _resolve_state_dir(BASE_DIR, MODEL_VERSION, os.getenv("CROWDGPT_STATE_DIR", ""), DATA_ROOT)
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 if STATE_DIR.resolve() != BASE_DIR.resolve():
@@ -201,12 +204,12 @@ tempfile.tempdir = str(WORK_TMP)   # NamedTemporaryFile(...) now lands here: swe
 # Durable orchestrator core (P1.1).  The package is optional so a deployment
 # that only copied server.py still boots; persistence is then a no-op.
 try:
-    from orchestrator import Orchestrator
-    from orchestrator.objects import LocalObjectStore
-    from orchestrator.nodes import NodeRegistry, local_node_record, node_id_for
-    from orchestrator.records import (build_round_record, digest_of, merkle_root,
+    from crowdgpt_server.orchestrator import Orchestrator
+    from crowdgpt_server.orchestrator.objects import LocalObjectStore
+    from crowdgpt_server.orchestrator.nodes import NodeRegistry, local_node_record, node_id_for
+    from crowdgpt_server.orchestrator.records import (build_round_record, digest_of, merkle_root,
                                       record_hash, sign_record)
-    from orchestrator.adversarial import plausible_loss
+    from crowdgpt_server.orchestrator.adversarial import plausible_loss
 except Exception as _orch_import_err:  # pragma: no cover - exercised by legacy deployments
     Orchestrator = None
     _ORCH_IMPORT_ERROR = _orch_import_err
@@ -702,23 +705,23 @@ def _v17_param_layout(cfg: dict):
     _add(max_loops, "const", 0.8)                    # loop_cond.loop_alpha
     _add(d, "const", 1.0)                            # loop_cond.loop_norm.weight
 
-    # 4. final RMSNorm
+    # 4. final RMSNorm + optional untied lm_head (before mtp_head & engram, matching CrowdV17)
     _add(d, "const", 1.0)                            # norm.weight
+    if not cfg.get("weightTying", True):
+        _add(int(cfg["vocabSize"]) * d, "rand")      # untied lm_head.weight
 
-    # 5. mtp_head
-    _add(d, "const", 1.0)                            # mtp_head.norm_h.weight
-    _add(d, "const", 1.0)                            # mtp_head.norm_e.weight
-    _add(d * (2 * d), "rand")                        # mtp_head.proj.weight
-    _add(d, "const", 1.0)                            # mtp_head.out_norm.weight
+    # 5. mtp_head (only registered when mtpWeight > 0, matching CrowdV17)
+    if float(cfg.get("mtpWeight", 0.2) or 0.0) > 0.0:
+        _add(d, "const", 1.0)                        # mtp_head.norm_h.weight
+        _add(d, "const", 1.0)                        # mtp_head.norm_e.weight
+        _add(d * (2 * d), "rand")                    # mtp_head.proj.weight
+        _add(d, "const", 1.0)                        # mtp_head.out_norm.weight
 
     # 6. engram core projections (engram.table lives separately in engram_bf16)
     if eng_buckets > 0:
         _add(1, "const", 0.0)                        # engram.gate
         _add(eng_dim, "const", 1.0)                  # engram.norm.weight
         _add(d * eng_dim, "eng_proj", 0.5)           # engram.proj.weight (std=0.01)
-
-    if not cfg.get("weightTying", True):
-        _add(int(cfg["vocabSize"]) * d, "rand")      # untied lm_head.weight
     return out
 
 
@@ -3052,8 +3055,9 @@ _ENGINE_RE = re.compile(r"[a-z0-9._/-]{1,40}")
 
 def _parse_client_engine(v) -> str:
     """X-Client-Engine: the program behind a client, such as `crowdgpt-rs/0.1.0`. The Python
-    client and Burn send none. Empty when absent or not a short lowercase name. Only reported
-    in the stats and the pool log, never used to match or verify."""
+    client and Burn send none. Empty when absent or not a short lowercase name. Reported in
+    the stats and the pool log, and its name (not the version) is part of _hw_signature, so
+    clients only pool with the same program. Verification ignores it."""
     s = str(v or "").strip().lower()
     return s if _ENGINE_RE.fullmatch(s) else ""
 
@@ -3418,6 +3422,13 @@ _block_unversioned = os.getenv("CROWDGPT_BLOCK_UNVERSIONED", "1") == "1"
 _EMB_SHARED_AT = os.getenv("CROWDGPT_EMB_SHARED_AT", "2026-12-05T18:00:00Z")
 
 def _projection_required() -> bool:
+    mc = globals().get("MODEL_CONFIG")
+    if isinstance(mc, dict):
+        try:
+            if float(mc.get("embShared", 0.1)) >= 1.0:
+                return False
+        except (TypeError, ValueError):
+            pass
     try:
         anchor = datetime.fromisoformat(_EMB_SHARED_AT.replace("Z", "+00:00"))
         return datetime.now(timezone.utc) >= anchor
@@ -4100,7 +4111,17 @@ def _hw_signature(client_key: str) -> tuple:
     sig = (backend, bucket, autocast, optim, arch, card, cc, engram, compiled)
     if globals().get("MODEL_VERSION") == "v1.7":
         dn_kernel = (hw.get("deltanet_kernel") or "").strip().lower() or None
-        return sig + (dn_kernel,)
+        sig = sig + (dn_kernel,)
+    # The program from X-Client-Engine, without its version, at index 10. crowdgpt-rs trains
+    # with its own kernels, so it only pools with itself. The Python client and Burn send no
+    # engine and keep the signature they always had.
+    engine = str(hw.get("engine") or "").split("/", 1)[0]
+    if engine:
+        sig = sig + (None,) * (10 - len(sig)) + (engine,)
+    # A browser that trains Crowd-v1.7 with the desktop client's recipe (X-Client-Train-Recipe:
+    # desktop) carries it at index 11. Browser builds without it keep the signature they had.
+    if backend == "WEBGPU" and hw.get("train_recipe") == "desktop" and globals().get("MODEL_VERSION") == "v1.7":
+        sig = sig + (None,) * (11 - len(sig)) + ("desktop",)
     return sig
 
 def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: bool = False) -> bool:
@@ -4125,7 +4146,20 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: boo
 
     Arch is intentionally ignored (cross-arch tolerated at 5× threshold)."""
     if len(client_sig) < 4 or len(pool_sig) < 4: return False
-    if client_sig[0] != pool_sig[0]: return False  # backend exact
+    # Every client trains with the desktop recipe except a browser that did not say so (index 11),
+    # and an older browser build never pools with one on the desktop recipe.
+    def _recipe(sig):
+        if sig[0] != "WEBGPU": return "desktop"
+        return sig[11] if len(sig) > 11 and sig[11] else None
+    if _recipe(client_sig) != _recipe(pool_sig): return False
+    if client_sig[0] != pool_sig[0]:
+        # Backend exact, except that a browser on the desktop recipe may pair with an fp32 pool
+        # of another backend once the fallback wait is over. Browsers are too few to find each
+        # other, and with the same rows, accumulation, warmup and clipping in fp32 its delta
+        # matches a desktop member's. A bf16 pool is never pulled down to fp32 for it.
+        if not (allow_fallback and "WEBGPU" in (client_sig[0], pool_sig[0])
+                and str(client_sig[2]).lower() == "fp32" and str(pool_sig[2]).lower() == "fp32"):
+            return False
     # Pools saved before the Engram flag have 7-entry signatures; treat them as Engram pools.
     c_engram = client_sig[7] if len(client_sig) > 7 else True
     p_engram = pool_sig[7] if len(pool_sig) > 7 else True
@@ -4144,6 +4178,13 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: boo
     c_dn = client_sig[9] if len(client_sig) > 9 else None
     p_dn = pool_sig[9] if len(pool_sig) > 9 else None
     if not allow_fallback and c_dn is not None and p_dn is not None and c_dn != p_dn:
+        return False
+
+    # A different engine never pools, not even under fallback: nothing aligns two programs'
+    # kernels the way the pool targets align precision, optimizer and DeltaNet kernel.
+    c_engine = client_sig[10] if len(client_sig) > 10 else None
+    p_engine = pool_sig[10] if len(pool_sig) > 10 else None
+    if (c_engine or None) != (p_engine or None):
         return False
 
     def _norm_opt(s):
@@ -6020,10 +6061,19 @@ def _pool_cleanup_tick():
                 age = now - pool.get("created_at", now)
                 alive = [c for c in pool["clients"] if now - active_clients.get(c, 0) < FL_CONFIG["IP_TIMEOUT_S"]]
                 if len(alive) != len(pool["clients"]):
-                    for c in pool["clients"]:
-                        if c not in alive and client_pool_map.get(c) == pid:
+                    evicted = [c for c in pool["clients"] if c not in alive]
+                    for c in evicted:
+                        if client_pool_map.get(c) == pid:
                             client_pool_map.pop(c, None)
                     pool["clients"] = alive
+                    if alive:
+                        _orch = globals().get("ORCH")
+                        if _orch is not None:
+                            for c in evicted:
+                                try:
+                                    _orch.scheduling.leave_pool(pid, c)
+                                except Exception as e:
+                                    log.warning(f"⚠️ pool leave persist failed: {e}")
                 pool_ac = str((pool["hardware_sig"][2]
                                if len(pool["hardware_sig"]) > 2 else "any") or "any").lower()
 
@@ -6093,8 +6143,8 @@ def _pool_cleanup_tick():
                     pool.setdefault("left_why", {}).update(dict.fromkeys(silent, "silent"))
                     for c in silent:
                         if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
-                    if "rescue" in pool and not pool["clients"] and not pool["deltas"]:
-                        log.info(f"🧹 Pool {pid}: every member gone and no delta — dropping it and its rescue seat")
+                    if not pool["clients"] and not pool["deltas"]:
+                        log.info(f"🧹 Pool {pid}: every member gone and no delta — dropping empty training pool")
                         _note_pool_end(pool, "abandoned", now)
                         pools.pop(pid, None)
                         _persist_pool_removed(pid)
@@ -7253,8 +7303,22 @@ def _cleanup_tick():
             if k not in active_clients: _ss.pop(k, None)
     _dl = globals().get("_DENSE_LIARS")
     if isinstance(_dl, dict):
-        for k in list(_dl.keys()):
-            if now - _dl[k] > 24 * 3600: _dl.pop(k, None)
+        _dll = globals().get("_DENSE_LIARS_LOCK")
+        if _dll is not None: _dll.acquire()
+        try:
+            for k in list(_dl.keys()):
+                if now - _dl[k] > 24 * 3600: _dl.pop(k, None)
+        finally:
+            if _dll is not None: _dll.release()
+    _el = globals().get("_ENGRAM_LIARS")
+    if isinstance(_el, dict):
+        _ell = globals().get("_ENGRAM_LIARS_LOCK")
+        if _ell is not None: _ell.acquire()
+        try:
+            for k in list(_el.keys()):
+                if now - _el[k] > 24 * 3600: _el.pop(k, None)
+        finally:
+            if _ell is not None: _ell.release()
     _cur_round = (globals().get("round_state") or {}).get("current_round")
     if isinstance(_cur_round, int):
         for _sc in (globals().get("submit_counts_client"), globals().get("submit_counts_subnet")):
@@ -7280,8 +7344,8 @@ def _cleanup_tick():
     for f in DELTA_TEMP_DIR.glob("delta_*.bin"):
         try:
             _age = _tn - f.stat().st_mtime
-            if str(f) in _queued: continue
-            if _age > 18000 or (_age > 1800 and str(f) not in _live): f.unlink()
+            if str(f) in _queued or str(f) in _live: continue
+            if _age > 1800: f.unlink()
         except FileNotFoundError:
             pass  # removed by aggregation between glob and stat
     _cleanup_expired_uploads()
@@ -7444,6 +7508,7 @@ def round_watchdog():
                                 if data_position.get("permutation"):
                                     data_position["consumed_through_pos"] = data_position["permutationPos"] - 1
                                     log.info(f"✅ Pools consumed through pos {data_position['consumed_through_pos']}")
+                            ended_participating = dict(round_state["participating_clients"])
                             round_state["current_round"] += 1
                             round_state["round_start_step"] = ended_step
                             round_state["round_start_time"] = time.time()
@@ -7469,7 +7534,7 @@ def round_watchdog():
                                                         duration_hours=round_state["round_duration_hours"],
                                                         last_aggregation_at=round_state["last_aggregation_time"],
                                                         force_end_at=None, global_step=ended_step,
-                                                        participating=dict(round_state["participating_clients"]))
+                                                        participating=ended_participating)
                         except Exception as e: log.warning(f"⚠️ close-round persist failed: {e}")
                     _persist_round_state()
                     if success or loss_rejected: save_dataset_state()
@@ -10092,6 +10157,9 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "deltanet_kernel": ((request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower()
                             if (request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower() in ("fla", "torch")
                             else ""),
+        # The browser trainer sends "desktop" when it trains with the desktop client's recipe.
+        "train_recipe": ("desktop" if (request.headers.get("X-Client-Train-Recipe") or "").strip().lower() == "desktop"
+                         else ""),
         "last_seen": time.time(),
     }
     hw = client_hardware[client_key]
@@ -10143,29 +10211,42 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             pool = _power_solo_start(client_key, _matchmake(client_key, power=True))
     else:
         pool = _matchmake(client_key)
-    if pool["status"] == "forming":
-        return Response(
-            content=json.dumps({"status": "wait",
-                "message": f"Matching pool ({len(pool['clients'])}/{MATCHMAKING['POOL_SIZE']})",
-                "poolId": pool["pool_id"], "poolFill": len(pool["clients"]),
-                "poolSize": MATCHMAKING["POOL_SIZE"]}).encode(),
-            media_type="application/json",
-            headers={"X-Status": "wait", "X-Pool-Id": pool["pool_id"], "X-Pool-Fill": str(len(pool["clients"]))})
-    task_id = pool["task_id"]
-    _note_task_issued(client_key, pool)
-    _issue_ticket(client_key, task_id)
-    metadata = _build_task_payload(pool, client_key)
+    with pool_lock:
+        if pool["status"] == "forming":
+            _fill = len(pool["clients"])
+            _pool_size = MATCHMAKING["POOL_SIZE"]
+            return Response(
+                content=json.dumps({"status": "wait",
+                    "message": f"Matching pool ({_fill}/{_pool_size})",
+                    "poolId": pool["pool_id"], "poolFill": _fill,
+                    "poolSize": _pool_size}).encode(),
+                media_type="application/json",
+                headers={"X-Status": "wait", "X-Pool-Id": pool["pool_id"],
+                         "X-Pool-Fill": str(_fill), "X-Pool-Size": str(_pool_size)})
+        if pool["status"] != "training" or client_key not in pool["clients"]:
+            return Response(
+                content=json.dumps({"status": "wait", "message": "Pool updated; retrying matchmaking"}).encode(),
+                media_type="application/json",
+                headers={"X-Status": "wait"})
+        task_id = pool["task_id"]
+        pool_id = pool["pool_id"]
+        pool_size = len(pool["clients"])
+        pool_base_step = pool.get("base_step")
+        _note_task_issued(client_key, pool)
+        _issue_ticket(client_key, task_id)
+        metadata = _build_task_payload(pool, client_key)
     with shard_lock:
         entry = round_state["participating_clients"].get(client_key)
         if entry is None:
             round_state["participating_clients"][client_key] = {"joined": time.time(), "submitted": False,
-                "ultimatum_sent": False, "poolId": pool["pool_id"]}
+                "ultimatum_sent": False, "poolId": pool_id}
             _persist_round_state()
         else:
             entry["ultimatum_sent"] = False
-            entry["poolId"] = pool["pool_id"]
+            entry["poolId"] = pool_id
     headers = {"X-Task-Id": task_id, "X-Round": str(round_state["current_round"]),
-        "X-Global-Step": str(metadata.get("globalStep", global_step)), "X-Pool-Id": pool["pool_id"]}
+        "X-Global-Step": str(metadata.get("globalStep", global_step)),
+        "X-Pool-Id": pool_id, "X-Pool-Size": str(pool_size)}
     if skip_weights:
         _TASK_FLOW["metadata_only"] += 1
         _STREAM_STEP.pop(client_key, None)
@@ -10180,7 +10261,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             headers={"X-Status": "wait"},
         )
     _TASK_FLOW["streams"] += 1
-    return StreamingResponse(_stream_task_weights(metadata, format, client_key, target_step=pool.get("base_step")),
+    return StreamingResponse(_stream_task_weights(metadata, format, client_key, target_step=pool_base_step),
         media_type="application/octet-stream", headers=headers)
 
 @app.put("/fl/object/{key:path}")
@@ -11091,9 +11172,11 @@ def admin_list_clients(request: Request = None, secret: str = ""):
                     "force_fp32": _force_fp32_arch(hw.get("gpu") or "")},
                 "power": _is_power_client(ck),
                 "pool": client_to_pool.get(ck)})
+        forming_pools = sum(1 for p in pools.values() if p["status"] == "forming")
+        training_pools = sum(1 for p in pools.values() if p["status"] == "training")
     return {"now": datetime.now(timezone.utc).isoformat(), "activeClients": len(clients),
-        "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
-        "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
+        "formingPools": forming_pools,
+        "trainingPools": training_pools,
         "clients": clients}
 
 @app.get("/api/chunk_state")
@@ -12376,7 +12459,7 @@ def wire_anchor_from_env() -> dict | None:
     anchoring is an optimisation, not a correctness requirement of a round.
     """
     try:
-        import anchor_runtime
+        from crowdgpt_server import anchor_runtime
         state = anchor_runtime.wire_from_env(set_anchor_step)
     except Exception as exc:                              # noqa: BLE001 - env wiring
         log.error("❌ Anchor factory wiring failed: %s", exc)
@@ -12395,8 +12478,10 @@ def _bind_host():
     except OSError:
         return "0.0.0.0"          # no IPv6 in this container
 
-if __name__ == "__main__":
+def main():
+    """Run the coordinator (the `crowdgpt-server` command)."""
     import uvicorn
+    log.info(f"📁 State directory: {BASE_DIR}")
     wire_anchor_from_env()
     from logging.handlers import RotatingFileHandler
     log_file = BASE_DIR / "server.log"
@@ -12412,3 +12497,7 @@ if __name__ == "__main__":
              f"nproc_soft={_np}")
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info",
                 access_log=os.environ.get("CROWDGPT_ACCESS_LOG", "1") == "1")
+
+
+if __name__ == "__main__":
+    main()

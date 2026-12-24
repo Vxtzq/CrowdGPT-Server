@@ -13,8 +13,8 @@ from unittest import mock
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-import server
-from password_recovery import RESET_PATH, ResetMailer, mailbox
+from crowdgpt_server import server
+from crowdgpt_server.password_recovery import RESET_PATH, ResetMailer, mailbox
 
 EMAIL = "Alice@example.test"
 OLD_PASSWORD = "before-reset"
@@ -218,7 +218,7 @@ class MailerTests(unittest.TestCase):
             "CROWDGPT_SMTP_USERNAME": "account",
             "CROWDGPT_SMTP_PASSWORD": "synthetic-secret",
         })
-        with mock.patch("password_recovery.smtplib.SMTP") as connection:
+        with mock.patch("crowdgpt_server.password_recovery.smtplib.SMTP") as connection:
             smtp = connection.return_value.__enter__.return_value
             mailer.send(mailbox(EMAIL), "z" * 43)
         self.assertEqual([call[0] for call in smtp.method_calls], ["starttls", "login", "send_message"])

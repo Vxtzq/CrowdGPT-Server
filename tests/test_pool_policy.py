@@ -2,7 +2,7 @@
 
 import unittest
 
-import pool_policy as P
+from crowdgpt_server import pool_policy as P
 
 
 class ResolveOverflowMaxTest(unittest.TestCase):
@@ -18,6 +18,9 @@ class ResolveOverflowMaxTest(unittest.TestCase):
     def test_negative_and_junk_fall_back_safely(self):
         self.assertEqual(P.resolve_overflow_max("-3"), 0)
         self.assertEqual(P.resolve_overflow_max("many"), 1)
+        self.assertEqual(P.resolve_overflow_max("inf"), 1)
+        self.assertEqual(P.resolve_overflow_max("-inf"), 1)
+        self.assertEqual(P.resolve_overflow_max("nan"), 1)
         self.assertEqual(P.resolve_overflow_max(object()), 1)
 
     def test_it_is_clamped(self):
@@ -34,6 +37,9 @@ class ResolveStarvedTest(unittest.TestCase):
 
     def test_junk_and_negatives(self):
         self.assertEqual(P.resolve_starved_s("soon"), 600)
+        self.assertEqual(P.resolve_starved_s("inf"), 600)
+        self.assertEqual(P.resolve_starved_s("-inf"), 600)
+        self.assertEqual(P.resolve_starved_s("nan"), 600)
         self.assertEqual(P.resolve_starved_s("-1"), 0)
 
     def test_clamped(self):

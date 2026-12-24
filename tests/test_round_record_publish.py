@@ -17,11 +17,10 @@ from typing import Optional
 
 import numpy as np
 
-from orchestrator import Orchestrator
-from orchestrator.nodes import NodeRegistry, local_node_record
-from orchestrator.records import build_round_record, digest_of, record_hash, sign_record
-
-SERVER = Path(__file__).resolve().parents[1] / "server.py"
+from crowdgpt_server.orchestrator import Orchestrator
+from crowdgpt_server.orchestrator.nodes import NodeRegistry, local_node_record
+from crowdgpt_server.orchestrator.records import build_round_record, digest_of, record_hash, sign_record
+from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 
 

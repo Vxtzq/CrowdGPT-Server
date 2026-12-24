@@ -5,13 +5,14 @@ import re
 import unittest
 from datetime import date
 from pathlib import Path
+from server_source import SERVER_PY
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADING = re.compile(r"^## (\d+)\.(\d+) - (\d{4}-\d{2}-\d{2})$")
 
 
 def _server_version():
-    tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
+    tree = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
     for node in tree.body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 \
                 and getattr(node.targets[0], "id", None) == "SERVER_VERSION":

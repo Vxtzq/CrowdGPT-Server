@@ -63,7 +63,7 @@ trail grep "checkpoint"
 trail callers verify_submission
 
 # Get a file's API surface (fast, ~200 tokens)
-trail skeleton orchestrator/submission.py
+trail skeleton src/crowdgpt_server/orchestrator/submission.py
 
 # Get repo structure and hotspots
 trail map
@@ -96,7 +96,7 @@ them without Trail-Code installed.
 cat .trail/cache/INDEX.md
 
 # Specific file's card
-cat .trail/cache/orchestrator/submission.md
+cat .trail/cache/src/crowdgpt_server/orchestrator/submission.md
 
 # Search across all cards
 grep -r "checkpoint" .trail/cache/

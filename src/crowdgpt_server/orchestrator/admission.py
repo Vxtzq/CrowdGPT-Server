@@ -28,29 +28,32 @@ class AdmissionService:
               token_budget: Optional[int] = None,
               ttl_s: Optional[float] = None,
               base_weights: Optional[str] = None) -> TicketView:
-        now = time.time()
-        existing = self.get(client_key)
-        if (existing and existing.task_id == task_id and not existing.consumed
-                and existing.expires_at > now):
-            return existing
-        ttl = self.ticket_ttl_s if ttl_s is None else float(ttl_s)
-        ticket = TicketView(
-            ticket_id=uuid.uuid4().hex,
-            client_key=client_key,
-            round=int(round_no),
-            task_id=str(task_id),
-            created_at=now,
-            expires_at=now + max(0.001, ttl),
-            step_budget=int(self.step_budget if step_budget is None else step_budget),
-            token_budget=int(self.token_budget if token_budget is None else token_budget),
-            nonce=secrets.token_hex(16),
-            pool_id=pool_id,
-            base_weights=base_weights,
-        )
-        signature = self.identity.sign(ticket.signing_payload())
-        ticket = TicketView(**{**ticket.__dict__, "signature": signature,
-                               "public_key": self.identity.public_key_hex})
         with self.store.transaction() as conn:
+            now = time.time()
+            row = conn.execute(
+                "SELECT * FROM tickets WHERE client_key=?", (client_key,)
+            ).fetchone()
+            existing = _ticket(row) if row else None
+            if (existing and existing.task_id == task_id and not existing.consumed
+                    and existing.expires_at > now):
+                return existing
+            ttl = self.ticket_ttl_s if ttl_s is None else float(ttl_s)
+            ticket = TicketView(
+                ticket_id=uuid.uuid4().hex,
+                client_key=client_key,
+                round=int(round_no),
+                task_id=str(task_id),
+                created_at=now,
+                expires_at=now + max(0.001, ttl),
+                step_budget=int(self.step_budget if step_budget is None else step_budget),
+                token_budget=int(self.token_budget if token_budget is None else token_budget),
+                nonce=secrets.token_hex(16),
+                pool_id=pool_id,
+                base_weights=base_weights,
+            )
+            signature = self.identity.sign(ticket.signing_payload())
+            ticket = TicketView(**{**ticket.__dict__, "signature": signature,
+                                   "public_key": self.identity.public_key_hex})
             conn.execute(
                 "INSERT INTO tickets(client_key,ticket_id,round,pool_id,task_id,created_at,"
                 "expires_at,step_budget,token_budget,nonce,base_weights,signature,public_key) "
@@ -73,7 +76,7 @@ class AdmissionService:
                  json.dumps({"client": client_key, "round": round_no, "ticket": ticket.ticket_id},
                             sort_keys=True, separators=(",", ":"))),
             )
-        return ticket
+            return ticket
 
     def get(self, client_key: str) -> Optional[TicketView]:
         row = self.store.query_one("SELECT * FROM tickets WHERE client_key=?", (client_key,))

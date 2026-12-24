@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 
 
-SERVER_PY = Path(__file__).resolve().parents[1] / "server.py"
+from server_source import SERVER_PY
 FUNCTION_NAMES = ("_gpu_arch_class", "_gpu_card_class", "_force_fp32_arch")
 
 

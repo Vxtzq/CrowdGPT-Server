@@ -10,7 +10,7 @@ import unittest
 
 try:  # the repo CI job is stdlib-only
     import torch  # noqa: F401
-    import server
+    from crowdgpt_server import server
 except ImportError as _missing:  # pragma: no cover - environment dependent
     raise unittest.SkipTest(f"needs torch and server: {_missing}")
 
@@ -55,10 +55,6 @@ class EveryCollectionTrimsTest(unittest.TestCase):
         self.assertEqual(missing, [], f"gc.collect() without a trim at lines {missing}")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MemoryReportTest(unittest.TestCase):
     """The report is what turns "RAM grows" into a diagnosable number."""
 
@@ -84,3 +80,7 @@ class MemoryReportTest(unittest.TestCase):
         finally:
             if saved is not None:
                 server._active_uploads = saved
+
+
+if __name__ == "__main__":
+    unittest.main()

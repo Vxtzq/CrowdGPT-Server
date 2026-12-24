@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator import Orchestrator
-from orchestrator.objects import LocalObjectStore
+from crowdgpt_server.orchestrator import Orchestrator
+from crowdgpt_server.orchestrator.objects import LocalObjectStore
 
 pytestmark = pytest.mark.skipif(not hasattr(signal, "SIGKILL"),
                                 reason="SIGKILL drill requires POSIX")

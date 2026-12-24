@@ -37,8 +37,8 @@ services:
       # A named volume inherits the image's /data ownership (UID 10001).
       # A host bind mount must be chowned to 10001:10001 first.
       - crowdgpt-data:/data
-      # Model checkpoints, uploaded deltas, accounts and logs are written next
-      # to server.py (/app), not under /data. They live in the container layer
+      # Model checkpoints, uploaded deltas, accounts and logs are written to
+      # the working directory (/app), not under /data. They live in the container layer
       # and are lost when the container is recreated. See docs/DEPLOYMENT.md
       # for bind mounts that persist them.
     healthcheck:
@@ -48,6 +48,13 @@ services:
       retries: 3
       start_period: 20s
     stop_grace_period: 30s
+    # Docker keeps everything the server prints unless it is capped. This keeps the
+    # last 250 MB (5 files of 50 MB), like the server's own server.log.
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
 
 volumes:
   crowdgpt-data:

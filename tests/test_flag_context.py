@@ -8,8 +8,7 @@ from tempfile import TemporaryDirectory
 
 try:
     import torch  # noqa: F401
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    import server
+    from crowdgpt_server import server
 except ImportError as exc:  # pragma: no cover - the CI job has no torch
     raise unittest.SkipTest(f"needs torch and the server modules: {exc}")
 

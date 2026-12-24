@@ -2,22 +2,19 @@
 from __future__ import annotations
 
 import struct
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
 try:
     import torch
-    import krum_stream
     HAS_TORCH = True
 except ImportError:
     HAS_TORCH = False
+
+if HAS_TORCH:
+    from crowdgpt_server import krum_stream
 
 
 @unittest.skipUnless(HAS_TORCH, "needs torch")

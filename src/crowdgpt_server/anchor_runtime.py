@@ -134,7 +134,9 @@ def wire_from_env(register: Callable, *, env=None) -> dict | None:
     step = factory()
     if not callable(step):
         raise TypeError("anchor factory %s returned %r, not a callable" % (spec, step))
-    every = int(env.get("CROWDGPT_ANCHOR_EVERY") or 0)
+    from crowdgpt_server import anchor_step
+
+    every = anchor_step.resolve_every(env.get("CROWDGPT_ANCHOR_EVERY"))
     return register(step, every=every)
 
 

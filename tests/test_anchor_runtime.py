@@ -9,9 +9,7 @@ import types
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-import anchor_runtime  # noqa: E402
+from crowdgpt_server import anchor_runtime
 
 try:                                   # the repo's CI job installs nothing
     import torch
@@ -78,6 +76,15 @@ class WireFromEnvTest(unittest.TestCase):
         sys.modules["fake_anchor_deployment"].make_step = lambda: 17
         with self.assertRaises(TypeError):
             anchor_runtime.wire_from_env(self._register, env=self.env)
+
+    def test_non_integer_or_blank_anchor_every_uses_resolve_every(self):
+        self.env["CROWDGPT_ANCHOR_FACTORY"] = "fake_anchor_deployment:make_step"
+        for raw, expected in (("2.0", 2), ("   ", 0), ("inf", 0), ("junk", 0)):
+            with self.subTest(raw=raw):
+                self.registered.clear()
+                self.env["CROWDGPT_ANCHOR_EVERY"] = raw
+                state = anchor_runtime.wire_from_env(self._register, env=self.env)
+                self.assertEqual(state["every"], expected)
 
 
 @unittest.skipIf(torch is None, f"needs torch: {_torch_missing}")

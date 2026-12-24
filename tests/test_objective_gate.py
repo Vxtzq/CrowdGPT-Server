@@ -17,9 +17,7 @@ except ImportError as _missing:  # pragma: no cover
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from solo_check import (  # noqa: E402
+from crowdgpt_server.solo_check import (  # noqa: E402
     MIN_PAIRED_WINDOWS,
     Verdict,
     accept_unmeasured,

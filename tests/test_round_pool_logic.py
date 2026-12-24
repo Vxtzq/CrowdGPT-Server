@@ -4,7 +4,8 @@ import ast
 import unittest
 from pathlib import Path
 
-SOURCE = (Path(__file__).resolve().parents[1] / "server.py").read_text()
+from server_source import SERVER_PY
+SOURCE = SERVER_PY.read_text()
 TREE = ast.parse(SOURCE)
 
 

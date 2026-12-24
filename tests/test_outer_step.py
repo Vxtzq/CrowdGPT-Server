@@ -21,9 +21,7 @@ except ImportError as _missing:  # pragma: no cover
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from outer_step import (  # noqa: E402
+from crowdgpt_server.outer_step import (
     DEFAULT_MOMENTUM,
     MAX_MOMENTUM,
     buffer_bytes,
@@ -120,6 +118,9 @@ def test_resolve_momentum_parses_and_clamps():
     assert resolve_momentum("5") == MAX_MOMENTUM    # clamped, not accepted
     assert resolve_momentum("-2") == 0.0
     assert resolve_momentum("nan") == 0.0
+    assert resolve_momentum("inf") == 0.0
+    assert resolve_momentum("-inf") == 0.0
+    assert resolve_momentum("inf", default=DEFAULT_MOMENTUM) == DEFAULT_MOMENTUM
     assert resolve_momentum("garbage") == 0.0
     assert resolve_momentum("garbage", default=DEFAULT_MOMENTUM) == DEFAULT_MOMENTUM
 

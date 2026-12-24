@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-SERVER_PY = Path(__file__).resolve().parent.parent / "server.py"
+from server_source import SERVER_PY
 NAMES = ("HF_TOKEN", "ADMIN_SECRET")
 
 
@@ -66,7 +66,7 @@ class SecretsFromEnvTest(unittest.TestCase):
         self.assertEqual(got["ADMIN_SECRET"], "admin-in-file")
 
     def test_compose_passes_both_variables(self):
-        compose = (SERVER_PY.parent / "docker-compose.yml").read_text(encoding="utf-8")
+        compose = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text(encoding="utf-8")
         self.assertIn("CROWDGPT_ADMIN_SECRET:", compose)
         self.assertIn("HF_TOKEN:", compose)
 
