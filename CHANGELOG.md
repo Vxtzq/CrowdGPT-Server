@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.22 - 2026-12-24
+
+### Fixed
+- The Docker build context now leaves out the server's state and secret files, such as `users.json`, the public log salt and its event logs, the leaderboard and dataset chunks, so `docker build` from a used working copy can't copy them into the image (#154).
+
 ## 3.21 - 2026-12-24
 
 ### Changed
