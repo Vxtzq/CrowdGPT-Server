@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.22"
+SERVER_VERSION = "3.23"
 
 import numpy as np
 import torch
