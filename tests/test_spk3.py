@@ -12,8 +12,8 @@ try:
     import torch
 except ImportError as missing:
     raise unittest.SkipTest(str(missing))
-import krum_stream as K
-import spk3
+from crowdgpt_server import krum_stream as K
+from crowdgpt_server import spk3
 
 
 class TestProtectedControls(unittest.TestCase):

@@ -1,16 +1,11 @@
 """Field-name filtering regressions for public_log.PublicLog.event."""
 from __future__ import annotations
 
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from public_log import PublicLog, _is_bad_key, _scrub
+from crowdgpt_server.public_log import PublicLog, _is_bad_key, _scrub
 
 
 class PublicLogKeyFilterTest(unittest.TestCase):
@@ -146,7 +141,7 @@ class PublicLogKeyFilterTest(unittest.TestCase):
                 seen_tmps.append(Path(src).name)
                 return real_replace(src, dst)
 
-            with mock.patch("public_log.os.replace", side_effect=_spy_replace):
+            with mock.patch("crowdgpt_server.public_log.os.replace", side_effect=_spy_replace):
                 if os.name != "nt":
                     errors = []
                     barrier = threading.Barrier(8)

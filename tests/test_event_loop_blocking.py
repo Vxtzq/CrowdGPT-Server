@@ -7,7 +7,7 @@ import threading
 import unittest
 from pathlib import Path
 
-SERVER = Path(__file__).resolve().parents[1] / "server.py"
+from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 THREAD_LOCKS = {"pool_lock", "uploads_lock", "users_lock", "shard_lock", "stats_lock"}
 # submit_chunk only updates byte counters under uploads_lock, and no holder of that lock does large IO.

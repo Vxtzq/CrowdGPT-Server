@@ -17,6 +17,8 @@ import ipaddress, json, os, re, secrets, threading, time, hashlib, collections
 from datetime import datetime, timezone
 from pathlib import Path
 
+from crowdgpt_server.paths import home
+
 _IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?\b")
 _IPV6 = re.compile(
     r"(?:(?<![0-9A-Za-z:_])|(?<![0-9A-Fa-f:]:)(?<=:))"
@@ -274,4 +276,4 @@ class PublicLog:
         return ops
 
 
-PUB = PublicLog(Path(__file__).resolve().parent)
+PUB = PublicLog(home())   # the server's state directory (crowdgpt_server.paths, server.BASE_DIR)

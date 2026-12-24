@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crowdgpt-server"
+description = "CrowdGPT coordinator: matchmaking, verification, aggregation and publishing"
+readme = "README.md"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dynamic = ["version", "dependencies"]
+
+[project.scripts]
+crowdgpt-server = "crowdgpt_server.server:main"
+
+[project.optional-dependencies]
+test = ["pytest", "httpx"]
+
+[tool.setuptools.dynamic]
+# requirements.txt stays the one list of runtime dependencies (Docker, pip-audit and Renovate read it).
+dependencies = { file = ["requirements.txt"] }
+# Read statically from the source; building the package never imports the server.
+version = { attr = "crowdgpt_server.server.SERVER_VERSION" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+crowdgpt_server = ["password_recovery.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

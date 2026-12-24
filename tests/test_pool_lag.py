@@ -13,7 +13,7 @@ import time
 import unittest
 from pathlib import Path
 
-SERVER = Path(__file__).resolve().parents[1] / "server.py"
+from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 HELPERS = ("_record_update_dt", "_pool_lag", "_note_pool_lags", "_pool_lag_summary")
 CONSTANTS = ("POOL_LAG_WINDOW", "_POOL_LAG")

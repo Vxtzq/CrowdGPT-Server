@@ -5,7 +5,7 @@ import unittest
 
 try:  # the CI job is standard-library only
     import torch  # noqa: F401
-    import server
+    from crowdgpt_server import server
 except ImportError as _missing:  # pragma: no cover
     raise unittest.SkipTest(f"needs torch and server: {_missing}")
 

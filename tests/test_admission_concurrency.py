@@ -8,12 +8,8 @@ import time
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from orchestrator.admission import AdmissionService
-from orchestrator.state import StateStore
+from crowdgpt_server.orchestrator.admission import AdmissionService
+from crowdgpt_server.orchestrator.state import StateStore
 
 
 class AdmissionConsumeConcurrencyTest(unittest.TestCase):

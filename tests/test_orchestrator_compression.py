@@ -5,7 +5,7 @@ import zlib
 import numpy as np
 import pytest
 
-from orchestrator.compression import (
+from crowdgpt_server.orchestrator.compression import (
     BLOCK,
     FRAME_MAGIC,
     MAGIC,

@@ -8,9 +8,7 @@ this feature exists for.
 import sys
 import unittest
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from anchor_step import MAX_EVERY, anchor_state, resolve_every, should_anchor  # noqa: E402
+from crowdgpt_server.anchor_step import MAX_EVERY, anchor_state, resolve_every, should_anchor  # noqa: E402
 
 
 class ResolveEveryTest(unittest.TestCase):

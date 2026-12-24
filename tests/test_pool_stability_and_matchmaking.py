@@ -11,9 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, Optional
 
-import pool_policy as POOL_POLICY
-
-SERVER = Path(__file__).resolve().parents[1] / "server.py"
+from crowdgpt_server import pool_policy as POOL_POLICY
+from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
 

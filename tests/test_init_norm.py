@@ -12,8 +12,7 @@ import unittest
 
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import server  # noqa: E402
+from crowdgpt_server import server  # noqa: E402
 
 
 class FlatNormTest(unittest.TestCase):

@@ -12,9 +12,7 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from solo_check import (  # noqa: E402
+from crowdgpt_server.solo_check import (  # noqa: E402
     check_round_modules,
     check_round_paradigms,
     DEFAULT_FLOOR,
@@ -163,7 +161,7 @@ def test_summarise_counts_and_reports_the_worst_regression():
 
 from types import SimpleNamespace
 
-from solo_check import select_by_objective
+from crowdgpt_server.solo_check import select_by_objective
 
 
 def _stub_open(sizes):
@@ -315,7 +313,7 @@ def test_empty_declarations_are_ignored():
 
 
 # --- paired margin: the bf16 false-positive fix -------------------------------
-from solo_check import (  # noqa: E402
+from crowdgpt_server.solo_check import (  # noqa: E402
     bf16_band_from_replay,
     judge_paired,
     paired_margin,

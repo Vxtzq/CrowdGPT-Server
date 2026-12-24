@@ -87,6 +87,7 @@ class TestEvalService(unittest.TestCase):
             state_ckpt.write_bytes(b"state")
             env = {
                 "CROWDGPT_EVAL_CHECKPOINT_ROOT": "",
+                "CROWDGPT_HOME": "",
                 "CROWDGPT_DATA_ROOT": str(data_root),
                 "CROWDGPT_STATE_DIR": str(state_dir),
             }
@@ -109,6 +110,49 @@ class TestEvalService(unittest.TestCase):
                         with self.assertRaises(self.mod.HTTPException) as ctx:
                             self.mod._resolve_checkpoint_path(str(secret))
                         self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_default_checkpoint_uses_crowdgpt_home_or_cwd(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            v17_ckpt = home / "runs" / "v1.7" / "checkpoints" / "model_latest.bin"
+            v17_ckpt.parent.mkdir(parents=True)
+            v17_ckpt.write_bytes(b"v17")
+            secret = home / "users.json"
+            secret.write_bytes(b"{}")
+
+            env = {
+                "CROWDGPT_EVAL_CHECKPOINT_ROOT": "",
+                "CROWDGPT_HOME": str(home),
+                "CROWDGPT_DATA_ROOT": "",
+                "CROWDGPT_STATE_DIR": "",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                self.assertEqual(
+                    os.path.normcase(self.mod._resolve_checkpoint_path(None)),
+                    os.path.normcase(os.path.realpath(str(home / "checkpoints" / "model_latest.bin"))),
+                )
+                self.assertEqual(
+                    os.path.normcase(self.mod._resolve_checkpoint_path(str(v17_ckpt))),
+                    os.path.normcase(os.path.realpath(str(v17_ckpt))),
+                )
+                with self.assertRaises(self.mod.HTTPException) as ctx:
+                    self.mod._resolve_checkpoint_path(str(secret))
+                self.assertEqual(ctx.exception.status_code, 400)
+
+            cwd_dir = Path(td) / "work"
+            cwd_dir.mkdir()
+            env_cwd = {
+                "CROWDGPT_EVAL_CHECKPOINT_ROOT": "",
+                "CROWDGPT_HOME": "",
+                "CROWDGPT_DATA_ROOT": "",
+                "CROWDGPT_STATE_DIR": "",
+            }
+            with mock.patch.dict(os.environ, env_cwd, clear=False), \
+                 mock.patch.object(self.mod.Path, "cwd", return_value=cwd_dir):
+                self.assertEqual(
+                    os.path.normcase(self.mod._resolve_checkpoint_path(None)),
+                    os.path.normcase(os.path.realpath(str(cwd_dir / "checkpoints" / "model_latest.bin"))),
+                )
 
     def test_work_tmp_inside_repo_runs_dir_is_not_an_allowed_root(self):
         with tempfile.TemporaryDirectory() as td:

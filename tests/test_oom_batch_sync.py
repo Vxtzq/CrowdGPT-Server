@@ -16,11 +16,10 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:  # the repo's CI job is stdlib-only; skip there instead of erroring on import
     import torch  # noqa: F401
-    import server  # noqa: F401
+    from crowdgpt_server import server  # noqa: F401
 except Exception as exc:  # pragma: no cover - environment dependent
     raise unittest.SkipTest(f"needs server dependencies: {exc}")
 

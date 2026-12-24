@@ -13,10 +13,9 @@ from pathlib import Path
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
-import outer_step  # noqa: E402
+from crowdgpt_server import outer_step  # noqa: E402
+from server_source import SERVER_PY
 
 
 class OuterStepMomentumRegressionTests(unittest.TestCase):
@@ -110,7 +109,7 @@ class ServerSourceContractTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.server_src = (REPO_ROOT / "server.py").read_text(encoding="utf-8")
+        cls.server_src = SERVER_PY.read_text(encoding="utf-8")
         cls.eval_src = (REPO_ROOT / "tools" / "eval_local.py").read_text(encoding="utf-8")
 
     def test_server_py_parses_cleanly(self):

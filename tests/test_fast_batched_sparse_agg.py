@@ -18,14 +18,12 @@ from typing import Optional
 import numpy as np
 import torch
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
-import krum_stream as K
-import outer_step
+from crowdgpt_server import krum_stream as K
+from crowdgpt_server import outer_step
 
-_SERVER_SRC = (ROOT / "server.py").read_text(encoding="utf-8")
+from server_source import SERVER_PY
+_SERVER_SRC = SERVER_PY.read_text(encoding="utf-8")
 _SERVER_TREE = ast.parse(_SERVER_SRC)
 
 
@@ -43,7 +41,7 @@ def _load_banded_helper():
     fn = next(n for n in _SERVER_TREE.body if isinstance(n, ast.FunctionDef) and n.name == "_apply_base_deltas_banded")
     mod = ast.Module(body=[fn], type_ignores=[])
     ast.fix_missing_locations(mod)
-    exec(compile(mod, str(ROOT / "server.py"), "exec"), ns)
+    exec(compile(mod, str(SERVER_PY), "exec"), ns)
     return ns
 
 
@@ -306,7 +304,7 @@ class BandedAggregationParityTests(unittest.TestCase):
         body = [n for n in _SERVER_TREE.body if isinstance(n, ast.FunctionDef) and n.name in want]
         mod = ast.Module(body=body, type_ignores=[])
         ast.fix_missing_locations(mod)
-        exec(compile(mod, str(ROOT / "server.py"), "exec"), ns)
+        exec(compile(mod, str(SERVER_PY), "exec"), ns)
 
         dim, nb, row_lim, lr = 4, 20, 1.5, 0.7
         # Unsorted indices (magnitude order like client.py), over-norm clip, NaN row, out-of-bounds idx

@@ -49,13 +49,26 @@ def _run_checkpoint_roots(runs_dir: Path) -> list[str]:
     return found
 
 
+def _default_home() -> Path:
+    value = (os.getenv("CROWDGPT_HOME", "") or "").strip()
+    return Path(value).expanduser() if value else Path.cwd()
+
+
 def _allowed_checkpoint_roots() -> tuple[str, ...]:
     """Return canonical directory prefixes allowed for ``checkpoint`` paths."""
     override = (os.getenv("CROWDGPT_EVAL_CHECKPOINT_ROOT", "") or "").strip()
     if override:
         raw_roots = [part.strip() for part in override.split(os.pathsep) if part.strip()]
     else:
-        raw_roots = [str(ROOT / "checkpoints"), *_run_checkpoint_roots(ROOT / "runs")]
+        home = _default_home()
+        raw_roots = [
+            str(home / "checkpoints"),
+            *_run_checkpoint_roots(home / "runs"),
+            str(Path.cwd() / "checkpoints"),
+            *_run_checkpoint_roots(Path.cwd() / "runs"),
+            str(ROOT / "checkpoints"),
+            *_run_checkpoint_roots(ROOT / "runs"),
+        ]
         state_dir = (os.getenv("CROWDGPT_STATE_DIR", "") or "").strip()
         if state_dir:
             raw_roots.append(str(Path(state_dir) / "checkpoints"))
@@ -78,7 +91,11 @@ def _resolve_checkpoint_path(raw: object) -> str:
     if not roots:
         raise HTTPException(503, {"reason": "eval_checkpoint_root_not_configured"})
     if raw is None or raw == "":
-        default_dir = roots[0] if (os.getenv("CROWDGPT_EVAL_CHECKPOINT_ROOT", "") or "").strip() else str(ROOT / "checkpoints")
+        default_dir = (
+            roots[0]
+            if (os.getenv("CROWDGPT_EVAL_CHECKPOINT_ROOT", "") or "").strip()
+            else str(_default_home() / "checkpoints")
+        )
         raw_str = os.path.join(default_dir, "model_latest.bin")
     else:
         if not isinstance(raw, str) or not raw.strip() or len(raw) > MAX_CHECKPOINT_CHARS or "\x00" in raw:
