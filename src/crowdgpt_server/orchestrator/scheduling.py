@@ -143,15 +143,20 @@ class SchedulingService:
             conn.execute("UPDATE pools SET weight_step=?, pinned_hf=?, updated_at=? WHERE pool_id=?",
                          (int(weight_step), json.dumps(pinned_hf) if pinned_hf else None, time.time(), pool_id))
 
-    def set_pool_status(self, pool_id: str, status: str, *, power: Optional[bool] = None) -> None:
+    def set_pool_status(self, pool_id: str, status: str, *, power: Optional[bool] = None,
+                        adaptive_solo: Optional[bool] = None) -> None:
+        sets = ["status=?", "last_activity=?", "updated_at=?"]
+        now = time.time()
+        params: list = [status, now, now]
+        if power is not None:
+            sets.append("power=?")
+            params.append(1 if power else 0)
+        if adaptive_solo is not None:
+            sets.append("adaptive_solo=?")
+            params.append(1 if adaptive_solo else 0)
+        params.append(pool_id)
         with self.store.transaction() as conn:
-            if power is None:
-                conn.execute("UPDATE pools SET status=?, last_activity=?, updated_at=? WHERE pool_id=?",
-                             (status, time.time(), time.time(), pool_id))
-            else:
-                conn.execute("UPDATE pools SET status=?, power=?, last_activity=?, updated_at=? "
-                             "WHERE pool_id=?",
-                             (status, 1 if power else 0, time.time(), time.time(), pool_id))
+            conn.execute(f"UPDATE pools SET {', '.join(sets)} WHERE pool_id=?", tuple(params))
 
     def remove_pool(self, pool_id: str) -> None:
         with self.store.transaction() as conn:
@@ -252,6 +257,7 @@ class SchedulingService:
             target_deltanet_kernel=row["target_deltanet_kernel"],
             base_step=row["base_step"], weight_step=row["weight_step"],
             power=bool(row["power"]),
+            adaptive_solo=bool(row["adaptive_solo"]) if "adaptive_solo" in row.keys() else False,
             deltas={s["client_key"]: s["delta_path"] for s in submissions},
         )
 

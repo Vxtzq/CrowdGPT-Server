@@ -101,6 +101,7 @@ The open round, its training pools and the pools waiting to be applied are kept 
 | `src/crowdgpt_server/server.py` | The coordinator: HTTP API, matchmaking, verification, aggregation and publishing |
 | `src/crowdgpt_server/orchestrator/` | Persistent state, admission, scheduling and audit records |
 | `src/crowdgpt_server/pool_policy.py` | Pool size and matchmaking policy |
+| `src/crowdgpt_server/adaptive_replication.py` | BOINC-style adaptive pairing rates and CPU statistical guardrails for solo pools |
 | `src/crowdgpt_server/solo_check.py` | Acceptance of a submission by its effect on the loss |
 | `src/crowdgpt_server/krum_stream.py`, `spk3.py` | Streaming delta aggregation, SPK3 control deltas and Krum (reference implementation; a deployment can replace it) |
 | `src/crowdgpt_server/outer_step.py`, `anchor_step.py`, `anchor_runtime.py` | Outer optimizer step and the optional server-side anchor step |

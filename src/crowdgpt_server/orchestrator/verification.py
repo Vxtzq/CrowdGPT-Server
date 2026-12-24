@@ -44,6 +44,19 @@ class VerificationService:
         return [_verification(r) for r in self.store.query(
             "SELECT * FROM verifications ORDER BY created_at")]
 
+    def verified_count_for_user(self, user_uuid: str) -> int:
+        """Count paired cross-check passes recorded for ``user_uuid``."""
+        if not user_uuid:
+            return 0
+        row = self.store.query_one(
+            "SELECT COUNT(*) AS n FROM verifications v "
+            "JOIN submissions s ON s.submission_id = v.submission_id "
+            "WHERE v.verdict = 'accepted' AND v.reason = 'cross_check_passed' "
+            "AND s.user_uuid = ?",
+            (str(user_uuid),),
+        )
+        return int(row["n"]) if row else 0
+
 
 def _verification(row) -> VerificationView:
     try:
