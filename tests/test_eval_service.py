@@ -78,16 +78,58 @@ class TestEvalService(unittest.TestCase):
     def test_default_roots_include_data_root_and_state_dir(self):
         with tempfile.TemporaryDirectory() as td:
             data_root = Path(td) / "data"
+            state_dir = Path(td) / "state"
             v17_ckpt = data_root / "runs" / "v1.7" / "checkpoints" / "model_latest.bin"
             v17_ckpt.parent.mkdir(parents=True)
             v17_ckpt.write_bytes(b"v17")
-            env = {"CROWDGPT_EVAL_CHECKPOINT_ROOT": "", "CROWDGPT_DATA_ROOT": str(data_root)}
+            state_ckpt = state_dir / "checkpoints" / "model_latest.bin"
+            state_ckpt.parent.mkdir(parents=True)
+            state_ckpt.write_bytes(b"state")
+            env = {
+                "CROWDGPT_EVAL_CHECKPOINT_ROOT": "",
+                "CROWDGPT_DATA_ROOT": str(data_root),
+                "CROWDGPT_STATE_DIR": str(state_dir),
+            }
             with mock.patch.dict(os.environ, env, clear=False):
                 resolved = self.mod._resolve_checkpoint_path(str(v17_ckpt))
                 self.assertEqual(os.path.normcase(resolved), os.path.normcase(os.path.realpath(str(v17_ckpt))))
-                # Non-checkpoint files at the bare data_root are rejected.
-                secret = data_root / "orchestrator_node_key.pem"
-                secret.write_bytes(b"pem")
+                resolved_state = self.mod._resolve_checkpoint_path(str(state_ckpt))
+                self.assertEqual(os.path.normcase(resolved_state), os.path.normcase(os.path.realpath(str(state_ckpt))))
+                # Non-checkpoint files at data_root, state_dir, or run subdirs (e.g. work_tmp, salt) are rejected.
+                disallowed = [
+                    data_root / "orchestrator_node_key.pem",
+                    data_root / "runs" / "v1.7" / "public_log_salt.txt",
+                    data_root / "runs" / "v1.7" / "work_tmp" / "tmp_payload.bin",
+                    state_dir / "public_log_salt.txt",
+                ]
+                for secret in disallowed:
+                    secret.parent.mkdir(parents=True, exist_ok=True)
+                    secret.write_bytes(b"secret")
+                    with self.subTest(secret=str(secret)):
+                        with self.assertRaises(self.mod.HTTPException) as ctx:
+                            self.mod._resolve_checkpoint_path(str(secret))
+                        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_work_tmp_inside_repo_runs_dir_is_not_an_allowed_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td) / "repo"
+            work_tmp = fake_root / "runs" / "v1.7" / "work_tmp"
+            work_tmp.mkdir(parents=True)
+            v17_ckpt = fake_root / "runs" / "v1.7" / "checkpoints" / "model_latest.bin"
+            v17_ckpt.parent.mkdir(parents=True)
+            v17_ckpt.write_bytes(b"v17")
+            secret = work_tmp / "tmp_run" / "orchestrator_node_key.pem"
+            secret.parent.mkdir(parents=True)
+            secret.write_bytes(b"pem")
+            env = {
+                "CROWDGPT_EVAL_CHECKPOINT_ROOT": "",
+                "CROWDGPT_DATA_ROOT": "",
+                "CROWDGPT_STATE_DIR": "",
+            }
+            with mock.patch.object(self.mod, "ROOT", fake_root), \
+                 mock.patch.dict(os.environ, env, clear=False):
+                resolved = self.mod._resolve_checkpoint_path(str(v17_ckpt))
+                self.assertEqual(os.path.normcase(resolved), os.path.normcase(os.path.realpath(str(v17_ckpt))))
                 with self.assertRaises(self.mod.HTTPException) as ctx:
                     self.mod._resolve_checkpoint_path(str(secret))
                 self.assertEqual(ctx.exception.status_code, 400)

@@ -26,20 +26,44 @@ MAX_CHECKPOINT_CHARS = 4096
 MAX_EVAL_WINDOWS = 1024
 
 
+def _run_checkpoint_roots(runs_dir: Path) -> list[str]:
+    """Return canonical ``<runs_dir>/<run>/checkpoints`` dirs inside ``runs_dir``."""
+    if not runs_dir.is_dir() or runs_dir.is_symlink():
+        return []
+    runs_real = os.path.normpath(os.path.normcase(os.path.realpath(str(runs_dir))))
+    runs_prefix = runs_real if runs_real.endswith(os.sep) else runs_real + os.sep
+    found: list[str] = []
+    try:
+        entries = sorted(runs_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for run_dir in entries:
+        if run_dir.is_symlink() or not run_dir.is_dir():
+            continue
+        ckpt_dir = run_dir / "checkpoints"
+        if ckpt_dir.is_symlink():
+            continue
+        resolved = os.path.normpath(os.path.normcase(os.path.realpath(str(ckpt_dir))))
+        if resolved.startswith(runs_prefix):
+            found.append(resolved)
+    return found
+
+
 def _allowed_checkpoint_roots() -> tuple[str, ...]:
     """Return canonical directory prefixes allowed for ``checkpoint`` paths."""
     override = (os.getenv("CROWDGPT_EVAL_CHECKPOINT_ROOT", "") or "").strip()
     if override:
         raw_roots = [part.strip() for part in override.split(os.pathsep) if part.strip()]
     else:
-        raw_roots = [str(ROOT / "checkpoints"), str(ROOT / "runs")]
+        raw_roots = [str(ROOT / "checkpoints"), *_run_checkpoint_roots(ROOT / "runs")]
         state_dir = (os.getenv("CROWDGPT_STATE_DIR", "") or "").strip()
         if state_dir:
             raw_roots.append(str(Path(state_dir) / "checkpoints"))
         data_root = (os.getenv("CROWDGPT_DATA_ROOT", "") or "").strip()
         if data_root:
-            raw_roots.append(str(Path(data_root) / "checkpoints"))
-            raw_roots.append(str(Path(data_root) / "runs"))
+            data_path = Path(data_root)
+            raw_roots.append(str(data_path / "checkpoints"))
+            raw_roots.extend(_run_checkpoint_roots(data_path / "runs"))
     roots: list[str] = []
     for entry in raw_roots:
         resolved = os.path.normpath(os.path.normcase(os.path.realpath(entry)))
