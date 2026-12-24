@@ -17,14 +17,10 @@ from pathlib import Path
 
 import numpy as np
 
-SERVER_DIR = Path(__file__).resolve().parents[1]
-SERVER_PY = SERVER_DIR / "server.py"
+from crowdgpt_server.orchestrator import Orchestrator
+from server_source import SERVER_PY
+
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"), filename=str(SERVER_PY))
-
-if str(SERVER_DIR) not in sys.path:
-    sys.path.insert(0, str(SERVER_DIR))
-
-from orchestrator import Orchestrator  # noqa: E402
 
 
 def _load(names, ns):

@@ -22,7 +22,6 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 NG = ROOT.parent / "Crowdgpt-ng"
 sys.path.insert(0, str(NG))
-sys.path.insert(0, str(ROOT))
 
 from crowdgpt_ng.eval import evaluate, load_manifest  # noqa: E402
 
@@ -77,7 +76,7 @@ def main() -> int:
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--root", default=None)
     parser.add_argument("--mode", choices=("uniform", "checkpoint"), default="uniform")
-    parser.add_argument("--checkpoint", default=str(ROOT / "checkpoints" / "model_latest.bin"))
+    parser.add_argument("--checkpoint", default=str(Path.cwd() / "checkpoints" / "model_latest.bin"))   # run from the server's working directory
     parser.add_argument("--engram", default=None,
                         help="Path to engram fp32 checkpoint (defaults to sibling engram_*.bin)")
     parser.add_argument("--no-engram", action="store_true",

@@ -9,8 +9,8 @@ from unittest.mock import patch
 import pytest
 import torch
 
-import server
-import token_wsd as wsd
+from crowdgpt_server import server
+from crowdgpt_server import token_wsd as wsd
 
 
 B = 1_000_000_000

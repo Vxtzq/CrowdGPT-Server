@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-SERVER = Path(__file__).resolve().parents[1] / "server.py"
+from server_source import SERVER_PY as SERVER
 TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
 
 
@@ -220,8 +220,8 @@ class BanFreesPoolSeatTest(unittest.TestCase):
 
 class PoolRemovalPersistenceTest(unittest.TestCase):
     def _make_orch(self):
-        from orchestrator.scheduling import SchedulingService
-        from orchestrator.state import StateStore
+        from crowdgpt_server.orchestrator.scheduling import SchedulingService
+        from crowdgpt_server.orchestrator.state import StateStore
 
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)

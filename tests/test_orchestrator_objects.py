@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.objects import LocalObjectStore
+from crowdgpt_server.orchestrator.objects import LocalObjectStore
 
 
 def store(tmp_path):

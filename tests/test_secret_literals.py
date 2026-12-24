@@ -12,18 +12,19 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+SERVER_REL = "src/crowdgpt_server/server.py"
 NAMES = ("HF_TOKEN", "ADMIN_SECRET", "CROWDGPT_SMTP_PASSWORD")
 
 
 def committed_source():
     """server.py as git would commit it, or the file on disk outside a git checkout."""
     try:
-        out = subprocess.run(["git", "show", ":server.py"], cwd=ROOT, capture_output=True, timeout=30)
+        out = subprocess.run(["git", "show", f":{SERVER_REL}"], cwd=ROOT, capture_output=True, timeout=30)
         if out.returncode == 0:
             return out.stdout.decode("utf-8")
     except (OSError, subprocess.SubprocessError):
         pass
-    return (ROOT / "server.py").read_text(encoding="utf-8")
+    return (ROOT / SERVER_REL).read_text(encoding="utf-8")
 
 
 def literal_values(source):

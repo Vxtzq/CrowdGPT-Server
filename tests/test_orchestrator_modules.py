@@ -8,20 +8,16 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from orchestrator import Orchestrator, StateStore
+from crowdgpt_server.orchestrator import Orchestrator, StateStore
 
 
 def test_services_import_without_http():
     code = (
-        "import sys; import orchestrator; "
+        "import sys; import crowdgpt_server.orchestrator as orchestrator; "
         "assert 'fastapi' not in sys.modules, 'orchestrator must not import fastapi'; "
         "print(orchestrator.SCHEMA_VERSION)"
     )
-    out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "1"
 
@@ -182,13 +178,13 @@ def test_two_connections_see_one_state(tmp_path):
 
 
 def test_all_exports_resolve():
-    import orchestrator
-    from orchestrator.leaderboard import LeaderboardService
+    from crowdgpt_server import orchestrator
+    from crowdgpt_server.orchestrator.leaderboard import LeaderboardService
 
     missing = [name for name in orchestrator.__all__ if not hasattr(orchestrator, name)]
     assert missing == [], f"missing __all__ exports: {missing}"
     assert orchestrator.LeaderboardService is LeaderboardService
     ns = {}
-    exec("from orchestrator import *", ns)
+    exec("from crowdgpt_server.orchestrator import *", ns)
     for name in orchestrator.__all__:
         assert name in ns

@@ -14,10 +14,9 @@ import unittest
 from pathlib import Path
 
 PROBE = r"""
-import json, sys
+import json
 from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import server
+from crowdgpt_server import server
 print(json.dumps({
     "base": str(server.BASE_DIR.resolve()),
     "state": str(server.STATE_DIR.resolve()),
@@ -35,13 +34,12 @@ class StateRootTest(unittest.TestCase):
             import torch  # noqa: F401
         except ImportError:  # pragma: no cover
             self.skipTest("needs torch")
-        repo = Path(__file__).resolve().parents[1]
         env = {k: v for k, v in os.environ.items()
                if k not in ("CROWDGPT_STATE_DIR", "CROWDGPT_DATA_ROOT", "CROWDGPT_ORCHESTRATOR_DB",
                             "CROWDGPT_MODEL_VERSION", "CROWDGPT_HOME")}
         env["HF_HUB_OFFLINE"] = "1"
         env.update(extra_env or {})
-        out = subprocess.run([sys.executable, "-c", PROBE, str(repo)], cwd=cwd, env=env,
+        out = subprocess.run([sys.executable, "-c", PROBE], cwd=cwd, env=env,
                              capture_output=True, text=True, timeout=300)
         self.assertEqual(out.returncode, 0, out.stderr[-2000:])
         return json.loads(out.stdout.strip().splitlines()[-1])

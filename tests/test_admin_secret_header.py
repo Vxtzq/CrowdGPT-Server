@@ -22,7 +22,7 @@ import unittest
 from pathlib import Path
 from typing import Optional
 
-SERVER_PY = Path(__file__).resolve().parent.parent / "server.py"
+from server_source import SERVER_PY
 SECRET = "unit-test-admin-secret"
 
 

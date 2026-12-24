@@ -14,12 +14,10 @@ from typing import Optional
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+from crowdgpt_server.orchestrator import Orchestrator
+from server_source import SERVER_PY
 
-from orchestrator import Orchestrator  # noqa: E402
-
-TREE = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
+TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
 FUNCS = ("_round_time_left_s", "_persist_rescue", "_pool_network_tag", "_client_ip_for", "_rescue_seat_fits",
          "_take_rescue_seat", "_pool_contains_same_actor", "_user_id_from_key", "_persist_round_state", "_persist_pool_created", "_persist_pool_join", "_persist_pool_activated",
          "_persist_pool_weight_step", "_persist_pool_removed", "_persist_submission",

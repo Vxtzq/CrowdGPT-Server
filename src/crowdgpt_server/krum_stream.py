@@ -12,7 +12,7 @@ import math
 import struct
 import torch
 import numpy as np
-import spk3
+from crowdgpt_server import spk3
 
 class DeltaFile:
     def __init__(self, path, model_size):

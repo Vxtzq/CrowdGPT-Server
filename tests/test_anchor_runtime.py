@@ -9,9 +9,7 @@ import types
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-import anchor_runtime  # noqa: E402
+from crowdgpt_server import anchor_runtime
 
 try:                                   # the repo's CI job installs nothing
     import torch

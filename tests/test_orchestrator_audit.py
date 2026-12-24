@@ -1,8 +1,8 @@
-from orchestrator.audit import AuditService
-from orchestrator.publication import PublicationService
-from orchestrator.records import build_round_record, record_hash
-from orchestrator.state import StateStore
-from orchestrator.records import ZERO_ROOT
+from crowdgpt_server.orchestrator.audit import AuditService
+from crowdgpt_server.orchestrator.publication import PublicationService
+from crowdgpt_server.orchestrator.records import build_round_record, record_hash
+from crowdgpt_server.orchestrator.state import StateStore
+from crowdgpt_server.orchestrator.records import ZERO_ROOT
 
 
 def _record(r, prev):

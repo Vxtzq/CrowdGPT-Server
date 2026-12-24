@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-SERVER_PY = Path(__file__).resolve().parents[1] / "server.py"
+from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"), filename=str(SERVER_PY))
 
 

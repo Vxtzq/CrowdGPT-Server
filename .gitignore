@@ -43,3 +43,5 @@ public_log.json
 loss_history.json
 server.log*
 hf_status_*/
+*.egg-info/
+build/

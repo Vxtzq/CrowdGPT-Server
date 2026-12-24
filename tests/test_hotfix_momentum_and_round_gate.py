@@ -11,9 +11,9 @@ import unittest
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import pool_policy as POOL_POLICY
+from crowdgpt_server import pool_policy as POOL_POLICY
 
-SERVER = Path(__file__).resolve().parents[1] / "server.py"
+from server_source import SERVER_PY as SERVER
 SOURCE = SERVER.read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
 

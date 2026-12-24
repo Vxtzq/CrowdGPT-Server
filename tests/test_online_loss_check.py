@@ -21,16 +21,13 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-SERVER_DIR = Path(__file__).resolve().parents[1]
-SERVER_PY = SERVER_DIR / "server.py"
-TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"), filename=str(SERVER_PY))
+from server_source import SERVER_PY
 
-if str(SERVER_DIR) not in sys.path:
-    sys.path.insert(0, str(SERVER_DIR))
+TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"), filename=str(SERVER_PY))
 
 try:
     import torch
-    import krum_stream
+    from crowdgpt_server import krum_stream
     HAS_TORCH = True
 except ImportError:
     HAS_TORCH = False
