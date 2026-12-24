@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.21 - 2026-12-24
+
+### Changed
+- The server is now an installable package in `src/crowdgpt_server`, started with the `crowdgpt-server` command. Checkpoints, accounts, logs and the rest of the state go in `CROWDGPT_HOME` when it is set, otherwise in the directory the server starts from, and no longer next to the source files. Docker needs no change. A systemd install has to follow the new upgrade steps in docs/DEPLOYMENT.md once (#108).
+
 ## 3.20 - 2026-12-23
 
 ### Changed
