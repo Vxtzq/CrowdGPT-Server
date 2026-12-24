@@ -28,6 +28,10 @@ class VerificationService:
                 (submission_id, verdict, reason, payload, now),
             )
             conn.execute(
+                "UPDATE submissions SET status=? WHERE submission_id=?",
+                (verdict, submission_id),
+            )
+            conn.execute(
                 "INSERT INTO events(ts,kind,payload) VALUES(?,?,?)",
                 (now, "verification", json.dumps({"submission": submission_id,
                                                   "verdict": verdict}, sort_keys=True)),

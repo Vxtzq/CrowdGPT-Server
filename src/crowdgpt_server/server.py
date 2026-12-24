@@ -2808,6 +2808,8 @@ _register_attempts: Dict[str, list] = {}
 _login_attempts: Dict[str, list] = {}
 _reset_requests: Dict[str, list] = {}
 _reset_attempts: Dict[str, list] = {}
+_proposal_create_attempts: Dict[str, list] = {}
+_proposal_vote_attempts: Dict[str, list] = {}
 _auth_rate_lock = threading.Lock()
 
 _reset_env = {
@@ -3357,14 +3359,23 @@ def get_client_ip(request: Request) -> str:
     nets = HARDEN["TRUSTED_PROXY_NETS"]
     if _peer_in_trusted(request):
         cf = request.headers.get("cf-connecting-ip")
-        if cf: return cf.strip()
+        if cf:
+            try:
+                return str(ipaddress.ip_address(cf.strip()))
+            except ValueError:
+                pass
         fwd = request.headers.get("x-forwarded-for")
         if fwd:
             for hop in reversed([h.strip() for h in fwd.split(",") if h.strip()]):
                 try:
-                    if not any(ipaddress.ip_address(hop) in n for n in nets): return hop
-                except Exception: continue
+                    ip = ipaddress.ip_address(hop)
+                    if not any(ip in n for n in nets): return str(ip)
+                except ValueError: continue
     return request.client.host if request.client else "unknown"
+
+
+def _safe_delta_key(client_key: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(client_key or "unknown"))
 
 # ============ v2.4: MULTI-DEVICE ============
 # A single account can run training on multiple devices. Each device sends a
@@ -7246,7 +7257,8 @@ def _cleanup_tick():
     now = time.time(); now_ms = int(now * 1000)
     # prune auth rate-limit buckets so memory stays bounded
     with _auth_rate_lock:
-        for bucket in (_register_attempts, _login_attempts, _reset_requests, _reset_attempts):
+        for bucket in (_register_attempts, _login_attempts, _reset_requests, _reset_attempts,
+                       _proposal_create_attempts, _proposal_vote_attempts):
             for k in list(bucket.keys()):
                 bucket[k] = [t for t in bucket[k] if now - t < 3600]
                 if not bucket[k]:
@@ -7980,7 +7992,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 ban_subnet(client_ip, f"delta norm {submitted_norm:.0f} > {abs_max:.0f}")
                 raise HTTPException(status_code=400, detail=f"Delta too large ({submitted_norm:.2f})")
             ts = int(time.time() * 1000)
-            safe_key = client_key.replace(":", "_").replace(".", "_")
+            safe_key = _safe_delta_key(client_key)
             final_delta_path = str(DELTA_TEMP_DIR / f"delta_{safe_key}_{ts}.bin")
             delta_metadata = {"nodeKey": client_key, "nodeIp": client_ip,
                 "ticketId": ((init_meta or {}).get("ticketId") or body.get("ticketId")),
@@ -10959,14 +10971,14 @@ def _finish_reset_mail(future):
         log.error("Password reset job failed (%s)", type(error).__name__)
 
 
-async def _read_recovery_json(request: Request):
+async def _read_json_object(request: Request, max_bytes: int = 4096):
     content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     if content_type != "application/json":
         raise HTTPException(415, "Expected application/json")
     body = bytearray()
     try:
         async for chunk in request.stream():
-            if len(body) + len(chunk) > 4096:
+            if len(body) + len(chunk) > max_bytes:
                 raise HTTPException(413, "Request body too large")
             body.extend(chunk)
     except ClientDisconnect:
@@ -10978,6 +10990,10 @@ async def _read_recovery_json(request: Request):
     if not isinstance(data, dict):
         raise HTTPException(400, "Expected a JSON object")
     return data
+
+
+async def _read_recovery_json(request: Request):
+    return await _read_json_object(request, 4096)
 
 
 @app.get(RESET_PATH, response_class=HTMLResponse)
@@ -12034,17 +12050,27 @@ def list_proposals(limit: int = 100):
 @app.post("/api/proposals")
 async def create_proposal(request: Request):
     if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
-    body = await request.json()
-    actor = (get_current_user(request) or {}).get("uuid") or get_client_key(request)
+    user = get_current_user(request)
+    if not user: raise HTTPException(401, "Invalid or expired token")
+    if not _rate_limit_auth(get_client_ip(request), _proposal_create_attempts, 5, 3600):
+        raise HTTPException(429, "Too many proposals; try again later")
+    body = await _read_json_object(request, 32768)
+    title = body.get("title")
+    text = body.get("body", "")
+    if not isinstance(title, str) or not isinstance(text, str):
+        raise HTTPException(400, {"reason": "title and body must be strings"})
     try:
-        return ORCH.proposals.create(body.get("title", ""), body.get("body", ""), actor)
+        return ORCH.proposals.create(title, text, user["uuid"])
     except ValueError as exc:
         raise HTTPException(400, {"reason": str(exc)})
 
 @app.post("/api/proposals/{proposal_id}/vote")
 def vote_proposal(proposal_id: str, request: Request):
     if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
-    actor = (get_current_user(request) or {}).get("uuid") or get_client_key(request)
+    if not _rate_limit_auth(get_client_ip(request), _proposal_vote_attempts, 120, 3600):
+        raise HTTPException(429, "Too many votes; try again later")
+    user = get_current_user(request)
+    actor = user["uuid"] if user else get_client_key(request)
     try:
         return ORCH.proposals.vote_with_ledger(proposal_id, actor)
     except KeyError:

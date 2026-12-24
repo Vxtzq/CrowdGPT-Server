@@ -2,6 +2,7 @@
 
 import ast
 import ipaddress
+import re
 import threading
 import time
 import unittest
@@ -51,10 +52,31 @@ class ClientIpTest(unittest.TestCase):
         req = _request("127.0.0.1", {"x-forwarded-for": "198.51.100.7, 127.0.0.1"})
         self.assertEqual(self.ns["get_client_ip"](req), "198.51.100.7")
 
+    def test_valid_cf_connecting_ip_is_used_and_normalised(self):
+        req = _request("127.0.0.1", {"cf-connecting-ip": " 2001:db8::1 ",
+                                     "x-forwarded-for": "198.51.100.7"})
+        self.assertEqual(self.ns["get_client_ip"](req), "2001:db8::1")
+
+    def test_invalid_cf_connecting_ip_is_ignored(self):
+        req = _request("127.0.0.1", {"cf-connecting-ip": "../../etc/passwd",
+                                     "x-forwarded-for": "198.51.100.7, 127.0.0.1"})
+        self.assertEqual(self.ns["get_client_ip"](req), "198.51.100.7")
+
     def test_no_trusted_proxy_means_socket_address(self):
         self.ns["HARDEN"]["TRUSTED_PROXY_NETS"] = []
         req = _request("203.0.113.5", {"cf-connecting-ip": "10.0.0.1"})
         self.assertEqual(self.ns["get_client_ip"](req), "203.0.113.5")
+
+
+class SafeDeltaKeyTest(unittest.TestCase):
+    def test_only_filename_safe_characters_remain(self):
+        ns = _load(("_safe_delta_key",), {"re": re})
+        safe = ns["_safe_delta_key"]("../../ip:2001:db8::1/evil")
+        self.assertRegex(safe, r"^[A-Za-z0-9_-]+$")
+        self.assertNotIn("..", safe)
+        self.assertNotIn("/", safe)
+        self.assertEqual(ns["_safe_delta_key"]("ip:1.2.3.4"), "ip_1_2_3_4")
+        self.assertEqual(ns["_safe_delta_key"]("user:u-1:dev:x_2"), "user_u-1_dev_x_2")
 
 
 class SourceChecksTest(unittest.TestCase):
