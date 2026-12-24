@@ -135,6 +135,19 @@ class ThroughputCapTest(_Base):
         fields = next(data for kind, data in self.ns["PUB"].events if kind == "pool_start")
         self.assertEqual(fields["deltaNetKernel"], "torch")
         self.assertEqual((fields["bf16Capable"], fields["flaCapable"]), (1, 1))
+        self.assertEqual(fields["bf16FlaCapable"], 1)
+
+    def test_separate_bf16_and_fla_advertisements_are_not_a_joint_capability(self):
+        def kernel(pool, ac):
+            first, second = pool["clients"]
+            self.ns["client_hardware"][first].update(autocast="bf16", deltanet_kernel="torch")
+            self.ns["client_hardware"][second].update(autocast="fp32", deltanet_kernel="fla")
+            return "torch"
+
+        self.ns["_pool_target_deltanet_kernel"] = kernel
+        self.activate((16, 2000), (16, 2000))
+        fields = next(data for kind, data in self.ns["PUB"].events if kind == "pool_start")
+        self.assertEqual((fields["bf16Capable"], fields["flaCapable"], fields["bf16FlaCapable"]), (1, 1, 0))
 
     def test_890m_pool_fits_the_training_budget(self):
         vram = _vram_steps(21.9)

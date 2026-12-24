@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.23"
+SERVER_VERSION = "3.24"
 
 import numpy as np
 import torch
@@ -2486,6 +2486,9 @@ MATCHMAKING = {
     # Total preference window from the older waiter's arrival, not an extra
     # timeout after FALLBACK_WAIT_S. Zero keeps ranking but adds no delay.
     "V17_FAST_WAIT_S": max(0, _env_int("CROWDGPT_V17_FAST_WAIT_S", 180)),
+    # Give a newly arrived BF16 or FLA peer its own short opportunity to match.
+    # This overlaps the existing wait. Either side reaching starvation ends it.
+    "V17_PEER_GRACE_S": max(0, _env_int("CROWDGPT_V17_PEER_GRACE_S", 90)),
     # When a duo is left with one useful member (the other went silent, handed its task back,
     # or is too slow for POOL_COMPLETE_S), the empty seat is offered with the SAME task to
     # another client instead of discarding the delta already delivered.  Unlike the old
@@ -4567,6 +4570,9 @@ def _activate_pool(pool: dict):
         pace.update(deltaNetKernel=pool_dn_kernel,
                     bf16Capable=sum(h.get("autocast") == "bf16" for h in members),
                     flaCapable=sum(h.get("deltanet_kernel") == "fla" for h in members))
+        # Two separate counts cannot show whether the same peer offered both.
+        pace["bf16FlaCapable"] = sum(h.get("autocast") == "bf16" and h.get("deltanet_kernel") == "fla"
+                                    for h in members)
     PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx,
               steps=target_steps, batchSize=CROSS_CHECK["TARGET_BATCH_SIZE"], seqLen=MODEL_CONFIG["maxSeqLen"],
               autocast=pool_autocast, target_lr=pool_lr, target_warmup_steps=pool_warmup,
@@ -4831,6 +4837,18 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         if (prefer_fast and fast_wait
                 and _round_time_left_s() <= ROUND_END_MARGIN_S + ROUND_END_MIN_TRAIN_S + fast_wait):
             fast_wait = 0
+        grace = min(fast_wait, MATCHMAKING.get("V17_PEER_GRACE_S", 0)) if prefer_fast else 0
+
+        def loses_fast_path(key, cost):
+            # Cost 2 loses BF16, cost 1 keeps BF16 but loses FLA.
+            hw = client_hardware.get(key) or {}
+            return hw.get("autocast") == "bf16" and (cost == 2 or hw.get("deltanet_kernel") == "fla")
+
+        # A client can poll again from either side of the match. Use the same
+        # clock for both directions, including after a solo pool was restored.
+        own_age = client_waited
+        if existing_solo is not None and grace:
+            own_age = max(own_age, now_mm - float(existing_solo.get("created_at", now_mm)))
         my_can_fp32, my_8bit = _client_opt_caps(client_key)
         for pool in pools.values():
             if pool is existing_solo: continue
@@ -4871,6 +4889,13 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                     cost = _v17_match_cost(pool, client_key)
                     if cost and max(age, client_waited) < fast_wait:
                         continue
+                    if cost and grace:
+                        peer = pool["clients"][0]
+                        peer_waited = max(age, _waited_s(peer))
+                        if (max(own_age, peer_waited) < MATCHMAKING["STARVED_ADMIT_S"]
+                                and ((own_age < grace and loses_fast_path(client_key, cost))
+                                     or (peer_waited < grace and loses_fast_path(peer, cost)))):
+                            continue
             candidates.append((pool, used_fallback, cost))
 
         best = None
@@ -4901,6 +4926,22 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 return (cost, 1 if is_fb else 0, same_cc, opt_pref, _autocast_rank(p),
                         -len(p["clients"]), float(p.get("created_at", 0.0)))
             best, best_fallback, _ = min(candidates, key=_priority)
+            # A starved Torch pool has cost zero. If another *already
+            # eligible* fallback keeps FLA, allow it to go first just once.
+            # On the next such opportunity the long-waiting pool wins again.
+            # Never change rescue, strict or overflow admission.
+            yielded = None
+            if (grace and best_fallback and len(best["clients"]) == 1
+                    and loses_fast_path(client_key, 1)
+                    and not best.get("fla_yielded")
+                    and now_mm - float(best.get("created_at", now_mm)) >= MATCHMAKING["STARVED_ADMIT_S"]
+                    and _v17_match_cost(best, client_key)):
+                alternatives = [item for item in candidates if item[1]
+                                and len(item[0]["clients"]) == 1
+                                and not _v17_match_cost(item[0], client_key)]
+                if alternatives:
+                    yielded = best
+                    best, best_fallback, _ = min(alternatives, key=_priority)
 
         if best is not None:
             if existing_solo is not None:
@@ -4953,6 +4994,8 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                         return existing_solo
                     return {"pool_id": best["pool_id"], "clients": [], "status": "forming",
                             "round": round_state["current_round"]}
+            if yielded is not None:
+                yielded["fla_yielded"] = True
             return best
 
         if existing_solo is not None:
