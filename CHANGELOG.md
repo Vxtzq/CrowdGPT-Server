@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.23 - 2026-12-24
+
+### Changed
+- docker-compose.yml caps what Docker keeps of the server's output at 5 files of 50 MB, like the server's own `server.log`. Docker kept all of it before, so a long-running container could fill the disk. It takes effect when the container is next recreated, as on any upgrade.
+
 ## 3.22 - 2026-12-24
 
 ### Fixed
