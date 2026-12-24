@@ -11,6 +11,7 @@ retried request cannot silently reuse a stale loss.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import subprocess
@@ -21,6 +22,65 @@ from fastapi import FastAPI, HTTPException
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = FastAPI(title="CrowdGPT eval sidecar")
+MAX_CHECKPOINT_CHARS = 4096
+MAX_EVAL_WINDOWS = 1024
+
+
+def _allowed_checkpoint_roots() -> tuple[str, ...]:
+    """Return canonical directory prefixes allowed for ``checkpoint`` paths."""
+    override = (os.getenv("CROWDGPT_EVAL_CHECKPOINT_ROOT", "") or "").strip()
+    if override:
+        raw_roots = [part.strip() for part in override.split(os.pathsep) if part.strip()]
+    else:
+        raw_roots = [str(ROOT / "checkpoints"), str(ROOT / "runs")]
+        state_dir = (os.getenv("CROWDGPT_STATE_DIR", "") or "").strip()
+        if state_dir:
+            raw_roots.append(str(Path(state_dir) / "checkpoints"))
+        data_root = (os.getenv("CROWDGPT_DATA_ROOT", "") or "").strip()
+        if data_root:
+            raw_roots.append(str(Path(data_root) / "checkpoints"))
+            raw_roots.append(str(Path(data_root) / "runs"))
+    roots: list[str] = []
+    for entry in raw_roots:
+        resolved = os.path.normpath(os.path.normcase(os.path.realpath(entry)))
+        if resolved not in roots:
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _resolve_checkpoint_path(raw: object) -> str:
+    """Validate and canonicalize ``checkpoint`` inside an allowed checkpoint root."""
+    roots = _allowed_checkpoint_roots()
+    if not roots:
+        raise HTTPException(503, {"reason": "eval_checkpoint_root_not_configured"})
+    if raw is None or raw == "":
+        default_dir = roots[0] if (os.getenv("CROWDGPT_EVAL_CHECKPOINT_ROOT", "") or "").strip() else str(ROOT / "checkpoints")
+        raw_str = os.path.join(default_dir, "model_latest.bin")
+    else:
+        if not isinstance(raw, str) or not raw.strip() or len(raw) > MAX_CHECKPOINT_CHARS or "\x00" in raw:
+            raise HTTPException(400, {"reason": "invalid_checkpoint"})
+        raw_str = raw
+    candidate = os.path.normpath(os.path.normcase(os.path.realpath(raw_str)))
+    for root_dir in roots:
+        root_norm = os.path.normpath(os.path.normcase(root_dir))
+        root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+        if candidate.startswith(root_prefix):
+            return candidate
+    raise HTTPException(400, {"reason": "checkpoint_outside_allowed_root"})
+
+
+def _parse_windows(raw: object) -> int:
+    if raw is None:
+        return 16
+    if isinstance(raw, bool) or isinstance(raw, float):
+        raise HTTPException(400, {"reason": "invalid_windows"})
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(400, {"reason": "invalid_windows"})
+    if not 1 <= value <= MAX_EVAL_WINDOWS:
+        raise HTTPException(400, {"reason": "invalid_windows"})
+    return value
 
 
 @APP.get("/health")
@@ -33,14 +93,20 @@ async def evaluate_round(body: dict):
     manifest = os.getenv("CROWDGPT_EVAL_MANIFEST", "")
     if not manifest:
         raise HTTPException(503, {"reason": "eval_manifest_not_configured"})
-    checkpoint = body.get("checkpoint") or str(ROOT / "checkpoints" / "model_latest.bin")
+    checkpoint = _resolve_checkpoint_path(body.get("checkpoint"))
+    windows = _parse_windows(body.get("windows", 16))
     root = os.getenv("CROWDGPT_EVAL_ROOT") or str(Path(manifest).parent)
     cmd = [sys.executable, str(ROOT / "tools" / "eval_local.py"),
            "--manifest", manifest, "--root", root, "--checkpoint", checkpoint,
            "--mode", os.getenv("CROWDGPT_EVAL_MODE", "checkpoint"),
-           "--windows", str(int(body.get("windows", 16))),
+           "--windows", str(windows),
            "--device", os.getenv("CROWDGPT_EVAL_DEVICE", "cpu")]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    try:
+        proc = await asyncio.to_thread(
+            subprocess.run, cmd, capture_output=True, text=True, timeout=1800,
+        )
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, {"reason": "eval_timed_out"})
     if proc.returncode != 0:
         raise HTTPException(500, {"reason": "eval_failed", "stderr": proc.stderr[-500:]})
     try:
