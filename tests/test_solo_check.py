@@ -419,3 +419,46 @@ def test_paradigm_check_still_flags_a_mixed_round():
     ])
     assert out["problems"] and "disagree" in out["problems"][0]
     assert out["verified"] is False
+
+
+def test_judge_rejects_non_finite_base_loss_or_margin():
+    for bad in (math.nan, math.inf, -math.inf):
+        accepted, reg = judge(bad, 5.0, 0.01)
+        assert accepted is False and reg == math.inf
+        accepted, reg = judge(5.0, 5.0, bad)
+        assert accepted is False and reg == math.inf
+
+
+def test_select_by_objective_scalar_fallback_with_base_windows_evaluates_once_without_type_error():
+    calls = []
+
+    def eval_scalar(path):
+        calls.append(path)
+        return 4.95 if path == "good" else 5.50
+
+    kept, _, rejected, unreadable, verdicts = select_by_objective(
+        ["good", "bad"], open_delta=_stub_open({"good": 100, "bad": 100}), model_size=8,
+        evaluate=eval_scalar, base_windows=[5.0, 5.2, 4.8, 5.0])
+    assert calls == ["good", "bad"]
+    assert kept == ["good"]
+    assert rejected == ["bad"]
+    assert unreadable == []
+    assert verdicts[0].reason == "accepted"
+    assert verdicts[1].reason == "held_out_regression"
+
+
+def test_select_by_objective_catches_scalar_evaluator_exception_and_empty_windows():
+    def boom(_path):
+        raise RuntimeError("boom")
+
+    kept, _, rejected, _, verdicts = select_by_objective(
+        ["a"], open_delta=_stub_open({"a": 10}), model_size=8,
+        evaluate=boom, base_loss=5.0, margin=0.01)
+    assert kept == [] and rejected == ["a"]
+    assert verdicts[0].reason == "replay_failed"
+
+    kept2, _, rejected2, _, verdicts2 = select_by_objective(
+        ["a"], open_delta=_stub_open({"a": 10}), model_size=8,
+        evaluate=lambda _p: 5.0, base_windows=[])
+    assert kept2 == ["a"] and rejected2 == []
+    assert verdicts2[0].reason == "accepted_without_replay_evaluator"
