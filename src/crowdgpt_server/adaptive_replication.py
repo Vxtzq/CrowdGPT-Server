@@ -3,8 +3,9 @@
 Every volunteer starts at 100% paired cross-checking. Once an authenticated
 account builds a clean streak of verified paired passes (seeded on upgrade from
 its already-verified ``contributions`` when ``byzantine_flags == 0``), its
-pairing probability decays smoothly toward a secret spot-check floor
-(default 10%):
+pairing probability decays smoothly toward a tunable spot-check floor
+(default 100% so operators can lower it gradually via
+``POST /api/admin/adaptive_replication`` or ``CROWDGPT_ADAPTIVE_MIN_RATE``):
 
     P_pair(k) = 1.0                                      if k < threshold
               = max(min_rate, threshold / (k + 1))       otherwise
@@ -38,11 +39,17 @@ import math
 import os
 import secrets
 import statistics
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 PROFILE_BANDS = 16
+MIN_RATE_LO = 0.01
+MIN_RATE_HI = 1.0
+MIN_STREAK_LO = 1
+MIN_STREAK_HI = 10_000
+SOLO_WEIGHT_LO = 0.05
+SOLO_WEIGHT_HI = 1.0
 
 
 def _parse_bool(raw, default: bool) -> bool:
@@ -77,7 +84,7 @@ def _parse_float(raw, default: float, *, lo: float, hi: float) -> float:
 class AdaptiveConfig:
     enabled: bool = True
     min_streak: int = 5
-    min_rate: float = 0.10
+    min_rate: float = 1.0
     solo_weight: float = 1.0
     max_norm_ratio: float = 4.0
     min_profile_cos: float = 0.70
@@ -107,9 +114,9 @@ def config_from_env(env: Optional[dict] = None) -> AdaptiveConfig:
     src = os.environ if env is None else env
     return AdaptiveConfig(
         enabled=_parse_bool(src.get("CROWDGPT_ADAPTIVE_REPLICATION"), True),
-        min_streak=_parse_int(src.get("CROWDGPT_ADAPTIVE_MIN_STREAK"), 5, lo=1, hi=10_000),
-        min_rate=_parse_float(src.get("CROWDGPT_ADAPTIVE_MIN_RATE"), 0.10, lo=0.01, hi=1.0),
-        solo_weight=_parse_float(src.get("CROWDGPT_ADAPTIVE_SOLO_WEIGHT"), 1.0, lo=0.05, hi=1.0),
+        min_streak=_parse_int(src.get("CROWDGPT_ADAPTIVE_MIN_STREAK"), 5, lo=MIN_STREAK_LO, hi=MIN_STREAK_HI),
+        min_rate=_parse_float(src.get("CROWDGPT_ADAPTIVE_MIN_RATE"), 1.0, lo=MIN_RATE_LO, hi=MIN_RATE_HI),
+        solo_weight=_parse_float(src.get("CROWDGPT_ADAPTIVE_SOLO_WEIGHT"), 1.0, lo=SOLO_WEIGHT_LO, hi=SOLO_WEIGHT_HI),
         max_norm_ratio=_parse_float(src.get("CROWDGPT_ADAPTIVE_MAX_NORM_RATIO"), 4.0, lo=1.1, hi=100.0),
         min_profile_cos=_parse_float(src.get("CROWDGPT_ADAPTIVE_MIN_PROFILE_COS"), 0.70, lo=0.0, hi=0.99),
         min_fleet_cos=_parse_float(src.get("CROWDGPT_ADAPTIVE_MIN_FLEET_COS"), -0.02, lo=-1.0, hi=0.5),
@@ -118,6 +125,105 @@ def config_from_env(env: Optional[dict] = None) -> AdaptiveConfig:
         ref_window=_parse_int(src.get("CROWDGPT_ADAPTIVE_REF_WINDOW"), 32, lo=4, hi=256),
         profile_bands=PROFILE_BANDS,
     )
+
+
+def validate_override_fields(*, min_rate: Any = None, enabled: Any = None,
+                             min_streak: Any = None, solo_weight: Any = None) -> dict:
+    """Validate runtime-tunable adaptive-replication overrides strictly.
+
+    Raises ``ValueError`` instead of silently clamping so operator typos (e.g.
+    passing ``min_rate=50`` instead of ``0.50``) fail loudly with HTTP 400.
+    """
+    out: dict[str, Any] = {}
+    if enabled is not None:
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean")
+        out["enabled"] = enabled
+    if min_rate is not None:
+        if isinstance(min_rate, bool) or not isinstance(min_rate, (int, float)):
+            raise ValueError("min_rate must be a number between 0.01 and 1.0")
+        v = float(min_rate)
+        if not math.isfinite(v) or v < MIN_RATE_LO or v > MIN_RATE_HI:
+            raise ValueError(f"min_rate must be between {MIN_RATE_LO} and {MIN_RATE_HI}")
+        out["min_rate"] = v
+    if min_streak is not None:
+        if isinstance(min_streak, bool) or not isinstance(min_streak, int):
+            raise ValueError(f"min_streak must be an integer between {MIN_STREAK_LO} and {MIN_STREAK_HI}")
+        if min_streak < MIN_STREAK_LO or min_streak > MIN_STREAK_HI:
+            raise ValueError(f"min_streak must be between {MIN_STREAK_LO} and {MIN_STREAK_HI}")
+        out["min_streak"] = int(min_streak)
+    if solo_weight is not None:
+        if isinstance(solo_weight, bool) or not isinstance(solo_weight, (int, float)):
+            raise ValueError(f"solo_weight must be a number between {SOLO_WEIGHT_LO} and {SOLO_WEIGHT_HI}")
+        v = float(solo_weight)
+        if not math.isfinite(v) or v < SOLO_WEIGHT_LO or v > SOLO_WEIGHT_HI:
+            raise ValueError(f"solo_weight must be between {SOLO_WEIGHT_LO} and {SOLO_WEIGHT_HI}")
+        out["solo_weight"] = v
+    return out
+
+
+def apply_overrides(base: AdaptiveConfig, overrides: Optional[dict]) -> AdaptiveConfig:
+    """Overlay validated runtime overrides onto ``base``."""
+    if not isinstance(overrides, dict) or not overrides:
+        return base
+    clean = validate_override_fields(
+        min_rate=overrides.get("min_rate"),
+        enabled=overrides.get("enabled"),
+        min_streak=overrides.get("min_streak"),
+        solo_weight=overrides.get("solo_weight"),
+    )
+    return replace(base, **clean) if clean else base
+
+
+def load_overrides(path: Path) -> dict:
+    """Load persisted runtime overrides from JSON; empty dict if missing/corrupt."""
+    try:
+        if not path.exists():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        raw = data.get("overrides", data)
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, Any] = {}
+        for k in ("enabled", "min_rate", "min_streak", "solo_weight"):
+            if k in raw and raw[k] is not None:
+                try:
+                    out.update(validate_override_fields(**{k: raw[k]}))
+                except ValueError:
+                    pass
+        return out
+    except Exception:
+        return {}
+
+
+def save_overrides(path: Path, overrides: dict) -> None:
+    """Persist runtime overrides atomically; remove the file when cleared."""
+    if not overrides:
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+        return
+    clean = validate_override_fields(
+        min_rate=overrides.get("min_rate"),
+        enabled=overrides.get("enabled"),
+        min_streak=overrides.get("min_streak"),
+        solo_weight=overrides.get("solo_weight"),
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"overrides": clean}, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_config(path: Path, env: Optional[dict] = None) -> tuple[AdaptiveConfig, dict]:
+    """Load env config overlaid with any persisted admin overrides."""
+    base = config_from_env(env)
+    overrides = load_overrides(path)
+    return apply_overrides(base, overrides), overrides
 
 
 def effective_streak(stats: Optional[dict], *, verified_submissions: int = 0) -> int:
@@ -199,6 +305,7 @@ def decide_assignment(stats: dict, cfg: AdaptiveConfig, *,
     """
     streak = effective_streak(stats, verified_submissions=verified_submissions)
     flags = max(0, int(stats.get("byzantine_flags", 0) or 0))
+    threshold = effective_min_streak(flags, min_streak=cfg.min_streak)
     rate = pairing_rate(streak, min_streak=cfg.min_streak, min_rate=cfg.min_rate,
                         byzantine_flags=flags)
 
@@ -206,10 +313,16 @@ def decide_assignment(stats: dict, cfg: AdaptiveConfig, *,
         return "pair", {"streak": streak, "pairingRate": 1.0, "reason": "disabled", "changed": False}
     if stats.get("adaptive_must_pair"):
         return "pair", {"streak": streak, "pairingRate": rate, "reason": "sticky_audit", "changed": False}
+    if rate >= 1.0:
+        # Raising min_rate back to 1.0 (or raising min_streak) acts as an immediate
+        # brake: cancel any unconsumed pending solo grant rather than letting it run solo.
+        changed = bool(stats.get("adaptive_solo_granted"))
+        if changed:
+            stats["adaptive_solo_granted"] = False
+        reason = "floor" if streak >= threshold else "warmup"
+        return "pair", {"streak": streak, "pairingRate": 1.0, "reason": reason, "changed": changed}
     if stats.get("adaptive_solo_granted"):
         return "solo", {"streak": streak, "pairingRate": rate, "reason": "sticky_solo", "changed": False}
-    if rate >= 1.0:
-        return "pair", {"streak": streak, "pairingRate": 1.0, "reason": "warmup", "changed": False}
 
     # Freeze any legacy-seeded streak before recording sticky flags so solo
     # credits never implicitly inflate consecutive_valid.

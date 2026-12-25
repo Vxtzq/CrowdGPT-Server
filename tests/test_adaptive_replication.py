@@ -499,6 +499,145 @@ class ServerAdaptiveIntegrationTests(unittest.TestCase):
                 self.assertEqual(fake_users["users"]["vet"]["stats"]["consecutive_valid"], 0)
                 self.assertTrue(fake_users["users"]["vet"]["stats"]["adaptive_must_pair"])
 
+    def test_default_floor_starts_at_100_percent_and_stepwise_lowering_works(self):
+        # Default env config starts at 100% pairing so operators can lower gradually.
+        default_cfg = AR.config_from_env({})
+        self.assertTrue(default_cfg.enabled)
+        self.assertEqual(default_cfg.min_rate, 1.0)
+
+        vet = {"contributions": 50, "byzantine_flags": 0}
+        mode, info = AR.decide_assignment(vet, default_cfg, rand=lambda: 0.99)
+        self.assertEqual(mode, "pair")
+        self.assertEqual(info["reason"], "floor")
+        self.assertEqual(info["pairingRate"], 1.0)
+        self.assertFalse(info["changed"])
+        # Must NOT stamp adaptive_must_pair while at 100% floor, so lowering the floor
+        # takes effect immediately on the next assignment.
+        self.assertFalse(vet.get("adaptive_must_pair", False))
+
+        # Stepwise rollout: 1.0 -> 0.75 -> 0.50 -> 0.10.
+        for floor, draw_pair, draw_solo in (
+            (0.75, 0.70, 0.80),
+            (0.50, 0.45, 0.55),
+            (0.10, 0.05, 0.15),
+        ):
+            cfg = AR.AdaptiveConfig(enabled=True, min_streak=5, min_rate=floor)
+            s_pair = {"contributions": 50, "byzantine_flags": 0}
+            m_p, i_p = AR.decide_assignment(s_pair, cfg, rand=lambda d=draw_pair: d)
+            self.assertEqual(m_p, "pair")
+            self.assertEqual(i_p["reason"], "spot_check")
+            self.assertAlmostEqual(i_p["pairingRate"], floor)
+
+            s_solo = {"contributions": 50, "byzantine_flags": 0}
+            m_s, i_s = AR.decide_assignment(s_solo, cfg, rand=lambda d=draw_solo: d)
+            self.assertEqual(m_s, "solo")
+            self.assertEqual(i_s["reason"], "adaptive_solo")
+            self.assertAlmostEqual(i_s["pairingRate"], floor)
+
+        # Emergency brake: raising min_rate back to 1.0 immediately cancels an unconsumed
+        # pending adaptive_solo_granted token instead of letting a solo task slip through.
+        pending_solo = {"contributions": 50, "byzantine_flags": 0, "adaptive_solo_granted": True}
+        mode_brake, info_brake = AR.decide_assignment(pending_solo, default_cfg, rand=lambda: 0.99)
+        self.assertEqual(mode_brake, "pair")
+        self.assertEqual(info_brake["reason"], "floor")
+        self.assertTrue(info_brake["changed"])
+        self.assertFalse(pending_solo["adaptive_solo_granted"])
+
+    def test_override_validation_and_persistence_roundtrip(self):
+        # Rejects percentage typos (50 instead of 0.50), out-of-range, bools, NaN.
+        for bad in (
+            {"min_rate": 50.0},
+            {"min_rate": 0.0},
+            {"min_rate": -0.1},
+            {"min_rate": 1.01},
+            {"min_rate": float("nan")},
+            {"min_rate": True},
+            {"min_streak": 0},
+            {"min_streak": True},
+            {"solo_weight": 0.01},
+            {"solo_weight": 1.5},
+            {"enabled": "yes"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                AR.validate_override_fields(**bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "adaptive_config.json"
+            cfg0, ov0 = AR.load_config(cfg_path, env={})
+            self.assertEqual(cfg0.min_rate, 1.0)
+            self.assertEqual(ov0, {})
+
+            AR.save_overrides(cfg_path, {"min_rate": 0.5, "min_streak": 8})
+            cfg1, ov1 = AR.load_config(cfg_path, env={})
+            self.assertEqual(cfg1.min_rate, 0.5)
+            self.assertEqual(cfg1.min_streak, 8)
+            self.assertEqual(ov1, {"min_rate": 0.5, "min_streak": 8})
+
+            # Clearing overrides removes the file and restores env defaults.
+            AR.save_overrides(cfg_path, {})
+            self.assertFalse(cfg_path.exists())
+            cfg2, ov2 = AR.load_config(cfg_path, env={"CROWDGPT_ADAPTIVE_MIN_RATE": "0.8"})
+            self.assertAlmostEqual(cfg2.min_rate, 0.8)
+            self.assertEqual(ov2, {})
+
+    def test_admin_adaptive_replication_endpoints_live_tune_and_reset(self):
+        from fastapi import HTTPException
+        from crowdgpt_server import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "adaptive_config.json"
+            fake_users = {
+                "users": {
+                    "vet-u": {
+                        "uuid": "vet-u",
+                        "username": "vet",
+                        "stats": {"contributions": 60, "byzantine_flags": 0},
+                    }
+                },
+                "tokens": {},
+            }
+            with (mock.patch.object(server, "ADAPTIVE_CONFIG_FILE", cfg_path),
+                  mock.patch.object(server, "ADAPTIVE_CFG", AR.AdaptiveConfig(min_rate=1.0)),
+                  mock.patch.object(server, "_ADAPTIVE_OVERRIDES", {}),
+                  mock.patch.object(server, "_admin_ok", side_effect=lambda s: s == "ok"),
+                  mock.patch.object(server, "_admin_secret", side_effect=lambda req, s: s),
+                  mock.patch.object(server, "users_db", fake_users),
+                  mock.patch.object(server, "save_users_db", lambda: None),
+                  mock.patch.object(server, "_verified_orch_submissions", lambda uid: 0),
+                  mock.patch.dict("os.environ", {"CROWDGPT_ADAPTIVE_MIN_RATE": "1.0"}, clear=False)):
+                # Auth gate
+                with self.assertRaises(HTTPException) as ctx403:
+                    server.admin_set_adaptive_replication(secret="bad", min_rate=0.5)
+                self.assertEqual(ctx403.exception.status_code, 403)
+
+                # Validation gate (percentage typo 50 rejected with 400)
+                with self.assertRaises(HTTPException) as ctx400:
+                    server.admin_set_adaptive_replication(secret="ok", min_rate=50.0)
+                self.assertEqual(ctx400.exception.status_code, 400)
+
+                # Starts at 100% pairing -> veteran pairs
+                snap0 = server.admin_get_adaptive_replication(secret="ok")
+                self.assertEqual(snap0["adaptiveReplication"]["minPairingRate"], 1.0)
+                mode0, info0 = server._adaptive_decide_for_client("user:vet-u")
+                self.assertEqual(mode0, "pair")
+                self.assertEqual(info0["reason"], "floor")
+
+                # Tune floor down to 0.50 live -> persists and takes effect immediately
+                res = server.admin_set_adaptive_replication(secret="ok", min_rate=0.50)
+                self.assertEqual(res["status"], "ok")
+                self.assertEqual(res["adaptiveReplication"]["minPairingRate"], 0.50)
+                self.assertEqual(server.ADAPTIVE_CFG.min_rate, 0.50)
+                self.assertTrue(cfg_path.exists())
+                loaded_cfg, _ = AR.load_config(cfg_path, env={"CROWDGPT_ADAPTIVE_MIN_RATE": "1.0"})
+                self.assertEqual(loaded_cfg.min_rate, 0.50)
+
+                # Reset restores env default (1.0) and removes override file
+                res_reset = server.admin_set_adaptive_replication(secret="ok", reset=True)
+                self.assertEqual(res_reset["status"], "reset")
+                self.assertEqual(server.ADAPTIVE_CFG.min_rate, 1.0)
+                self.assertEqual(res_reset["overrides"], {})
+                self.assertFalse(cfg_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

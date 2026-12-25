@@ -4670,7 +4670,9 @@ def _run_power_solo_check(pool: dict) -> Optional[list]:
     return [(p, 1.0) for _, p in survivors]
 
 # ============ ADAPTIVE REPLICATION (BOINC-STYLE) ============
-ADAPTIVE_CFG = ADAPTIVE_POLICY.config_from_env()
+ADAPTIVE_CONFIG_FILE = CHECKPOINT_DIR / "adaptive_config.json"
+_adaptive_cfg_lock = threading.Lock()
+ADAPTIVE_CFG, _ADAPTIVE_OVERRIDES = ADAPTIVE_POLICY.load_config(ADAPTIVE_CONFIG_FILE)
 ADAPTIVE_REF_FILE = CHECKPOINT_DIR / "adaptive_ref_stats.json"
 _adaptive_ref_lock = threading.Lock()
 _ADAPTIVE_REF = ADAPTIVE_POLICY.PairedRefStats.load(
@@ -12224,6 +12226,74 @@ def admin_list_power_users(request: Request = None, secret: str = ""):
         out = [{"user_id": u["uuid"], "username": u["username"], "since": u.get("power_since"),
                 "note": u.get("power_note", "")} for u in users_db["users"].values() if u.get("power")]
     return {"count": len(out), "soloWeight": POWER["SOLO_WEIGHT"], "soloEnabled": POWER["SOLO_ENABLED"], "joinAnyPool": POWER["JOIN_ANY_POOL"], "powerUsers": out}
+
+@app.get("/api/admin/adaptive_replication")
+def admin_get_adaptive_replication(request: Request = None, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    with _adaptive_cfg_lock:
+        cfg = ADAPTIVE_CFG
+        overrides = dict(_ADAPTIVE_OVERRIDES)
+    return {
+        "adaptiveReplication": {**cfg.describe(), "refPools": _ADAPTIVE_REF.count},
+        "overrides": overrides,
+        "envDefaults": ADAPTIVE_POLICY.config_from_env().describe(),
+    }
+
+@app.post("/api/admin/adaptive_replication")
+def admin_set_adaptive_replication(
+    request: Request = None,
+    secret: str = "",
+    min_rate: Optional[float] = None,
+    enabled: Optional[bool] = None,
+    min_streak: Optional[int] = None,
+    solo_weight: Optional[float] = None,
+    reset: bool = False,
+):
+    """Tune BOINC adaptive-replication parameters live without restarting.
+
+    Persists overrides to ``adaptive_config.json`` under ``CHECKPOINT_DIR`` so
+    stepwise rollout changes (e.g. lowering ``min_rate`` from 1.0 -> 0.75 ->
+    0.50 -> 0.25 -> 0.10) survive restarts. Pass ``reset=true`` to clear all
+    persisted overrides and restore env defaults.
+    """
+    global ADAPTIVE_CFG, _ADAPTIVE_OVERRIDES
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    env_cfg = ADAPTIVE_POLICY.config_from_env()
+    if reset:
+        with _adaptive_cfg_lock:
+            _ADAPTIVE_OVERRIDES = {}
+            ADAPTIVE_CFG = env_cfg
+            ADAPTIVE_POLICY.save_overrides(ADAPTIVE_CONFIG_FILE, _ADAPTIVE_OVERRIDES)
+            cfg = ADAPTIVE_CFG
+            overrides = dict(_ADAPTIVE_OVERRIDES)
+        PUB.event("admin", action="adaptive_replication", reset=True, min_rate=cfg.min_rate,
+                  enabled=cfg.enabled, min_streak=cfg.min_streak, solo_weight=cfg.solo_weight)
+        log.warning(f"🎲 Admin reset adaptive replication to env defaults: "
+                    f"enabled={cfg.enabled}, min_rate={cfg.min_rate:.2%}, min_streak={cfg.min_streak}")
+        return {"status": "reset", "adaptiveReplication": {**cfg.describe(), "refPools": _ADAPTIVE_REF.count},
+                "overrides": overrides}
+    try:
+        patch = ADAPTIVE_POLICY.validate_override_fields(
+            min_rate=min_rate, enabled=enabled, min_streak=min_streak, solo_weight=solo_weight,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not patch:
+        raise HTTPException(400, "Provide at least one of min_rate, enabled, min_streak, solo_weight, or reset=true")
+    with _adaptive_cfg_lock:
+        merged = {**_ADAPTIVE_OVERRIDES, **patch}
+        new_cfg = ADAPTIVE_POLICY.apply_overrides(env_cfg, merged)
+        ADAPTIVE_POLICY.save_overrides(ADAPTIVE_CONFIG_FILE, merged)
+        _ADAPTIVE_OVERRIDES = merged
+        ADAPTIVE_CFG = new_cfg
+        cfg = ADAPTIVE_CFG
+        overrides = dict(_ADAPTIVE_OVERRIDES)
+    PUB.event("admin", action="adaptive_replication", reset=False, min_rate=cfg.min_rate,
+              enabled=cfg.enabled, min_streak=cfg.min_streak, solo_weight=cfg.solo_weight)
+    log.warning(f"🎲 Admin updated adaptive replication: enabled={cfg.enabled}, "
+                f"min_rate={cfg.min_rate:.2%}, min_streak={cfg.min_streak}, solo_weight={cfg.solo_weight}")
+    return {"status": "ok", "adaptiveReplication": {**cfg.describe(), "refPools": _ADAPTIVE_REF.count},
+            "overrides": overrides}
 
 @app.post("/api/admin/ban_user")
 def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "", reason: str = "",
