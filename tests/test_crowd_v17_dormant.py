@@ -798,7 +798,12 @@ class CrowdV17StateIsolationAndGrowingDatasetTests(unittest.TestCase):
                   MODEL_VERSION="v1.7", ORCH=None, pool_lock=threading.RLock(),
                   client_pool_map={"a": "p", "b": "p"}, pools={"p": pool},
                   round_state={"current_round": 1}, db={"tasks": {"t": {"poolId": "p", "round": 1}}},
-                  _after_member_left=lambda *a: True, _spawn_pool_completion=completed.append)
+                  _after_member_left=lambda *a: True, _spawn_pool_completion=completed.append,
+                  # Both clients still match the pool in every other way, so only the kernel rule decides.
+                  CROSS_CHECK={"TARGET_AUTOCAST": "bf16", "TARGET_OPTIMIZER": "adamw8bit"},
+                  client_hardware={"a": {"autocast": "bf16"}, "b": {"autocast": "bf16"}},
+                  _hw_signature=lambda c: (), _pools_compatible=lambda *a, **k: True,
+                  _norm_opt=lambda o: o, _client_opt_caps=lambda c: (True, True))
         _load(("_release_task", "_reconcile_training_assignment"), ns)
         active = ns["_reconcile_training_assignment"]
         self.assertTrue(active("a", "fla"))
