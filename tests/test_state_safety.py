@@ -129,7 +129,7 @@ class CleanupTest(unittest.TestCase):
         return _load(("cleanup_loop", "_cleanup_tick"), {
             "time": time, "_trim_heap": noop, "gc": type("G", (), {"collect": staticmethod(noop)}),
             "log": logging.getLogger("test"), "_auth_rate_lock": threading.Lock(),
-            "_register_attempts": {}, "_login_attempts": {}, "_reset_requests": {}, "_reset_attempts": {},
+            "_register_attempts": {}, "_login_attempts": {}, "_reset_requests": {}, "_reset_attempts": {}, "_proposal_create_attempts": {}, "_proposal_vote_attempts": {},
             "active_clients": {}, "_WAITERS": {},
             "client_hardware": {}, "client_last_submit": {}, "blacklisted_subnets": {},
             "banned_client_keys": {}, "banned_users": {"old": {"until": 1.0}, "live": {"until": None}},
