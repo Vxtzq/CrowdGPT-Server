@@ -51,6 +51,7 @@ docker compose up -d --build
 |---|---|---|
 | `CROWDGPT_ADMIN_SECRET` | Yes | Secret for the `/api/admin/*` routes |
 | `HF_TOKEN` | To publish | Hugging Face write token for the weight uploads |
+| `CROWDGPT_HF_PATCH_MODE` | Optional | [Verified v1.7 checkpoint patches](docs/CHECKPOINT_DELTAS.md). Defaults to `off`. Try `paired` first. `periodic` requires updated clients. |
 | `CROWDGPT_PUBLIC_URL` | Public servers | URL the server gives to clients; default `https://server.crowdgpt.net` |
 | `CROWDGPT_TRUSTED_PROXIES` | Behind a proxy or tunnel | Address range of the proxy, so per-IP limits and bans see the real client |
 | `CROWDGPT_SMTP_HOST`, `_PORT`, `_FROM`, `_USERNAME`, `_PASSWORD` | For password recovery | Mail server, see [Password recovery](docs/DEPLOYMENT.md#password-recovery) |

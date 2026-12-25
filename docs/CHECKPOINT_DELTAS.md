@@ -1,4 +1,48 @@
-# Download only the changes between verified BF16 checkpoints
+# Verified v1.7 BF16 checkpoint patches
+
+This feature changes the coordinator-to-Hugging Face publication and the subsequent client download. The optimiser, SPK3 submissions, pool comparison and full local checkpoints are unchanged.
+
+## Rollout
+
+Choose `CROWDGPT_HF_PATCH_MODE` before starting the coordinator. Only a v1.7 run with HF publishing enabled uses this setting.
+
+| Mode | HF publication | Compatibility |
+| --- | --- | --- |
+| `off` (default) | Ordinary full weights, no patch work | All existing clients |
+| `paired` | Full weights plus patches when smaller | Old clients read the full files. Updated clients with a matching cache can save bandwidth. **Increases publisher traffic** |
+| `periodic` | At most three patch-only watchdog commits per full base | Requires metadata-only requests with `X-Client-Checkpoint-Diff: xor-zlib-v1` for all tasks. Other clients receive HTTP 426 even on a full step |
+
+Start with the updated Python client and `paired`. Check reconstruction times, cache hit rates and bandwidth before considering `periodic`. Other clients, including unmodified browser and Rust trainers, cannot join a periodic coordinator. A Python client can set `CROWDGPT_CHECKPOINT_DIFF=0` for full downloads in paired mode.
+
+A restart clears the in-memory anchor. The first subsequent upload is full. A full publication retains one local hard-linked copy of the exact BF16 bytes in `checkpoints/.hf-bf16-base` (allow another 2.02 GB on v1.7). The anchor is checked while encoding. Both files must have the same size as their respective bases, change content and save at least 10% each. A missing or damaged base, low space, unchanged role, failed compression or retry selects a full upload. Manual and round uploads and publications containing FP32 or EMA weights always include full files. Encoding runs outside the model update lock.
+
+In periodic mode the public BF16 files and `training_state.json` stay at the last full anchor between full uploads. Intermediate state is published separately as `checkpoint_diff_state.json`. Treat a patch as a transfer optimisation. Keep local recovery checkpoints. Before disabling periodic mode, publish and verify a full checkpoint, let pinned patch tasks finish, then restart in paired or off mode. A restored pool with a patch-only pin still needs a compatible client. Ignore leftover patch files without a matching, current descriptor.
+
+## Wire contract
+
+The HF commit contains `checkpoint_diff.json` and both `model_bf16.xor.bin` and `engram_bf16.xor.bin`. The coordinator verifies the pinned HF LFS identities before advertising the descriptor as `weights.checkpointDiff`. Each pool pins one revision and target step. In patch-only mode the normal full URLs at that revision still contain older bytes, so task metadata omits those URLs.
+
+- The descriptor contains `codec` (`xor-zlib-v1`), `baseRevision` (full commit), `baseStep`, `step`, `patchOnly` and `files` with `model` and `engram` entries. Each entry contains `size`, `baseSha256`, `targetSha256`, `patchSize` and `patchSha256`. An empty object indicates a regular full checkpoint.
+- Split each complete safetensors file, including its header, into 262,144-byte blocks with a possibly shorter last block. Each frame consists of a little-endian uint32 compressed length followed by a zlib stream of the bytewise XOR of base and target. No chaining, tensor conversion or executable serialisation.
+- Verify the pinned base, patch and complete target hashes, check the exact sizes and end of stream, then atomically install the target. In paired mode a failed patch falls back to the full file at the same revision. In periodic mode a cold client first fetches the exact full anchor. An invalid required patch fails the task rather than loading older weights. A cold client can download **more** bytes than with an ordinary full checkpoint.
+
+## Isolated full-file measurements on SENECA
+
+Each pair uses 1,322,098,554 model bytes and 699,999,320 Engram bytes, totalling 2,022,097,874. Patch sizes exclude the small JSON descriptors. All six reconstructed files matched the targets byte for byte and by their published SHA-256.
+
+| Crowd-v1.7 steps | Patch bytes | Reduction with cached anchor | Encode | Rebuild |
+| --- | ---: | ---: | ---: | ---: |
+| 1720 to 1741 | 860,783,154 | 57.4% | 18.61 s | 21.47 s |
+| 1741 to 1748 | 492,590,649 | 75.6% | 18.38 s | 16.45 s |
+| 1720 to 1748 | 898,711,765 | 55.6% | 19.13 s | 20.08 s |
+
+Revisions in [CrowdGPT/Crowd-v1.7](https://huggingface.co/CrowdGPT/Crowd-v1.7/commits/main) were `58ab5e4d638baaa4e9384961c1a60ab375453e1b`, `62939226b14569089333dde220d7612a3b0a340d` and `87524bc789ac588b1237586a47b0f50c3844bcde` in step order. A local HTTP test of the Python downloader also loaded the 1748 result through safetensors with an empty cache (four requests), just the 1741 anchor (two patch requests) and the target already present (zero requests).
+
+These timings measure CPU and disk work on one host. The byte counts compare payloads for three pairs. They do not measure actual Hub transfer after deduplication, the time saved on any specific connection, or training throughput. HF writes were simulated locally. Validate a separate test repository before enabling periodic mode in production.
+
+---
+
+## Historical v1.6 proposal
 
 **Proposal for CrowdGPT-Server and its client · Crowd-v1.6 pilot**
 
