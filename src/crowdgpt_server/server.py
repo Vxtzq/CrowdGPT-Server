@@ -10411,7 +10411,11 @@ def _parse_nonneg_float_header(v, default: float = 0.0, max_val: float = 4096.0)
     return min(x, max_val)
 
 def _reconcile_training_assignment(client_key: str, reported_kernel: str) -> bool:
-    """Release an incompatible FLA task and report whether a live assignment remains."""
+    """Release a task the client's current backend/optimizer can no longer run.
+    A client can switch backends or lose a capability while its pool assignment is
+    still alive (for example PyTorch CUDA to RS-CUDA, which only supports AdamW32).
+    Without releasing it the coordinator keeps handing out the same incompatible
+    task, and the client exits in a loop instead of being re-matched."""
     with pool_lock:
         pid = client_pool_map.get(client_key)
         pool = pools.get(pid) if pid else None
@@ -10423,12 +10427,32 @@ def _reconcile_training_assignment(client_key: str, reported_kernel: str) -> boo
         if not task or task.get("round") != current:
             return False
 
+        reasons = []
+        target_ac = str(pool.get("target_autocast") or task.get("targetAutocast")
+                        or CROSS_CHECK["TARGET_AUTOCAST"] or "").strip().lower()
+        target = pool.get("target_deltanet_kernel") or task.get("targetDeltaNetKernel")
         # A failed /fl/task/release must not pin a Torch-only client to the
         # same FLA task. Preserve submitted work and the other peers' kernel.
-        target = pool.get("target_deltanet_kernel") or task.get("targetDeltaNetKernel")
-        if (MODEL_VERSION != "v1.7" or reported_kernel != "torch" or target != "fla"
-                or (pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"]) == "fp32"):
+        if (MODEL_VERSION == "v1.7" and reported_kernel == "torch" and target == "fla"
+                and target_ac != "fp32"):
+            reasons.append("pool requires FLA DeltaNet, client reports torch")
+        if not _pools_compatible(_hw_signature(client_key), pool.get("hardware_sig") or (),
+                                 allow_fallback=True):
+            reasons.append("backend/engine no longer matches the pool")
+        target_opt = _norm_opt(pool.get("target_optimizer") or task.get("targetOptimizer")
+                               or CROSS_CHECK["TARGET_OPTIMIZER"])
+        can_fp32, can_8bit = _client_opt_caps(client_key)
+        if target_opt == "adamw8bit" and not can_8bit:
+            reasons.append("pool requires AdamW8bit, client reports 8-bit unavailable")
+        elif target_opt == "adamw_fp32" and not can_fp32:
+            reasons.append("pool requires fp32 AdamW, client cannot run it")
+        hw = client_hardware.get(client_key) or {}
+        if target_ac == "bf16" and str(hw.get("autocast") or "").strip().lower() != "bf16":
+            reasons.append(f"pool requires bf16, client reports {hw.get('autocast') or 'unknown'}")
+        if not reasons:
             return True
+        log.info(f"🔀 {client_key}: releasing incompatible task {task_id} of pool {pool['pool_id']} "
+                 f"({'; '.join(reasons)}); re-matching")
         # pool_lock is reentrant. Check and release the same assignment atomically.
         status, to_complete = _release_task(task_id, client_key, time.time())
     if to_complete is not None:
