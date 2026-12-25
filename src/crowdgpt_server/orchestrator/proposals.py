@@ -14,23 +14,30 @@ from .leaderboard import LeaderboardService
 from .state import StateStore
 
 
+def _public_actor(actor: str) -> str:
+    raw = str(actor or "")
+    return "anonymous" if raw.startswith(("ip:", "client:ip:")) else raw
+
+
 class ProposalService:
     def __init__(self, store: StateStore):
         self.store = store
         self.leaderboard = LeaderboardService(store)
 
     def create(self, title: str, body: str, author: str) -> dict:
-        title = str(title).strip()
+        if not isinstance(title, str) or not isinstance(body, str):
+            raise ValueError("title and body must be strings")
+        title = title.strip()
         if not title or len(title) > 200:
             raise ValueError("title must be 1..200 characters")
-        if len(str(body)) > 4000:
+        if len(body) > 4000:
             raise ValueError("body is too long")
         pid = uuid.uuid4().hex
         now = time.time()
         with self.store.transaction() as conn:
             conn.execute(
                 "INSERT INTO proposals(proposal_id,title,body,author,status,created_at) "
-                "VALUES(?,?,?,?,?,?)", (pid, title, str(body), str(author), "open", now))
+                "VALUES(?,?,?,?,?,?)", (pid, title, body, str(author), "open", now))
         return self.get(pid)
 
     def get(self, proposal_id: str) -> Optional[dict]:
@@ -38,14 +45,14 @@ class ProposalService:
                                    (str(proposal_id),))
         if not row: return None
         return {"proposalId": row["proposal_id"], "title": row["title"],
-                "body": row["body"], "author": row["author"],
+                "body": row["body"], "author": _public_actor(row["author"]),
                 "status": row["status"], "createdAt": row["created_at"],
                 "votes": self.tally(str(proposal_id))}
 
     def list(self, limit: int = 100) -> list[dict]:
         rows = self.store.query(
             "SELECT proposal_id FROM proposals ORDER BY created_at DESC LIMIT ?",
-            (max(1, int(limit)),))
+            (max(1, min(int(limit), 500)),))
         return [self.get(r["proposal_id"]) for r in rows]
 
     def vote(self, proposal_id: str, actor: str, weight: int) -> dict:
@@ -70,7 +77,7 @@ class ProposalService:
         rows = self.store.query(
             "SELECT actor, weight FROM votes WHERE proposal_id=?", (str(proposal_id),))
         return {"count": len(rows), "weight": sum(int(r["weight"]) for r in rows),
-                "voters": sorted(r["actor"] for r in rows)}
+                "voters": sorted({_public_actor(r["actor"]) for r in rows})}
 
 
 __all__ = ["ProposalService"]
