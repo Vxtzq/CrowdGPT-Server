@@ -39,6 +39,7 @@ class PoolView:
     base_step: Optional[int] = None
     weight_step: Optional[int] = None
     power: bool = False
+    adaptive_solo: bool = False
     deltas: dict[str, str] = field(default_factory=dict)
     recovery: Optional[dict] = None
     pinned_hf: Optional[dict] = None
