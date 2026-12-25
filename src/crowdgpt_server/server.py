@@ -105,15 +105,18 @@ from crowdgpt_server.krum_stream import (plan_round, stream_add_base_delta, stre
                           _parse_sparse as _parse_sparse_block)
 try:
     from crowdgpt_server.krum_stream import (sparse_norm_and_validate as _sparse_norm_and_validate,
-                             open_base_delta_band_reader as _open_base_delta_band_reader)
+                             open_base_delta_band_reader as _open_base_delta_band_reader,
+                             delta_fingerprint as _delta_fingerprint)
 except ImportError:
     _sparse_norm_and_validate = None
     _open_base_delta_band_reader = None
+    _delta_fingerprint = None
 from crowdgpt_server.anchor_step import (anchor_state as _anchor_state, resolve_every as _resolve_anchor_every,
                          should_anchor as _should_anchor)
 from crowdgpt_server.outer_step import nesterov_update as _outer_nesterov_update, resolve_momentum as _resolve_outer_momentum, \
     streaming_scales as _outer_scales, buffer_bytes as _outer_buffer_bytes
 from crowdgpt_server import pool_policy as POOL_POLICY
+from crowdgpt_server import adaptive_replication as ADAPTIVE_POLICY
 from crowdgpt_server import token_wsd
 from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_round_modules,
                         check_round_paradigms, gate_state, select_by_objective,
@@ -1805,7 +1808,12 @@ def _persist_pool_created(pool: dict):
                                     created_at=pool.get("created_at"))
         for i, c in enumerate(pool.get("clients", [])[1:], start=1):
             ORCH.scheduling.join_pool(pool["pool_id"], c, i)
-        if pool.get("power"): ORCH.scheduling.set_pool_status(pool["pool_id"], pool["status"], power=True)
+        if pool.get("power") or pool.get("adaptive_solo"):
+            ORCH.scheduling.set_pool_status(
+                pool["pool_id"], pool["status"],
+                power=bool(pool.get("power")),
+                adaptive_solo=bool(pool.get("adaptive_solo")),
+            )
     except Exception as e:
         log.warning(f"⚠️ pool persist failed for {pool.get('pool_id')}: {e}")
 
@@ -1838,7 +1846,12 @@ def _persist_pool_activated(pool: dict):
             target_warmup_steps=pool.get("target_warmup_steps"),
             target_deltanet_kernel=pool.get("target_deltanet_kernel"),
             base_step=pool.get("base_step"))
-        if pool.get("power"): ORCH.scheduling.set_pool_status(pool["pool_id"], pool["status"], power=True)
+        if pool.get("power") or pool.get("adaptive_solo"):
+            ORCH.scheduling.set_pool_status(
+                pool["pool_id"], pool["status"],
+                power=bool(pool.get("power")),
+                adaptive_solo=bool(pool.get("adaptive_solo")),
+            )
     except Exception as e:
         log.warning(f"⚠️ pool activation persist failed: {e}")
 
@@ -1863,7 +1876,11 @@ def _persist_rescue(pool: dict) -> bool:
 def _persist_pool_status(pool: dict, status: Optional[str] = None):
     if ORCH is None: return
     try:
-        ORCH.scheduling.set_pool_status(pool["pool_id"], status or pool["status"], power=bool(pool.get("power")))
+        ORCH.scheduling.set_pool_status(
+            pool["pool_id"], status or pool["status"],
+            power=bool(pool.get("power")),
+            adaptive_solo=bool(pool.get("adaptive_solo")),
+        )
     except Exception as e:
         log.warning(f"⚠️ pool status persist failed: {e}")
 
@@ -2130,6 +2147,7 @@ def _restore_orchestrator_state() -> bool:
                     "restored": True,
                     "round": pv.round, "deltas": dict(by_pool.get(pv.pool_id, {})),
                     "power": pv.power,
+                    "adaptive_solo": bool(getattr(pv, "adaptive_solo", False)),
                 }
                 if pv.activated_at: p["activated_at"] = pv.activated_at
                 recovery = pv.recovery or {}
@@ -3094,7 +3112,7 @@ def _pool_target_optimizer(pool: dict) -> str:
     The pool activates with one shared optimizer, so every member runs the
     same algorithm and the cross-check sees the same numerical path.
     """
-    if pool.get("power") and len(pool["clients"]) == 1:
+    if (pool.get("power") or pool.get("adaptive_solo")) and len(pool["clients"]) == 1:
         native = _norm_opt((client_hardware.get(pool["clients"][0]) or {}).get("optim"))
         return "adamw8bit" if native == "adamw8bit" else "adamw_fp32"
     for c in pool["clients"]:
@@ -3699,6 +3717,9 @@ def _flag_byzantine(client_key: str, client_ip: str, reason: str):
             u["stats"]["byzantine_flags"] = u["stats"].get("byzantine_flags", 0) + 1
             u["stats"]["last_flag"] = datetime.now(timezone.utc).isoformat()
             u["stats"]["last_flag_reason"] = reason
+            _ap = globals().get("ADAPTIVE_POLICY")
+            if _ap is not None:
+                _ap.record_violation(u["stats"], reason)
             save_users_db()
     if client_ip and client_ip != "unknown":
         subnet = get_subnet(client_ip)
@@ -4243,8 +4264,8 @@ def _autocast_rank(pool_or_sig) -> int:
     return 2
 
 def _pool_target_autocast(pool: dict) -> str:
-    # Power-solo: preserve native autocast (single client, no cohort to match)
-    if pool.get("power") and len(pool["clients"]) == 1:
+    # Power-solo / adaptive-solo: preserve native autocast (single client, no cohort to match)
+    if (pool.get("power") or pool.get("adaptive_solo")) and len(pool["clients"]) == 1:
         hw = client_hardware.get(pool["clients"][0]) or {}
         native = (hw.get("autocast") or "any").lower()
         return native if native in ("bf16", "fp32") else "fp32"
@@ -4581,7 +4602,7 @@ def _activate_pool(pool: dict):
     PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx,
               steps=target_steps, batchSize=CROSS_CHECK["TARGET_BATCH_SIZE"], seqLen=MODEL_CONFIG["maxSeqLen"],
               autocast=pool_autocast, target_lr=pool_lr, target_warmup_steps=pool_warmup,
-              power_solo=bool(pool.get("power")), **pace)
+              power_solo=bool(pool.get("power")), adaptive_solo=bool(pool.get("adaptive_solo")), **pace)
     log.info(f"🎯 Pool {pool_id} activated → chunk {chunk_idx}, {len(pool['clients'])} clients, "
              f"seed {target_seed}, steps={target_steps}, "
              f"autocast={pool_autocast}, optimizer={pool_optimizer}, lr={pool_lr:g}, warmup={pool_warmup}")
@@ -4647,6 +4668,271 @@ def _run_power_solo_check(pool: dict) -> Optional[list]:
     if not survivors: return None
     log.info(f"⚡ Pool {pool_id}: power solo delta accepted (no cohort cross-check)")
     return [(p, 1.0) for _, p in survivors]
+
+# ============ ADAPTIVE REPLICATION (BOINC-STYLE) ============
+ADAPTIVE_CFG = ADAPTIVE_POLICY.config_from_env()
+ADAPTIVE_REF_FILE = CHECKPOINT_DIR / "adaptive_ref_stats.json"
+_adaptive_ref_lock = threading.Lock()
+_ADAPTIVE_REF = ADAPTIVE_POLICY.PairedRefStats.load(
+    ADAPTIVE_REF_FILE, model_size=MODEL_SIZE,
+    max_entries=ADAPTIVE_CFG.ref_window, profile_bands=ADAPTIVE_CFG.profile_bands,
+)
+
+
+def _verified_orch_submissions(uid: str) -> int:
+    _orch = globals().get("ORCH")
+    if _orch is None or not uid:
+        return 0
+    try:
+        return int(_orch.verification.verified_count_for_user(uid))
+    except Exception:
+        return 0
+
+
+def _adaptive_decide_for_client(client_key: str) -> tuple[str, dict]:
+    """Decide ``"pair"`` or ``"solo"`` for ``client_key``. Never hold pool_lock."""
+    cfg = globals().get("ADAPTIVE_CFG")
+    if cfg is None or not cfg.enabled:
+        return "pair", {"streak": 0, "pairingRate": 1.0, "reason": "disabled", "changed": False}
+    uid = _user_id_from_key(client_key)
+    if not uid:
+        return "pair", {"streak": 0, "pairingRate": 1.0, "reason": "anonymous", "changed": False}
+    orch_verified = _verified_orch_submissions(uid)
+    with users_lock:
+        if _is_user_banned(uid):
+            return "pair", {"streak": 0, "pairingRate": 1.0, "reason": "banned", "changed": False}
+        u = users_db["users"].get(uid)
+        if not u:
+            return "pair", {"streak": 0, "pairingRate": 1.0, "reason": "unknown_user", "changed": False}
+        mode, info = ADAPTIVE_POLICY.decide_assignment(
+            u["stats"], cfg, verified_submissions=orch_verified
+        )
+        if info.get("changed"):
+            save_users_db()
+    if info.get("changed"):
+        log.info(f"🎲 Adaptive replication {client_key}: {mode} "
+                 f"(reason={info['reason']}, streak={info['streak']}, rate={info['pairingRate']:.2%})")
+    return mode, info
+
+
+def _adaptive_consume_solo_grant(client_key: str) -> None:
+    """Clear sticky solo grant after activation. Never hold pool_lock."""
+    uid = _user_id_from_key(client_key)
+    if not uid:
+        return
+    with users_lock:
+        u = users_db["users"].get(uid)
+        if u and ADAPTIVE_POLICY.consume_solo_grant(u["stats"]):
+            save_users_db()
+
+
+def _client_locked_in_pool(client_key: str) -> bool:
+    """True when ``client_key`` already belongs to a live training pool or multi-peer forming pool.
+
+    Caller holds ``pool_lock``.
+    """
+    pid = client_pool_map.get(client_key)
+    if not pid:
+        return False
+    pool = pools.get(pid)
+    if pool is None:
+        return False
+    if pool.get("round", round_state["current_round"]) != round_state["current_round"]:
+        return False
+    if pool["status"] == "training":
+        tm = db["tasks"].get(pool.get("task_id") or "")
+        return bool(tm and tm.get("round") == round_state["current_round"])
+    return pool["status"] == "forming" and len(pool["clients"]) > 1
+
+
+def _adaptive_solo_start(client_key: str) -> dict:
+    """Create or reuse a single-client forming pool and activate it as adaptive-solo.
+
+    Caller holds ``pool_lock``.
+    """
+    hw_sig = _hw_signature(client_key)
+    pid = client_pool_map.get(client_key)
+    pool = pools.get(pid) if pid else None
+    if pool is not None:
+        same_round = pool.get("round", round_state["current_round"]) == round_state["current_round"]
+        if same_round and pool["status"] == "training":
+            tm = db["tasks"].get(pool.get("task_id") or "")
+            if tm and tm.get("round") == round_state["current_round"]:
+                _clear_waiting(client_key)
+                return pool
+            pools.pop(pool["pool_id"], None)
+            client_pool_map.pop(client_key, None)
+            _persist_pool_removed(pool["pool_id"])
+            pool = None
+        elif same_round and pool["status"] == "forming" and pool["clients"] == [client_key]:
+            pass
+        else:
+            pool = None
+    created = False
+    if pool is None:
+        pool_id = f"p{int(time.time()*1000)}_{secrets.token_hex(3)}"
+        pool = {"pool_id": pool_id, "clients": [client_key], "hardware_sig": hw_sig,
+                "status": "forming", "created_at": time.time(), "last_activity": time.time(),
+                "chunk_idx": None, "task_id": None, "target_seed": None, "target_autocast": None,
+                "round": round_state["current_round"], "deltas": {}, "adaptive_solo": True}
+        pools[pool_id] = pool
+        client_pool_map[client_key] = pool_id
+        _persist_pool_created(pool)
+        created = True
+    else:
+        pool["adaptive_solo"] = True
+        pool["hardware_sig"] = hw_sig
+    if _activate_pool(pool) is False:
+        if created:
+            pools.pop(pool["pool_id"], None)
+            if client_pool_map.get(client_key) == pool["pool_id"]:
+                client_pool_map.pop(client_key, None)
+            _persist_pool_removed(pool["pool_id"])
+        else:
+            pool["adaptive_solo"] = False
+        return {"pool_id": pool["pool_id"], "clients": [], "status": "forming",
+                "round": round_state["current_round"]}
+    log.info(f"🎯 {client_key}: adaptive replication solo → {pool['pool_id']}")
+    return pool
+
+
+def _adaptive_fleet_ref():
+    """Return ``(ref_vec, ref_start, mmap_to_close)`` for outer-momentum direction checks."""
+    mom = outer_momentum()
+    wte_end = _wte_param_slice_end()
+    wte_mom = wte_outer_momentum() if wte_end > 0 else mom
+    if mom <= 0.0 and wte_mom <= 0.0:
+        return None, 0, None
+    ref_start = wte_end if (wte_end > 0 and wte_mom <= 0.0 and mom > 0.0) else 0
+    g = _OUTER.get("grad")
+    if g is not None and g.numel() == MODEL_SIZE:
+        return g, ref_start, None
+    size_bytes = MODEL_SIZE * 4
+    try:
+        if OUTER_MOMENTUM_FILE.exists() and OUTER_MOMENTUM_FILE.stat().st_size == size_bytes:
+            mm = np.memmap(OUTER_MOMENTUM_FILE, dtype=np.float32, mode="r", shape=(MODEL_SIZE,))
+            return mm, ref_start, mm
+    except Exception:
+        pass
+    return None, 0, None
+
+
+def _adaptive_record_paired_reference(pool: dict, kept_paths: list[str]) -> None:
+    """Update the rolling paired-pool reference baseline from a passed paired cross-check."""
+    if not kept_paths or _delta_fingerprint is None:
+        return
+    path = kept_paths[0]
+    try:
+        df = open_delta(path, MODEL_SIZE)
+        fp = _delta_fingerprint(df, n_bands=ADAPTIVE_CFG.profile_bands)
+        if not fp.get("finite") or fp["norm"] <= 0.0:
+            return
+        md = _delta_metadata(path) or {}
+        opt_steps = _delta_opt_steps(md) or int(pool.get("target_steps") or CROSS_CHECK["TARGET_LOCAL_STEPS"])
+        with _adaptive_ref_lock:
+            if _ADAPTIVE_REF.record(norm=fp["norm"], opt_steps=opt_steps,
+                                    band_norms=fp["band_norms"], model_size=MODEL_SIZE):
+                try:
+                    _ADAPTIVE_REF.save(ADAPTIVE_REF_FILE)
+                except Exception as exc:
+                    log.warning(f"⚠️ Could not save {ADAPTIVE_REF_FILE.name}: {exc}")
+    except Exception as exc:
+        log.warning(f"⚠️ Adaptive reference update skipped for {pool.get('pool_id')}: {exc}")
+
+
+def _run_adaptive_solo_check(pool: dict) -> Optional[list]:
+    """CPU statistical gate for an adaptive-replication solo pool."""
+    pool_id = pool["pool_id"]
+    items = list(pool["deltas"].items())
+    if len(items) != 1:
+        pool["discard_reason"] = "missing_peer"
+        for _, p in items:
+            try: os.remove(p)
+            except Exception: pass
+        return None
+    ck, path = items[0]
+    cfg = ADAPTIVE_CFG
+
+    with _cross_check_lock:
+        try:
+            df = open_delta(path, MODEL_SIZE)
+        except Exception as exc:
+            log.warning(f"🚫 Adaptive solo {ck} ({pool_id}): unreadable delta ({exc}) — discarded")
+            pool["discard_reason"] = "adaptive_solo:unreadable"
+            try: os.remove(path)
+            except Exception: pass
+            uid = _user_id_from_key(ck)
+            if uid:
+                with users_lock:
+                    u = users_db["users"].get(uid)
+                    if u:
+                        ADAPTIVE_POLICY.record_violation(u["stats"], "adaptive_solo:unreadable")
+                        save_users_db()
+            return None
+
+        _is_sparse = getattr(df, "base_codec", "dense") == "sparse"
+        if not _mem_guard(0.4 if _is_sparse else 0.8, f"pool {pool_id} adaptive-solo check"):
+            pool["discard_reason"] = "memory"
+            log.error(f"❌ Pool {pool_id}: memory pressure during adaptive-solo check, DISCARDING")
+            try: os.remove(path)
+            except Exception: pass
+            return None
+
+        ref_vec, ref_start, mm_close = _adaptive_fleet_ref()
+        try:
+            if _delta_fingerprint is not None:
+                fp = _delta_fingerprint(df, n_bands=cfg.profile_bands,
+                                        ref_vec=ref_vec, ref_start=ref_start, ref_sign=-1.0)
+            else:
+                norm_val = _compute_norm_server(path, MODEL_SIZE)
+                fp = {"finite": norm_val > 0.0, "norm": norm_val, "band_norms": None, "fleet_cos": None}
+        finally:
+            if mm_close is not None:
+                try: mm_close._mmap.close()
+                except Exception: pass
+
+    md = _delta_metadata(path) or {}
+    opt_steps = _delta_opt_steps(md) or int(pool.get("target_steps") or CROSS_CHECK["TARGET_LOCAL_STEPS"])
+    with _adaptive_ref_lock:
+        verdict = ADAPTIVE_POLICY.evaluate_solo_stats(
+            norm=fp["norm"] if fp.get("finite") else 0.0,
+            opt_steps=opt_steps,
+            band_norms=fp.get("band_norms"),
+            fleet_cos=fp.get("fleet_cos"),
+            ref_stats=_ADAPTIVE_REF,
+            cfg=cfg,
+        )
+
+    uid = _user_id_from_key(ck)
+    if not verdict["accepted"]:
+        reason = verdict["reason"]
+        pool["discard_reason"] = f"adaptive_solo:{reason}"
+        log.warning(f"🚫 Pool {pool_id}: adaptive solo {ck} REJECTED ({reason}, metrics={verdict['metrics']})")
+        PUB.event("adaptive_solo_rejected", pool=pool_id, user=PUB.who(ck), reason=reason,
+                  **{k: round(v, 4) for k, v in verdict["metrics"].items() if isinstance(v, float)})
+        try: os.remove(path)
+        except Exception: pass
+        if uid:
+            with users_lock:
+                u = users_db["users"].get(uid)
+                if u:
+                    ADAPTIVE_POLICY.record_violation(u["stats"], f"adaptive_solo:{reason}")
+                    save_users_db()
+        return None
+
+    if uid:
+        orch_verified = _verified_orch_submissions(uid)
+        with users_lock:
+            u = users_db["users"].get(uid)
+            if u:
+                ADAPTIVE_POLICY.record_solo_pass(u["stats"], verified_submissions=orch_verified)
+                u["stats"]["contributions"] = u["stats"].get("contributions", 0) + 1
+                save_users_db()
+    m = verdict["metrics"]
+    log.info(f"✅ Pool {pool_id}: adaptive solo {ck} accepted ({verdict['reason']}, "
+             f"norm={m.get('norm')}, ratio={m.get('normRatio')}, "
+             f"pcos={m.get('profileCos')}, fcos={m.get('fleetCos')}, refs={m.get('refPools')})")
+    return [(path, cfg.solo_weight)]
 
 _merge_lock = threading.Lock()      # one merge at a time: the extra disk needed is bounded to ONE merged delta
 _MERGE_META_PAD = 512               # fixed-size header, rewritten in place at the end (no second copy of the file)
@@ -5396,7 +5682,7 @@ def _maybe_complete_pool(pool: dict) -> bool:
 def _rescue_deadline(pool: dict, now: float) -> Optional[float]:
     """When a rescue seat opened now would have to be done, or None if this pool can't have one."""
     if not MATCHMAKING.get("RESCUE_ENABLED", False): return None
-    if pool.get("power") or "rescue" in pool: return None
+    if pool.get("power") or pool.get("adaptive_solo") or "rescue" in pool: return None
     # Pre-migration rows cannot prove that their one replacement is unused.
     if pool.get("restored"):
         if not pool.get("recovery_known"): return None
@@ -5555,6 +5841,10 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
 
     if pool.get("power") and len(pool["clients"]) == 1:
         return _run_power_solo_check(pool)
+    if pool.get("adaptive_solo") and len(pool["clients"]) == 1:
+        _asolo = globals().get("_run_adaptive_solo_check")
+        if callable(_asolo):
+            return _asolo(pool)
     # ── Mandatory: a single delta has no second opinion and is never merged ──
     if len(client_paths) < 2:
         pool["discard_reason"] = "missing_peer"
@@ -5619,11 +5909,30 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
     if len(kept) < 2:
         pool["discard_reason"] = "cross_check"
         log.error(f"❌ Pool {pool_id}: {len(paths)}→{len(kept)} survivors — cross-check FAILED, DISCARDING")
+        if len(paths) == 2 and not flagged:
+            _ap = globals().get("ADAPTIVE_POLICY")
+            _vo = globals().get("_verified_orch_submissions")
+            if _ap is not None:
+                for ck, _p in client_paths:
+                    uid = _user_id_from_key(ck)
+                    if not uid:
+                        continue
+                    orch_v = _vo(uid) if callable(_vo) else 0
+                    with users_lock:
+                        u = users_db["users"].get(uid)
+                        if u:
+                            res = _ap.record_paired_n2_mismatch(u["stats"], verified_submissions=orch_v)
+                            save_users_db()
+                            log.info(f"🔍 Adaptive n=2 mismatch for {ck}: "
+                                     f"{'streak reset' if res['reset'] else 'paired re-check required'} "
+                                     f"(streak={res['streak']})")
         for kp in kept:
             try: os.remove(kp)
             except Exception: pass
         return None
 
+    _ap = globals().get("ADAPTIVE_POLICY")
+    _vo = globals().get("_verified_orch_submissions")
     for kp in kept:
         try:
             with open(kp, 'rb') as f:
@@ -5632,13 +5941,20 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
             nk = md.get("nodeKey", "")
             uid = _user_id_from_key(nk)
             if uid:
+                orch_v = _vo(uid) if callable(_vo) else 0
                 with users_lock:
                     u = users_db["users"].get(uid)
                     if u:
+                        if _ap is not None:
+                            _ap.record_paired_pass(u["stats"], verified_submissions=orch_v)
                         u["stats"]["contributions"] = u["stats"].get("contributions", 0) + 1
                         save_users_db()
                 log.info(f"✅ trust credited to {nk} (pool {pool_id})")
         except Exception as e: log.error(f"credit failed for {kp}: {e}")
+
+    _rec_ref = globals().get("_adaptive_record_paired_reference")
+    if callable(_rec_ref):
+        _rec_ref(pool, kept)
 
     log.info(f"✅ Pool {pool_id}: {len(paths)}→{len(kept)} survivor(s), cross-check PASSED")
     return list(zip(kept, weights))
@@ -5650,15 +5966,20 @@ def _persist_pool_verdicts(pool: dict, survivors) -> None:
     try:
         kept_paths = {item[0] for item in (survivors or [])}
         known = {s.delta_path: s for s in ORCH.submission.load_submissions(pool_id=pool["pool_id"])}
+        is_asolo = bool(pool.get("adaptive_solo")) and len(pool.get("clients", [])) == 1
+        is_psolo = bool(pool.get("power")) and len(pool.get("clients", [])) == 1
+        pass_reason = ("adaptive_solo_passed" if is_asolo
+                       else "power_solo_passed" if is_psolo else "cross_check_passed")
+        fail_reason = ("adaptive_solo_rejected" if is_asolo else "cross_check_outlier")
         for client_key, path in pool.get("deltas", {}).items():
             sub = known.get(path)
             if sub is None:
                 continue
             if path in kept_paths:
-                ORCH.verification.record(sub.submission_id, "accepted", reason="cross_check_passed",
+                ORCH.verification.record(sub.submission_id, "accepted", reason=pass_reason,
                                          evidence={"pool": pool["pool_id"], "survivors": len(kept_paths)})
             else:
-                ORCH.verification.record(sub.submission_id, "rejected", reason="cross_check_outlier",
+                ORCH.verification.record(sub.submission_id, "rejected", reason=fail_reason,
                                          evidence={"pool": pool["pool_id"], "survivors": len(kept_paths)})
     except Exception as e:
         log.warning(f"⚠️ verification persist failed: {e}")
@@ -5670,6 +5991,7 @@ def _pub_pool_result(pool: dict, survivors) -> None:
         pid = pool["pool_id"]; n_cl = len(pool["clients"]); n_sub = len(pool.get("deltas", {}))
         if not survivors:
             PUB.event("pool_discarded", pool=pid, clients=n_cl, submitted=n_sub, power_solo=bool(pool.get("power")),
+                      adaptive_solo=bool(pool.get("adaptive_solo")),
                       rescued=bool(pool.get("rescue")), restored=bool(pool.get("restored")),
                       reason=pool.get("discard_reason", "unverified"), closed_by=pool.get("closed_by"),
                       rescue_reason=(pool.get("rescue") or {}).get("reason"))
@@ -5682,7 +6004,8 @@ def _pub_pool_result(pool: dict, survivors) -> None:
         # Include every surviving delta, even when a client omitted its loss.
         work = sum(n for _, n in samples) if all(type(n) is int and n > 0 for _, n in samples) else None
         PUB.event("pool_passed", pool=pid, clients=n_cl, submitted=n_sub, survivors=len(survivors), workIds=work,
-                  power_solo=bool(pool.get("power")), rescued=bool(pool.get("rescue")))
+                  power_solo=bool(pool.get("power")), adaptive_solo=bool(pool.get("adaptive_solo")),
+                  rescued=bool(pool.get("rescue")))
     except Exception: pass
 
 # Pre-mutation base_weights digest for the active round, carried forward from the
@@ -10222,7 +10545,25 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         with pool_lock:      # atomic: nobody can slip into the pool between creation and solo activation
             pool = _power_solo_start(client_key, _matchmake(client_key, power=True))
     else:
-        pool = _matchmake(client_key)
+        _ad_dec = globals().get("_adaptive_decide_for_client")
+        _ad_lock_check = globals().get("_client_locked_in_pool")
+        _ad_mode = "pair"
+        if callable(_ad_dec) and callable(_ad_lock_check):
+            with pool_lock:
+                _locked_in = _ad_lock_check(client_key)
+            if not _locked_in:
+                _ad_mode, _ = _ad_dec(client_key)
+        if _ad_mode == "solo":
+            with pool_lock:
+                if _ad_lock_check(client_key):
+                    pool = _matchmake(client_key)
+                else:
+                    pool = _adaptive_solo_start(client_key)
+                _asolo_activated = bool(pool.get("status") == "training" and pool.get("adaptive_solo"))
+            if _asolo_activated:
+                _adaptive_consume_solo_grant(client_key)
+        else:
+            pool = _matchmake(client_key)
     with pool_lock:
         if pool["status"] == "forming":
             _fill = len(pool["clients"])
@@ -11071,6 +11412,10 @@ def auth_me(request: Request):
     if not user: raise HTTPException(401, "Invalid or expired token")
     return {"uuid": user["uuid"], "username": user["username"], "email": user.get("email"),
             "stats": user["stats"], "trustScore": compute_trust_score(user["stats"]),
+            "adaptiveReplication": ADAPTIVE_POLICY.user_adaptive_summary(
+                user["stats"], ADAPTIVE_CFG,
+                verified_submissions=_verified_orch_submissions(user["uuid"]),
+            ),
             "globalRank": compute_global_rank(user["uuid"])}
 
 @app.post("/auth/logout")
@@ -11226,6 +11571,7 @@ def chunk_state(request: Request = None, secret: str = ""):
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
             "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
             "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
+        "adaptiveReplication": {**ADAPTIVE_CFG.describe(), "refPools": _ADAPTIVE_REF.count},
         "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
             "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
             "fp32SoloDissolveS": MATCHMAKING["FP32_SOLO_DISSOLVE_S"],
@@ -11564,6 +11910,17 @@ def _reset_weights_to_init():
     _OUTER["grad"] = None
     _OUTER["wte_zeroed"] = False
     _OUTER["rounds"] = 0
+    _aref = globals().get("_ADAPTIVE_REF")
+    _alock = globals().get("_adaptive_ref_lock")
+    if _aref is not None and _alock is not None:
+        with _alock:
+            _aref.reset(MODEL_SIZE)
+    _afile = globals().get("ADAPTIVE_REF_FILE")
+    if _afile is not None:
+        try:
+            if Path(_afile).exists(): Path(_afile).unlink()
+        except OSError:
+            pass
     try:
         if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
         _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
@@ -12173,6 +12530,7 @@ def get_model_info():
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
             "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
             "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
+        "adaptiveReplication": {**ADAPTIVE_CFG.describe(), "refPools": _ADAPTIVE_REF.count},
         "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
             "formingTimeoutS": MATCHMAKING["FORMING_TIMEOUT_S"],
             "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
@@ -12453,6 +12811,12 @@ async def startup():
              f"overflow={MATCHMAKING['POOL_OVERFLOW_MAX']} (duos only) "
              f"ticket_ttl={MATCHMAKING['POOL_TIMEOUT_S']}s "
              f"complete_by={MATCHMAKING['POOL_COMPLETE_S']}s")
+    _acfg = globals().get("ADAPTIVE_CFG")
+    _aref = globals().get("_ADAPTIVE_REF")
+    if _acfg is not None and isinstance(getattr(_acfg, "min_rate", None), (int, float)):
+        log.info(f"🎲 Adaptive replication: {'ON' if _acfg.enabled else 'OFF'} "
+                 f"(min_streak={_acfg.min_streak}, min_rate={_acfg.min_rate:.0%}, "
+                 f"ref_pools={getattr(_aref, 'count', 0)}/{_acfg.min_ref_pools})")
     log.info(f"   → bf16 solo dissolve={MATCHMAKING['BF16_SOLO_DISSOLVE_S']}s, "
              f"fp32 solo dissolve={MATCHMAKING['FP32_SOLO_DISSOLVE_S']}s")
     log.info(f"🎯 Priority: FP32 pools > BF16 pools; FP32 accepts any, BF16 bf16-only")
