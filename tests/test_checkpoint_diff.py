@@ -40,6 +40,70 @@ def seeded(base, mode="periodic"):
     return publisher
 
 
+@pytest.mark.parametrize("version,hf,setting,expected", [
+    ("v1.7", True, None, "periodic"),
+    ("v1.7", True, "", "periodic"),
+    ("v1.7", True, "off", "off"),
+    ("v1.7", True, "paired", "paired"),
+    ("v1.7", True, "periodic", "periodic"),
+    ("v1.7", True, "invalid", "off"),
+    ("v1.6", True, None, "off"),
+    ("v1.6", True, "periodic", "off"),
+    ("v1.7", False, None, "off"),
+    ("v1.7", False, "periodic", "off"),
+])
+def test_publisher_configuration(monkeypatch, version, hf, setting, expected):
+    if setting is None:
+        monkeypatch.delenv("CROWDGPT_HF_PATCH_MODE", raising=False)
+    else:
+        monkeypatch.setenv("CROWDGPT_HF_PATCH_MODE", setting)
+    publisher = cp.Publisher.from_env(version, hf)
+    assert publisher.mode == expected
+    assert publisher.min_client_version == ("4.56" if expected == "periodic" else "")
+
+
+@pytest.fixture
+def periodic(tmp_path, monkeypatch):
+    monkeypatch.delenv("CROWDGPT_HF_PATCH_MODE", raising=False)
+    monkeypatch.delenv("CROWDGPT_MIN_CLIENT_VERSION", raising=False)
+    monkeypatch.setattr(server, "_HF_DIFF", cp.Publisher.from_env("v1.7", True))
+    monkeypatch.setattr(server, "MIN_CLIENT_VERSION_FILE", tmp_path / "min_client_version.json")
+    monkeypatch.setattr(server, "_min_client_version", server._load_min_client_version())
+
+
+@pytest.mark.parametrize("version", [None, "invalid", "4.55"])
+def test_periodic_requires_version_even_with_codec(periodic, monkeypatch, version):
+    headers = {"X-Client-Checkpoint-Diff": cp.CODEC, "X-Client-SPK3": server.spk3.TAG}
+    if version is not None:
+        headers["X-Client-Version"] = version
+    request = SimpleNamespace(headers=headers)
+    monkeypatch.setitem(server.round_state, "is_aggregating", False)
+    with patch.object(server, "_banned_reason", return_value=None), patch.object(server, "_matchmake") as match:
+        response = server.get_task(request, skip_weights=True)
+        assert response.status_code == 426
+        assert json.loads(response.body)["minVersion"] == "4.56"
+        match.assert_not_called()
+
+
+def test_periodic_allows_current_versions(periodic):
+    for version in ("4.56", "4.57"):
+        assert server._version_gate(SimpleNamespace(headers={"X-Client-Version": version})) is None
+
+
+def test_admin_cannot_clear_periodic_floor_or_stricter_env(periodic, monkeypatch):
+    with patch.object(server, "_admin_ok", return_value=True), patch.object(server.PUB, "event"):
+        for requested, expected in (("4.60", "4.60"), ("4.55", "4.56"), ("", "4.56")):
+            result = server.admin_force_update(min_version=requested, end_round=False)
+            assert result["minClientVersion"] == server._load_min_client_version() == expected
+            assert json.loads(server.MIN_CLIENT_VERSION_FILE.read_text())["min"] == requested
+        monkeypatch.setenv("CROWDGPT_MIN_CLIENT_VERSION", "4.58")
+        assert server.admin_force_update(min_version="", end_round=False)["minClientVersion"] == "4.58"
+        assert server._load_min_client_version() == "4.58"
+    monkeypatch.delenv("CROWDGPT_MIN_CLIENT_VERSION")
+    monkeypatch.setattr(server, "_HF_DIFF", cp.Publisher("off"))
+    assert server._load_min_client_version() == ""
+
+
 def test_default_and_cold_start_publish_full(base):
     folder, _ = base
     api = Mock()
@@ -102,8 +166,9 @@ def test_atomic_publish_verify_and_pin(tmp_path, base, mode):
         assert server._HF_REVISIONS == [entry]
 
 
-def test_intermediates_never_chain_and_manual_is_full(tmp_path, base):
-    pub = seeded(base)
+def test_intermediates_never_chain_and_manual_is_full(tmp_path, base, periodic):
+    pub = server._HF_DIFF
+    pub.remember(base[0], "a" * 40, 1, base[1], None)
     for step in (2, 3, 4):
         folder, info = snapshot(tmp_path, step)
         assert pub.prepare(folder, step, False) is None

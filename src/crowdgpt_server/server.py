@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.30"
+SERVER_VERSION = "3.31"
 
 import numpy as np
 import torch
@@ -348,8 +348,7 @@ ADMIN_SECRET = ""
 ADMIN_SECRET = ADMIN_SECRET or os.getenv("CROWDGPT_ADMIN_SECRET", "")
 os.environ.setdefault("CROWDGPT_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
 HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
-_HF_DIFF = checkpoint_diff.Publisher(
-    os.getenv("CROWDGPT_HF_PATCH_MODE", "off") if MODEL_VERSION == "v1.7" and HF_ENABLED else "off")
+_HF_DIFF = checkpoint_diff.Publisher.from_env(MODEL_VERSION, HF_ENABLED)
 
 # ============ AGGREGATION MODE ============
 # "round"  : one update per round, the N deltas of the round are token-averaged into it
@@ -3490,7 +3489,7 @@ def _banned_reason(request: Request) -> Optional[str]:
 # ============ MINIMUM CLIENT VERSION ============
 MIN_CLIENT_VERSION_FILE = CHECKPOINT_DIR / "min_client_version.json"
 _min_client_version = ""
-_block_unversioned = os.getenv("CROWDGPT_BLOCK_UNVERSIONED", "1") == "1"
+_block_unversioned = bool(_HF_DIFF.min_client_version) or os.getenv("CROWDGPT_BLOCK_UNVERSIONED", "1") == "1"
 # Deltas must carry the 4.13 projection once the anchor has passed. The version header alone
 # is not enough: a build that omits it, or a task whose createdAt the client ignored, still
 # uploads a `plain` delta and the pool silently pairs it with an `embproj1` one. The server
@@ -3514,6 +3513,12 @@ def _projection_required() -> bool:
 def _vtuple(v) -> tuple:
     try: return tuple(int(x) for x in str(v).strip().split("-")[0].split(".")[:4])
     except Exception: return ()
+
+def _effective_min_client_version(file_v: str) -> str:
+    env_v = os.getenv("CROWDGPT_MIN_CLIENT_VERSION", "").strip()
+    # The empty candidate wins if all versions are invalid or absent.
+    return max(("", env_v, file_v, _HF_DIFF.min_client_version), key=_vtuple)
+
 def _load_min_client_version() -> str:
     file_v = ""
     try:
@@ -3521,17 +3526,15 @@ def _load_min_client_version() -> str:
             file_v = str(json.loads(MIN_CLIENT_VERSION_FILE.read_text()).get("min", "")).strip()
     except Exception:
         file_v = ""
-    env_v = str(os.getenv("CROWDGPT_MIN_CLIENT_VERSION", "") or "").strip()
-    fv = _vtuple(file_v) if file_v else ()
-    ev = _vtuple(env_v) if env_v else ()
-    if ev and (not fv or ev >= fv):
-        return env_v
-    return file_v if fv else ""
+    return _effective_min_client_version(file_v)
+
 def _set_min_client_version(v: str) -> None:
     global _min_client_version
-    _min_client_version = v
+    # Persist only the operator's choice so disabling periodic removes its floor.
     tmp = MIN_CLIENT_VERSION_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps({"min": v, "set_at": time.time()})); os.replace(tmp, MIN_CLIENT_VERSION_FILE)
+    _min_client_version = _effective_min_client_version(v)
+
 _min_client_version = _load_min_client_version()
 
 def _version_gate(request: Request):
@@ -10612,7 +10615,7 @@ def get_round_status(request: Request):
                      "taskGB": round(_TASK_FLOW["streams"] * (MODEL_SIZE + ENG_PARAMS) * 2 / 1e9, 1),
                      "hfLag": max(0, int(global_step) - int(hf_revision_global_step)) if current_hf_revision else None,
                      "hfStaleSteps": HF_STALE_STEPS},
-        "minClientVersion": _min_client_version or None,
+        "minClientVersion": _min_client_version or None, "hfPatchMode": _HF_DIFF.mode,
         "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
         "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
@@ -12522,9 +12525,9 @@ def admin_force_update(request: Request = None, secret: str = "", min_version: s
             else:
                 round_state["force_end_at"] = time.time()
                 ended = "scheduled_now"
-    PUB.event("admin", action="force_update", min_version=min_version or "", round_end=ended)
-    log.warning(f"⬆️ Admin force_update: min_version={min_version or '(none)'} round_end={ended}")
-    return {"status": "ok", "minClientVersion": min_version or None, "roundEnd": ended,
+    PUB.event("admin", action="force_update", min_version=_min_client_version, round_end=ended)
+    log.warning(f"⬆️ Admin force_update: min_version={_min_client_version or '(none)'} round_end={ended}")
+    return {"status": "ok", "minClientVersion": _min_client_version or None, "roundEnd": ended,
             "blockUnversioned": _block_unversioned}
 
 @app.get("/api/admin/force_update")
@@ -13345,7 +13348,7 @@ async def startup():
     log.info(f"📦 Dataset: {dataset_info['totalChunks']} chunks")
     log.info(f"🎚️ Delta codec: ask={CLIENT_CODEC} frac={CLIENT_SPARSE_FRAC}, "
              f"dense={DENSE_DELTA_POLICY}, engram={CLIENT_ENGRAM_CODEC} ({ENGRAM_CODEC_POLICY}), "
-             f"min_client={_min_client_version or 'none'}")
+             f"min_client={_min_client_version or 'none'}, hf_patch_mode={_HF_DIFF.mode}")
     if CLIENT_CODEC == "sparse" and DENSE_DELTA_POLICY == "deprecated":
         log.warning(f"⚠️ Dense deltas are ACCEPTED (deprecated): one costs "
                     f"{MODEL_SIZE * 2 / 2**30:.2f} GB on disk, twice transiently. A peer's "
