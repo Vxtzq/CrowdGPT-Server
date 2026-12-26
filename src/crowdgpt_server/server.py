@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.25"
+SERVER_VERSION = "3.26"
 
 import numpy as np
 import torch
@@ -99,7 +99,7 @@ def read_exact(file_obj, num_bytes):
         data.extend(chunk)
     return bytes(data)
 
-from crowdgpt_server import spk3
+from crowdgpt_server import checkpoint_diff, spk3
 from crowdgpt_server.krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
                           read_engram_tail, open_delta, streaming_pairwise_sq_l2,
                           _parse_sparse as _parse_sparse_block)
@@ -329,6 +329,8 @@ ADMIN_SECRET = ""
 ADMIN_SECRET = ADMIN_SECRET or os.getenv("CROWDGPT_ADMIN_SECRET", "")
 os.environ.setdefault("CROWDGPT_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
 HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
+_HF_DIFF = checkpoint_diff.Publisher(
+    os.getenv("CROWDGPT_HF_PATCH_MODE", "off") if MODEL_VERSION == "v1.7" and HF_ENABLED else "off")
 
 # ============ AGGREGATION MODE ============
 # "round"  : one update per round, the N deltas of the round are token-averaged into it
@@ -5771,6 +5773,9 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
     if client_key in pool.get("left", ()) or client_key in pool["clients"]: return False
     if now >= rescue["deadline"]: return False
     if pool.get("restored"):
+        if (((pool.get("pinned_hf") or {}).get("checkpointDiff") or {}).get("patchOnly")
+                and not client_hardware.get(client_key, {}).get("checkpoint_diff")):
+            return False
         if not pool.get("recovery_known") or not MATCHMAKING.get("RESCUE_ENABLED"): return False
         pin = pool.get("pinned_hf")
         if not pin or not HF_ENABLED or pin.get("repo") != HF_REPO_ID: return False
@@ -6722,16 +6727,19 @@ def _get_hf_config_step(revision: Optional[str]) -> Optional[int]:
             if gs is not None: return int(gs)
     except Exception as e: log.warning(f"Could not read HF training_state.json: {e}")
     return None
-def _refresh_hf_file_info(revision: Optional[str]) -> Dict[str, Dict]:
+def _refresh_hf_file_info(revision: Optional[str], diff=None) -> Dict[str, Dict]:
     info = {}
     if not revision: return info
     remote_sha = {}
+    wanted = set(HF_WEIGHT_FILES)
+    if diff:
+        wanted.update(checkpoint_diff.patch(role) for role in checkpoint_diff.ROLES)
     try:
         r = requests.get(f"https://huggingface.co/api/models/{HF_REPO_ID}/tree/{revision}",
                          params={"recursive": "true"}, timeout=30)
         if r.ok:
             for entry in r.json():
-                if entry.get("path") in HF_WEIGHT_FILES:
+                if entry.get("path") in wanted:
                     oid = (entry.get("lfs") or {}).get("oid") or entry.get("oid")
                     if oid and len(oid) == 64: remote_sha[entry["path"]] = oid.lower()
     except Exception as e:
@@ -6745,18 +6753,22 @@ def _refresh_hf_file_info(revision: Optional[str]) -> Dict[str, Dict]:
                     info[fn] = {"size": size, "etag": r.headers.get("etag"),
                                 "sha256": remote_sha.get(fn)}
         except Exception as e: log.warning(f"Could not HEAD HF file {fn}: {e}")
+    if diff:
+        return checkpoint_diff.verified_files(info, remote_sha, diff)
     return info
 _HF_REVISIONS: List[dict] = []   # newest-first ring of recent HF commits so in-flight pools never miss on lag < 0
 HF_REVISION_RING_MAX = 8
 
 
-def _set_hf_revision(revision: Optional[str], step: int) -> bool:
+def _set_hf_revision(revision: Optional[str], step: int, diff=None) -> bool:
     global current_hf_revision, hf_revision_global_step, hf_files_info
     if not revision: return False
-    info = _refresh_hf_file_info(revision)
+    info = _refresh_hf_file_info(revision, diff) if diff else _refresh_hf_file_info(revision)
     if len(info) < len(HF_WEIGHT_FILES):
         log.warning("HF file info incomplete; HF direct downloads disabled"); return False
     entry = {"revision": revision, "step": int(step), "files": dict(info)}
+    if diff:
+        entry["checkpointDiff"] = diff
     with hf_info_lock:
         hf_files_info = info
         _HF_REVISIONS[:] = [entry] + [r for r in _HF_REVISIONS if r.get("revision") != revision][:HF_REVISION_RING_MAX - 1]
@@ -6823,10 +6835,13 @@ def _hf_metadata_from_entry(entry: dict) -> Optional[dict]:
         fi = info.get(fn)
         if not fi or not fi.get("size"):
             return None
-        files[role] = {"path": fn, "url": _hf_resolve_url(rev, fn),
+        files[role] = {"path": fn,
                        "size": int(fi["size"]), "dtype": "bf16", "layout": "flat",
                        "tensorKey": "weights", "sha256": fi.get("sha256")}
+        if not (entry.get("checkpointDiff") or {}).get("patchOnly"):
+            files[role]["url"] = _hf_resolve_url(rev, fn)
     return {"source": "huggingface", "repo": HF_REPO_ID, "revision": rev,
+            **({"checkpointDiff": entry["checkpointDiff"]} if entry.get("checkpointDiff") else {}),
             "step": int(entry["step"]), "format": "bf16", "files": files}
 
 
@@ -6946,7 +6961,7 @@ def _save_flat_safetensors_from_f32_file(out_path, f32_path, n, dtype, piece=4_0
     _drop_page_cache(f32_path)
     return sz
 
-def upload_to_huggingface(retries: int = 3) -> bool:
+def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bool:
     global last_hf_upload_time
     if not HF_ENABLED: return False
     with hf_upload_lock:
@@ -7031,10 +7046,18 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                 if _audit_jsonl.exists(): shutil.copy2(_audit_jsonl, temp_dir / "rounds.jsonl")
                 _nutrition = DATA_DIR / "nutrition.json"
                 if _nutrition.exists(): shutil.copy2(_nutrition, temp_dir / "nutrition.json")
-                commit = api.upload_folder(folder_path=str(temp_dir), repo_id=HF_REPO_ID, repo_type="model",
-                    commit_message=f"Update step {step_snap} round {round_snap}")
-                rev = _extract_commit_sha(commit) or _latest_hf_revision()
-                if rev and _set_hf_revision(rev, step_snap):
+                # Patch generation never holds _apply_lock. A retry or an archive always ships full weights.
+                diff = _HF_DIFF.prepare(temp_dir, step_snap, intermediate and not (_save_fp32 or _want_ema),
+                                        retry=attempt > 1)
+                message = f"Update step {step_snap} round {round_snap}"
+                if diff and diff["patchOnly"]:
+                    message = f"Checkpoint diff step {step_snap} from {diff['baseStep']}"
+                commit = checkpoint_diff.publish(api, CommitOperationAdd, HF_REPO_ID, temp_dir, message, diff)
+                rev = _extract_commit_sha(commit)
+                if not diff and not rev and _HF_DIFF.mode == "off":
+                    rev = _latest_hf_revision()
+                if rev and _set_hf_revision(rev, step_snap, diff):
+                    _HF_DIFF.remember(temp_dir, rev, step_snap, hf_files_info, diff)
                     last_hf_upload_time = time.time()
                     if _save_fp32: _HF_UPLOAD_TIMESTAMPS["fp32"] = last_hf_upload_time
                     if _want_ema: _HF_UPLOAD_TIMESTAMPS["ema"] = last_hf_upload_time
@@ -7694,12 +7717,12 @@ def _cleanup_tick():
         log.info(f"🧹 GC: cleaned {len(expired_tasks)} tasks + {len(stale_shards)} shards")
     gc.collect(); _trim_heap()
 
-def _bg_hf_upload_and_status():
+def _bg_hf_upload_and_status(intermediate=False):
     if not _mem_guard(2.0, "HF weights upload"):
         log.warning("⚠️ Skipping HF weights upload — memory pressure.")
         return
     try:
-        if upload_to_huggingface(retries=3): log.info("✅ HF weights synced (bg)")
+        if upload_to_huggingface(retries=3, intermediate=intermediate): log.info("✅ HF weights synced (bg)")
         else: log.warning("❌ HF sync failed (bg)")
     except Exception as e: log.error(f"❌ BG HF upload error: {e}")
     try: update_and_save_status(push_hf=True)
@@ -7908,7 +7931,7 @@ def round_watchdog():
             elif _should_periodic_hf_upload(time.time()):
                 globals()["_last_periodic_hf_attempt"] = time.time()
                 log.info(f"🤗 Triggering periodic HF bf16 sync (step={global_step}, hfStep={hf_revision_global_step}, lag={global_step - hf_revision_global_step})")
-                threading.Thread(target=_bg_hf_upload_and_status, daemon=True).start()
+                threading.Thread(target=_bg_hf_upload_and_status, args=(True,), daemon=True).start()
         except Exception as e:
             log.error(f"❌ round_watchdog error: {e}")
             import traceback; traceback.print_exc()
@@ -10463,6 +10486,9 @@ def _reconcile_training_assignment(client_key: str, reported_kernel: str) -> boo
 
 @app.get("/fl/task")
 def get_task(request: Request, format: str = "bf16", skip_weights: bool = False):
+    supports_patches = skip_weights and request.headers.get("X-Client-Checkpoint-Diff") == "xor-zlib-v1"
+    if getattr(globals().get("_HF_DIFF"), "mode", None) == "periodic" and not supports_patches:
+        raise HTTPException(status_code=426, detail="This coordinator requires verified HF checkpoint diffs")
     if USE_SPK3 and request.headers.get("X-Client-SPK3") != spk3.TAG:
         raise HTTPException(status_code=426, detail="This coordinator requires Crowd v1.7 SPK3 support")
     if round_state.get("is_aggregating", False):
@@ -10512,6 +10538,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "engram": request.headers.get("X-Client-Engram", "1") != "0",
         "engram_codec": (request.headers.get("X-Client-Engram-Codec") or "bf16").strip().lower(),
         "compiled": _parse_bool_header(request.headers.get("X-Client-Compiled")),
+        "checkpoint_diff": supports_patches,
         "supports_target_lr": _parse_bool_header(request.headers.get("X-Client-Target-Lr")) is True,
         "supports_target_warmup": _parse_bool_header(request.headers.get("X-Client-Target-Warmup")) is True,
         "model_versions": sorted(_parse_client_model_versions(request.headers.get("X-Client-Model-Versions"))),
@@ -10611,6 +10638,9 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         pool_id = pool["pool_id"]
         pool_size = len(pool["clients"])
         pool_base_step = pool.get("base_step")
+        # A restored pool may pin a patch-only commit even after periodic mode is disabled.
+        if not supports_patches and ((pool.get("pinned_hf") or {}).get("checkpointDiff") or {}).get("patchOnly"):
+            raise HTTPException(status_code=426, detail="This task requires verified HF checkpoint diffs")
         _note_task_issued(client_key, pool)
         _issue_ticket(client_key, task_id)
         metadata = _build_task_payload(pool, client_key)
