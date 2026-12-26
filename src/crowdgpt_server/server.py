@@ -7344,7 +7344,14 @@ def handle_checkpoints():
         globals()["_LAST_SAVED_STEP"] = int(global_step)
         if globals().get("WSD"):
             _record_wsd_checkpoint()
-        _meta_path = CHECKPOINT_DIR / f"model_step_{global_step}.json"
+        _ckpt_root = os.path.normpath(os.path.abspath(str(CHECKPOINT_DIR)))
+        _ckpt_prefix = _ckpt_root if _ckpt_root.endswith(os.sep) else _ckpt_root + os.sep
+        def _ckpt_file(name: str) -> Path:
+            full = os.path.normpath(os.path.join(_ckpt_root, name))
+            if not full.startswith(_ckpt_prefix):
+                raise ValueError("Invalid checkpoint path")
+            return Path(full)
+        _meta_path = _ckpt_file(f"model_step_{global_step}.json")
         _meta_obj = {"globalStep": global_step, "savedAt": datetime.now(timezone.utc).isoformat(),
                      "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
                      **(_wsd_metadata() if globals().get("WSD") else {})}
@@ -7352,7 +7359,7 @@ def handle_checkpoints():
         if callable(_wja):
             _wja(_meta_path, _meta_obj)
         else:
-            _tmp_meta = _meta_path.with_suffix(".json.tmp")
+            _tmp_meta = _ckpt_file(f"model_step_{global_step}.json.tmp")
             with open(_tmp_meta, 'w', encoding='utf-8') as f:
                 json.dump(_meta_obj, f, indent=2); f.flush(); os.fsync(f.fileno())
             os.replace(_tmp_meta, _meta_path)

@@ -144,6 +144,43 @@ class AtomicStateAndLocksTests(unittest.TestCase):
             self.assertTrue(target.exists())
             self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
 
+    def test_handle_checkpoints_writes_metadata_atomically_inside_checkpoint_dir(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "ckpts"
+            ckpt.mkdir()
+            calls = []
+            real_wja = server._write_json_atomic
+
+            def spy_wja(path, obj):
+                calls.append(Path(path))
+                return real_wja(path, obj)
+
+            for use_wja in (True, False):
+                with self.subTest(use_wja=use_wja):
+                    calls.clear()
+                    step = 7 if use_wja else 8
+                    with (mock.patch.object(server, "CHECKPOINT_DIR", ckpt),
+                          mock.patch.object(server, "LATEST_CHECKPOINT_FILE", ckpt / "model_latest.bin"),
+                          mock.patch.object(server, "ENGRAM_CHECKPOINT_FILE", ckpt / "engram_latest.bin"),
+                          mock.patch.object(server, "MODEL_SIZE", 4),
+                          mock.patch.object(server, "ENG_PARAMS", 2),
+                          mock.patch.object(server, "global_weights", server.torch.zeros(4)),
+                          mock.patch.object(server, "global_engram_weights", server.torch.zeros(2)),
+                          mock.patch.object(server, "global_step", step),
+                          mock.patch.object(server, "WSD", None),
+                          mock.patch.object(server, "_trim_heap", lambda: 0.0),
+                          mock.patch.object(server, "_write_json_atomic", spy_wja if use_wja else None)):
+                        server.handle_checkpoints()
+                    meta = ckpt / f"model_step_{step}.json"
+                    self.assertTrue(meta.exists())
+                    data = json.loads(meta.read_text(encoding="utf-8"))
+                    self.assertEqual(data["globalStep"], step)
+                    self.assertEqual(list(ckpt.glob("*.tmp")), [])
+                    if use_wja:
+                        self.assertEqual(len(calls), 1)
+                        self.assertEqual(calls[0].resolve(), meta.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
