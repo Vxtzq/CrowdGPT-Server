@@ -68,6 +68,17 @@ def _encode(old, new, out, base_hash):
 class Publisher:
     """One local full base, never a chain. A restart always seeds a fresh full base."""
 
+    @classmethod
+    def from_env(cls, model_version, hf_enabled):
+        if model_version != "v1.7" or not hf_enabled:
+            return cls("off")
+        return cls(os.getenv("CROWDGPT_HF_PATCH_MODE", "").strip() or "paired")
+
+    @property
+    def min_client_version(self):
+        # Only periodic can publish a revision without full target weights.
+        return "4.56" if self.mode == "periodic" else ""
+
     def __init__(self, mode):
         self.mode = mode if mode in ("paired", "periodic") else "off"
         self.anchor = None
