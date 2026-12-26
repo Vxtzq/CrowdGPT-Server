@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.26"
+SERVER_VERSION = "3.27"
 
 import numpy as np
 import torch
@@ -4821,6 +4821,26 @@ def _adaptive_fleet_ref():
     return None, 0, None
 
 
+def _adaptive_pool_schedule(pool: dict, md: Optional[dict]) -> tuple[int, int, float]:
+    """Return ``(opt_steps, warmup_steps, target_lr)`` for adaptive-solo norm scaling."""
+    opt_steps = (_delta_opt_steps(md)
+                 or _round_ref_steps(pool.get("target_steps") or CROSS_CHECK["TARGET_LOCAL_STEPS"])
+                 or 1)
+    raw_wu = pool.get("target_warmup_steps")
+    try:
+        warmup_steps = max(0, int(raw_wu)) if raw_wu is not None else 0
+    except (TypeError, ValueError):
+        warmup_steps = 0
+    raw_lr = pool.get("target_lr")
+    try:
+        target_lr = float(raw_lr) if raw_lr is not None else float(LEGACY_CLIENT_LR)
+        if not math.isfinite(target_lr) or target_lr <= 0.0:
+            target_lr = float(LEGACY_CLIENT_LR)
+    except (TypeError, ValueError):
+        target_lr = float(LEGACY_CLIENT_LR)
+    return opt_steps, warmup_steps, target_lr
+
+
 def _adaptive_record_paired_reference(pool: dict, kept_paths: list[str]) -> None:
     """Update the rolling paired-pool reference baseline from a passed paired cross-check."""
     if not kept_paths or _delta_fingerprint is None:
@@ -4832,10 +4852,12 @@ def _adaptive_record_paired_reference(pool: dict, kept_paths: list[str]) -> None
         if not fp.get("finite") or fp["norm"] <= 0.0:
             return
         md = _delta_metadata(path) or {}
-        opt_steps = _delta_opt_steps(md) or int(pool.get("target_steps") or CROSS_CHECK["TARGET_LOCAL_STEPS"])
+        opt_steps, warmup_steps, target_lr = _adaptive_pool_schedule(pool, md)
         with _adaptive_ref_lock:
             if _ADAPTIVE_REF.record(norm=fp["norm"], opt_steps=opt_steps,
-                                    band_norms=fp["band_norms"], model_size=MODEL_SIZE):
+                                    band_norms=fp["band_norms"],
+                                    warmup_steps=warmup_steps, target_lr=target_lr,
+                                    model_size=MODEL_SIZE):
                 try:
                     _ADAPTIVE_REF.save(ADAPTIVE_REF_FILE)
                 except Exception as exc:
@@ -4896,7 +4918,7 @@ def _run_adaptive_solo_check(pool: dict) -> Optional[list]:
                 except Exception: pass
 
     md = _delta_metadata(path) or {}
-    opt_steps = _delta_opt_steps(md) or int(pool.get("target_steps") or CROSS_CHECK["TARGET_LOCAL_STEPS"])
+    opt_steps, warmup_steps, target_lr = _adaptive_pool_schedule(pool, md)
     with _adaptive_ref_lock:
         verdict = ADAPTIVE_POLICY.evaluate_solo_stats(
             norm=fp["norm"] if fp.get("finite") else 0.0,
@@ -4905,6 +4927,8 @@ def _run_adaptive_solo_check(pool: dict) -> Optional[list]:
             fleet_cos=fp.get("fleet_cos"),
             ref_stats=_ADAPTIVE_REF,
             cfg=cfg,
+            warmup_steps=warmup_steps,
+            target_lr=target_lr,
         )
 
     uid = _user_id_from_key(ck)
