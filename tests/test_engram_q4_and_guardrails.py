@@ -197,6 +197,7 @@ class EngramGuardrailAndVersionGateTests(unittest.TestCase):
             "Request": object, "Response": _DummyResponse, "log": log,
             "MIN_CLIENT_VERSION_FILE": tmpdir / "min_client_version.json",
             "_min_client_version": min_ver,
+            "_HF_DIFF": SimpleNamespace(min_client_version=""),
             "_block_unversioned": True,
             "CLIENT_ENGRAM_CODEC": engram_codec,
             "ENGRAM_CODEC_POLICY": policy,
@@ -206,7 +207,7 @@ class EngramGuardrailAndVersionGateTests(unittest.TestCase):
             "get_client_key": lambda req: req.headers.get("X-Test-Key", "peer1"),
         }
         return _load_server_funcs(
-            ("_vtuple", "_load_min_client_version", "_version_gate",
+            ("_vtuple", "_effective_min_client_version", "_load_min_client_version", "_version_gate",
              "_mark_engram_liar", "_engram_liar_age", "_engram_codec_gate"),
             ns,
         )

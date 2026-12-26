@@ -4,15 +4,17 @@ This feature changes the coordinator-to-Hugging Face publication and the subsequ
 
 ## Rollout
 
-Choose `CROWDGPT_HF_PATCH_MODE` before starting the coordinator. Only a v1.7 run with HF publishing enabled uses this setting.
+Starting with server 3.32, a v1.7 coordinator with HF publishing enabled selects `paired` automatically so updated Python clients (4.56+) can download smaller verified patches while unmodified WebGPU browser, Rust and older clients keep reading full weights. Check `hfPatchMode` and `minClientVersion` in `/fl/round_status`. Other models and servers without HF publishing stay in `off` mode.
 
 | Mode | HF publication | Compatibility |
 | --- | --- | --- |
-| `off` (default) | Ordinary full weights, no patch work | All existing clients |
-| `paired` | Full weights plus patches when smaller | Old clients read the full files. Updated clients with a matching cache can save bandwidth. **Increases publisher traffic** |
-| `periodic` | At most three patch-only watchdog commits per full base | Requires metadata-only requests with `X-Client-Checkpoint-Diff: xor-zlib-v1` for all tasks. Other clients receive HTTP 426 even on a full step |
+| `off` | Ordinary full weights, no patch work | No extra client requirement |
+| `paired` (v1.7 with HF default) | Full weights plus patches when smaller | Browser, Rust and older clients read the full files. Updated Python clients (4.56+) with a matching cache can save bandwidth. **Increases publisher traffic** |
+| `periodic` | At most three patch-only watchdog commits per full base | Requires client 4.56+ and metadata-only requests with `X-Client-Checkpoint-Diff: xor-zlib-v1` for all tasks. Other clients (including unmodified browser and Rust trainers) receive HTTP 426 even on a full step |
 
-Start with the updated Python client and `paired`. Check reconstruction times, cache hit rates and bandwidth before considering `periodic`. Other clients, including unmodified browser and Rust trainers, cannot join a periodic coordinator. A Python client can set `CROWDGPT_CHECKPOINT_DIFF=0` for full downloads in paired mode.
+Set `CROWDGPT_HF_PATCH_MODE=periodic` before startup only once every active trainer supports verified checkpoint diffs, or `off` to disable patch generation. A Python client can set `CROWDGPT_CHECKPOINT_DIFF=0` for full downloads in paired mode.
+
+Periodic mode requires a version header even with `CROWDGPT_BLOCK_UNVERSIONED=0`. A higher `CROWDGPT_MIN_CLIENT_VERSION` or saved admin minimum still applies. Clearing the admin minimum leaves the automatic floor and any environment minimum in effect. The automatic floor is never written to disk.
 
 A restart clears the in-memory anchor. The first subsequent upload is full. A full publication retains one local hard-linked copy of the exact BF16 bytes in `checkpoints/.hf-bf16-base` (allow another 2.02 GB on v1.7). The anchor is checked while encoding. Both files must have the same size as their respective bases, change content and save at least 10% each. A missing or damaged base, low space, unchanged role, failed compression or retry selects a full upload. Manual and round uploads and publications containing FP32 or EMA weights always include full files. Encoding runs outside the model update lock.
 
