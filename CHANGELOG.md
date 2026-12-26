@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.30 - 2026-12-26
+
+### Fixed
+- Near the end of a round and when seating a rescue partner, the coordinator now plans on 75% of a client's measured speed instead of all of it, and a pool whose slowest member needs longer than usual for its two minimum optimizer steps gets a longer deadline, up to the pool timeout, so fewer pools are dropped for a missing partner (#173).
+
 ## 3.29 - 2026-12-26
 
 ### Changed

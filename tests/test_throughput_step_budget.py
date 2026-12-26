@@ -253,9 +253,45 @@ class RoundCapUnmeasuredTest(_Base):
         ns["client_hardware"] = {"c1": {"bs": BS, "tok_s": None, "backend": "ROCM"},
                                  "c2": {"bs": BS, "tok_s": 9000.0, "backend": "CUDA"}}
         steps, note = ns["_round_step_cap"]("pool_t", ["c1", "c2"], 5000)
-        fit = int(3300 * UNMEASURED // (BS * SEQ)) // ACCUM * ACCUM
+        fit = int(3300 * 0.75 * UNMEASURED // (BS * SEQ)) // ACCUM * ACCUM
         self.assertEqual(steps, fit)
         self.assertIn(f"(unmeasured assumed {UNMEASURED:.0f} tok/s)", note)
+
+    def test_round_cap_applies_speed_margin_and_respects_custom_fraction(self):
+        ns = self._ns_with_round_left(left_s=1505.0)  # ~1205 s after 300 s margin
+        ns["client_hardware"] = {"c1": {"bs": BS, "tok_s": 4096.0, "backend": "CUDA"}}
+        steps_default, _ = ns["_round_step_cap"]("pool_t", ["c1"], 5000)
+        self.assertEqual(steps_default, int(1205 * 0.75) // ACCUM * ACCUM)
+        ns["MATCHMAKING"]["ROUND_BUDGET_FRACTION"] = 1.0
+        steps_full, _ = ns["_round_step_cap"]("pool_t", ["c1"], 5000)
+        self.assertEqual(steps_full, 1205 // ACCUM * ACCUM)
+
+    def test_slow_floor_extends_pool_complete_s_within_pool_timeout(self):
+        ns = _load()
+        ns["MATCHMAKING"]["POOL_TIMEOUT_S"] = 4 * 3600
+        ns["MATCHMAKING"]["RESCUE_DL_MARGIN_S"] = 300
+        ns["client_hardware"] = {
+            "c1": {"vram_gb": 16.0, "bs": BS, "tok_s": 12.0, "backend": "CPU"},
+            "c2": {"vram_gb": 16.0, "bs": BS, "tok_s": 200.0, "backend": "CPU"},
+        }
+        pool = {"pool_id": "pool_slow", "clients": ["c1", "c2"]}
+        with self.assertLogs("test_throughput_step_budget", level="WARNING"):
+            ok = ns["_activate_pool"](pool)
+        self.assertTrue(ok)
+        self.assertEqual(pool["target_steps"], 2 * ACCUM)
+        # 16 steps * 4096 tok / 12 tok/s = 5461 s; at 0.75 margin -> 7282 + 300 = 7582 s > 4500 s
+        self.assertGreater(pool.get("complete_s", 0), POOL_COMPLETE_S)
+        self.assertLessEqual(pool["complete_s"], 4 * 3600)
+
+        # Normal-speed pool does not extend complete_s beyond POOL_COMPLETE_S.
+        ns2 = _load()
+        ns2["client_hardware"] = {
+            "c1": {"vram_gb": 16.0, "bs": BS, "tok_s": 900.0, "backend": "MPS"},
+            "c2": {"vram_gb": 16.0, "bs": BS, "tok_s": 900.0, "backend": "MPS"},
+        }
+        pool_fast = {"pool_id": "pool_fast", "clients": ["c1", "c2"]}
+        self.assertTrue(ns2["_activate_pool"](pool_fast))
+        self.assertNotIn("complete_s", pool_fast)
 
     def test_assumed_rate_zero_leaves_the_count_alone(self):
         ns = self._ns_with_round_left(left_s=3600.0, unmeasured=0.0)
@@ -368,13 +404,12 @@ class PerPrecisionThroughputTest(_Base):
         self.assertEqual(ns_warm["PUB"].events[-1][1]["tok_s"], 1685)
 
     def test_round_boundary_cap_uses_pool_precision_rate(self):
-        # 1800 s left -> 1500 s usable after 300 s margin.
-        # At bf16=5100: fits 1864 steps; at fp32=2120: fits 776 steps.
+        # 1800 s left -> 1500 s usable after 300 s margin, scaled by 0.75 speed headroom.
         hw = {"vram_gb": 43.4, "tok_s": 2120.0, "tok_s_bf16": 5100.0, "tok_s_fp32": 2120.0}
         bf16_steps, _ = self._activate_hw([hw, hw], autocast="bf16", left_s=1800.0)
         fp32_steps, _ = self._activate_hw([hw, hw], autocast="fp32", left_s=1800.0)
-        expected_bf16 = int(1500 * 5100.0 // (BS * SEQ)) // ACCUM * ACCUM
-        expected_fp32 = int(1500 * 2120.0 // (BS * SEQ)) // ACCUM * ACCUM
+        expected_bf16 = int(1500 * 0.75 * 5100.0 // (BS * SEQ)) // ACCUM * ACCUM
+        expected_fp32 = int(1500 * 0.75 * 2120.0 // (BS * SEQ)) // ACCUM * ACCUM
         self.assertEqual(bf16_steps, expected_bf16)
         self.assertEqual(fp32_steps, expected_fp32)
         self.assertGreater(bf16_steps, fp32_steps)
