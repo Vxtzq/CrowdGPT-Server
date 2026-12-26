@@ -145,7 +145,8 @@ def judge(base_loss: float, candidate_loss: float, margin: float) -> tuple[bool,
     Equality and improvement are accepted: the gate exists to catch submissions
     that damage the model, not to reward submissions that happen to help.
     """
-    if not math.isfinite(candidate_loss):
+    if not (math.isfinite(float(candidate_loss)) and math.isfinite(float(base_loss))
+            and math.isfinite(float(margin))):
         return False, float("inf")
     regression = float(candidate_loss) - float(base_loss)
     return (regression <= float(margin)), regression
@@ -315,30 +316,52 @@ def select_by_objective(paths, *, open_delta, model_size, evaluate=None,
     for d in readable:
         sid = getattr(d, "path", str(d))
         advisory = {"tokens": getattr(d, "tokens", None)}
-        if evaluate is None or (base_loss is None and base_windows is None):
+        if evaluate is None or (base_loss is None and not base_windows):
             verdicts.append(accept_unmeasured(sid, advisory=advisory))
             continue
-        if base_windows:
-            try:
-                cand = evaluate(sid)
-            except Exception as exc:                      # a delta we cannot replay
-                verdicts.append(Verdict(sid, False, "replay_failed",
-                                        advisory={**advisory, "error": str(exc)}))
-                continue
-            if isinstance(cand, (list, tuple)) and len(cand) == len(base_windows):
-                accepted, mean_delta, margin_used = judge_paired(
-                    base_windows, cand, bf16_band=bf16_band)
-                verdicts.append(Verdict(
-                    sid, accepted, "accepted" if accepted else "held_out_regression",
-                    base_loss=sum(base_windows) / len(base_windows),
-                    candidate_loss=sum(cand) / len(cand),
-                    regression=mean_delta, margin=margin_used,
-                    advisory={**advisory, "windows": len(cand), "paired": True,
-                              "bf16Band": bf16_band}))
-                continue
-        verdicts.append(verdict_by_replay(sid, lambda p=sid: evaluate(p),
-                                          base_loss=base_loss, margin=margin,
-                                          advisory=advisory))
+        try:
+            cand = evaluate(sid)
+        except Exception as exc:                      # a delta we cannot replay
+            verdicts.append(Verdict(sid, False, "replay_failed",
+                                    advisory={**advisory, "error": str(exc)}))
+            continue
+        if base_windows and isinstance(cand, (list, tuple)) and len(cand) == len(base_windows):
+            accepted, mean_delta, margin_used = judge_paired(
+                base_windows, cand, bf16_band=bf16_band)
+            verdicts.append(Verdict(
+                sid, accepted, "accepted" if accepted else "held_out_regression",
+                base_loss=sum(base_windows) / len(base_windows),
+                candidate_loss=sum(cand) / len(cand),
+                regression=mean_delta, margin=margin_used,
+                advisory={**advisory, "windows": len(cand), "paired": True,
+                          "bf16Band": bf16_band}))
+            continue
+        try:
+            if isinstance(cand, (list, tuple)):
+                if not cand:
+                    raise ValueError("empty window losses")
+                cand_scalar = sum(float(x) for x in cand) / len(cand)
+            else:
+                cand_scalar = float(cand)
+            eff_base = (float(base_loss) if base_loss is not None
+                        else sum(float(x) for x in base_windows) / len(base_windows))
+            eff_margin = (float(margin) if margin is not None
+                          else max(DEFAULT_FLOOR, float(bf16_band)))
+        except (TypeError, ValueError) as exc:
+            verdicts.append(Verdict(sid, False, "replay_failed",
+                                    advisory={**advisory, "error": str(exc)}))
+            continue
+        accepted, regression = judge(eff_base, cand_scalar, eff_margin)
+        verdicts.append(Verdict(
+            submission_id=sid,
+            accepted=accepted,
+            reason="accepted" if accepted else "held_out_regression",
+            base_loss=eff_base,
+            candidate_loss=cand_scalar,
+            regression=regression,
+            margin=eff_margin,
+            advisory=dict(advisory),
+        ))
     kept = [(d, v) for d, v in zip(readable, verdicts) if v.accepted]
     rejected = [d for d, v in zip(readable, verdicts) if not v.accepted]
     if not kept:

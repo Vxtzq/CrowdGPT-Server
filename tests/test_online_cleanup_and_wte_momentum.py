@@ -106,7 +106,7 @@ class InflightDeltaCleanupProtectionTests(unittest.TestCase):
             "round_state": {"is_aggregating": False},
             "_auth_rate_lock": threading.Lock(),
             "_register_attempts": {}, "_login_attempts": {},
-            "_reset_requests": {}, "_reset_attempts": {},
+            "_reset_requests": {}, "_reset_attempts": {}, "_proposal_create_attempts": {}, "_proposal_vote_attempts": {},
             "active_clients": {}, "_WAITERS": {},
             "client_hardware": {}, "client_last_submit": {},
             "blacklisted_subnets": {}, "banned_client_keys": {}, "banned_users": {},

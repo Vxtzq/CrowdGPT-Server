@@ -9,6 +9,7 @@ returns the same values.
 """
 import json
 import math
+import os
 import struct
 import torch
 import numpy as np
@@ -614,7 +615,7 @@ def sparse_dot(i, vi, j, vj):
     hit = j[pp] == ip
     if not bool(hit.any()):
         return 0.0
-    return float((vi[ok][hit] * vj[pp[hit]]).sum().item())
+    return float((vi[ok][hit].double() * vj[pp[hit]].double()).sum().item())
 
 
 def _sparse_pairwise_sq_l2(dfs, max_ram_bytes=None):
@@ -835,6 +836,8 @@ def stream_add_base_delta_pair(weights, w_scale, extra, e_scale, df):
     extra[: df.model_size] += v * e_scale
 
 def read_engram_tail(df, dim):
+    if dim <= 0:
+        return None, None
     with open(df.path, "rb") as f:
         f.seek(df.base_offset + df.base_bytes)
         raw = f.read(4)
@@ -843,9 +846,85 @@ def read_engram_tail(df, dim):
         count = struct.unpack("<I", raw)[0]
         if count == 0:
             return None, None
-        idx = np.frombuffer(f.read(count * 4), dtype=np.uint32)
-        vals = torch.frombuffer(bytearray(f.read(count * dim * 2)), dtype=torch.uint16).view(torch.bfloat16).reshape(-1, dim)
+        remaining = os.fstat(f.fileno()).st_size - f.tell()
+        if remaining < count * (4 + dim * 2):
+            return None, None
+        idx_bytes = f.read(count * 4)
+        if len(idx_bytes) != count * 4:
+            return None, None
+        val_bytes = f.read(count * dim * 2)
+        if len(val_bytes) != count * dim * 2:
+            return None, None
+        idx = np.frombuffer(idx_bytes, dtype=np.uint32).copy()
+        vals = torch.frombuffer(bytearray(val_bytes), dtype=torch.uint16).view(torch.bfloat16).reshape(count, dim)
     return idx, vals
+
+def delta_fingerprint(df, *, n_bands=16, ref_vec=None, ref_start=0, ref_sign=-1.0,
+                      chunk_params=4_000_000):
+    """Single-pass streaming CPU fingerprint of a base delta (dense, SPK1, SPK2, or SPK3).
+
+    Computes total L2 norm, a coarse ``n_bands`` energy profile across the flat
+    parameter vector, and (when ``ref_vec`` is supplied and non-zero) directional
+    cosine similarity against ``ref_sign * ref_vec[ref_start:]`` in ~16 MB RAM.
+    """
+    n_bands = max(1, int(n_bands))
+    model_size = int(df.model_size)
+    empty = {"finite": False, "norm": 0.0, "band_norms": [0.0] * n_bands, "fleet_cos": None}
+    if model_size <= 0:
+        return empty
+    ref_start = max(0, min(model_size, int(ref_start or 0)))
+    band_sq = [0.0] * n_bands
+    total_sq = 0.0
+    ref_dot = 0.0
+    ref_d_sq = 0.0
+    ref_r_sq = 0.0
+    reader = None
+    try:
+        reader = open_base_delta_band_reader(df)
+        buf_len = min(max(1, int(chunk_params)), model_size)
+        scratch = torch.zeros(buf_len, dtype=torch.float32)
+        for b in range(n_bands):
+            b0 = (b * model_size) // n_bands
+            b1 = ((b + 1) * model_size) // n_bands
+            for off in range(b0, b1, buf_len):
+                end = min(b1, off + buf_len)
+                buf = scratch[: end - off].zero_()
+                reader.accumulate_band(off, end, buf, 1.0)
+                if not bool(torch.isfinite(buf).all()):
+                    return empty
+                d_f64 = buf.double()
+                sub_sq = float(torch.sum(d_f64 * d_f64).item())
+                band_sq[b] += sub_sq
+                total_sq += sub_sq
+                if ref_vec is not None and end > ref_start:
+                    lo = max(off, ref_start)
+                    d_sub = d_f64[lo - off : end - off]
+                    r_raw = ref_vec[lo:end]
+                    if isinstance(r_raw, torch.Tensor):
+                        r_sub = r_raw.detach().to(device="cpu", dtype=torch.float64)
+                    else:
+                        r_sub = torch.from_numpy(np.asarray(r_raw, dtype=np.float64))
+                    if bool(torch.isfinite(r_sub).all()):
+                        ref_dot += float(torch.sum(d_sub * (r_sub * float(ref_sign))).item())
+                        ref_d_sq += float(torch.sum(d_sub * d_sub).item())
+                        ref_r_sq += float(torch.sum(r_sub * r_sub).item())
+    except Exception:
+        return empty
+    finally:
+        if reader is not None:
+            try:
+                reader.close()
+            except Exception:
+                pass
+    fleet_cos = None
+    if ref_vec is not None and ref_d_sq > 0.0 and ref_r_sq > 0.0:
+        fleet_cos = max(-1.0, min(1.0, ref_dot / math.sqrt(ref_d_sq * ref_r_sq)))
+    return {
+        "finite": True,
+        "norm": math.sqrt(max(0.0, total_sq)),
+        "band_norms": [math.sqrt(max(0.0, s)) for s in band_sq],
+        "fleet_cos": fleet_cos,
+    }
 
 def plan_round(*args, **kwargs):
     return None
