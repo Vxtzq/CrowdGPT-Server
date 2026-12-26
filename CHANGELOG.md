@@ -7,7 +7,7 @@ server.py and adds its entry here, and the running server shows its version in `
 ## 3.32 - 2026-12-26
 
 ### Changed
-- Crowd-v1.7 coordinators publishing weights to Hugging Face now default to periodic checkpoint patches and require a compatible client at version 4.56 or newer. Set `CROWDGPT_HF_PATCH_MODE=off` or `paired` to keep full downloads available (#175).
+- Crowd-v1.7 coordinators publishing weights to Hugging Face now default to paired checkpoint patches, keeping full weights available for WebGPU browser, Rust and older clients while letting 4.56+ Python clients download smaller verified diffs. Set `CROWDGPT_HF_PATCH_MODE=periodic` (requires client 4.56+ with patch support) or `off` to override (#175).
 
 ## 3.31 - 2026-12-26
 

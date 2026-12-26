@@ -41,15 +41,17 @@ def seeded(base, mode="periodic"):
 
 
 @pytest.mark.parametrize("version,hf,setting,expected", [
-    ("v1.7", True, None, "periodic"),
-    ("v1.7", True, "", "periodic"),
+    ("v1.7", True, None, "paired"),
+    ("v1.7", True, "", "paired"),
     ("v1.7", True, "off", "off"),
     ("v1.7", True, "paired", "paired"),
     ("v1.7", True, "periodic", "periodic"),
     ("v1.7", True, "invalid", "off"),
     ("v1.6", True, None, "off"),
+    ("v1.6", True, "paired", "off"),
     ("v1.6", True, "periodic", "off"),
     ("v1.7", False, None, "off"),
+    ("v1.7", False, "paired", "off"),
     ("v1.7", False, "periodic", "off"),
 ])
 def test_publisher_configuration(monkeypatch, version, hf, setting, expected):
@@ -62,9 +64,20 @@ def test_publisher_configuration(monkeypatch, version, hf, setting, expected):
     assert publisher.min_client_version == ("4.56" if expected == "periodic" else "")
 
 
+def test_paired_default_has_no_version_floor_for_browser_or_older_clients(tmp_path, monkeypatch):
+    monkeypatch.delenv("CROWDGPT_HF_PATCH_MODE", raising=False)
+    monkeypatch.delenv("CROWDGPT_MIN_CLIENT_VERSION", raising=False)
+    monkeypatch.setattr(server, "_HF_DIFF", cp.Publisher.from_env("v1.7", True))
+    monkeypatch.setattr(server, "MIN_CLIENT_VERSION_FILE", tmp_path / "min_client_version.json")
+    monkeypatch.setattr(server, "_min_client_version", server._load_min_client_version())
+    assert server._HF_DIFF.mode == "paired"
+    assert server._load_min_client_version() == ""
+    assert server._version_gate(SimpleNamespace(headers={"X-Client-Version": "4.55"})) is None
+
+
 @pytest.fixture
 def periodic(tmp_path, monkeypatch):
-    monkeypatch.delenv("CROWDGPT_HF_PATCH_MODE", raising=False)
+    monkeypatch.setenv("CROWDGPT_HF_PATCH_MODE", "periodic")
     monkeypatch.delenv("CROWDGPT_MIN_CLIENT_VERSION", raising=False)
     monkeypatch.setattr(server, "_HF_DIFF", cp.Publisher.from_env("v1.7", True))
     monkeypatch.setattr(server, "MIN_CLIENT_VERSION_FILE", tmp_path / "min_client_version.json")

@@ -55,8 +55,8 @@ docker compose up -d --build
 |---|---|---|
 | `CROWDGPT_ADMIN_SECRET` | Yes | Secret for the `/api/admin/*` routes |
 | `HF_TOKEN` | To publish | Hugging Face write token for the weight uploads |
-| `CROWDGPT_HF_PATCH_MODE` | Optional | [Verified checkpoint patches](docs/CHECKPOINT_DELTAS.md). Defaults to `periodic` for v1.7 with HF uploads, otherwise `off`. Use `paired` or `off` to support clients without patches. |
-| `CROWDGPT_MIN_CLIENT_VERSION` | Optional | The highest of this setting, the saved admin minimum and the `periodic` requirement (4.56) applies. Periodic also requires the checkpoint diff header. |
+| `CROWDGPT_HF_PATCH_MODE` | Optional | [Verified checkpoint patches](docs/CHECKPOINT_DELTAS.md). Defaults to `paired` for v1.7 with HF uploads (keeps full weights for browser, Rust and older clients), otherwise `off`. Set `periodic` (requires client 4.56+ with patch support) or `off` to override. |
+| `CROWDGPT_MIN_CLIENT_VERSION` | Optional | The highest of this setting, the saved admin minimum and (when `periodic` is enabled) the 4.56 floor applies. Periodic also requires the checkpoint diff header. |
 | `CROWDGPT_PUBLIC_URL` | Public servers | URL the server gives to clients; default `https://server.crowdgpt.net` |
 | `CROWDGPT_TRUSTED_PROXIES` | Behind a proxy or tunnel | Address range of the proxy, so per-IP limits and bans see the real client |
 | `CROWDGPT_SMTP_HOST`, `_PORT`, `_FROM`, `_USERNAME`, `_PASSWORD` | For password recovery | Mail server, see [Password recovery](docs/DEPLOYMENT.md#password-recovery) |
