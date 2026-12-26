@@ -200,6 +200,7 @@ class StateStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._tx_depth = 0
         self._conn = sqlite3.connect(
             str(self.path), check_same_thread=False, isolation_level=None, timeout=10.0
         )
@@ -242,14 +243,44 @@ class StateStore:
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            depth = self._tx_depth
+            if depth == 0:
+                self._conn.execute("BEGIN IMMEDIATE")
+            else:
+                sp = f"sp_{depth}"
+                self._conn.execute(f"SAVEPOINT {sp}")
+            self._tx_depth = depth + 1
             try:
                 yield self._conn
             except BaseException:
-                self._conn.execute("ROLLBACK")
+                try:
+                    if self._conn.in_transaction:
+                        try:
+                            if depth == 0:
+                                self._conn.execute("ROLLBACK")
+                            else:
+                                self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                                self._conn.execute(f"RELEASE SAVEPOINT {sp}")
+                        except sqlite3.Error:
+                            pass
+                finally:
+                    self._tx_depth = depth
                 raise
             else:
-                self._conn.execute("COMMIT")
+                try:
+                    if depth == 0:
+                        self._conn.execute("COMMIT")
+                    else:
+                        self._conn.execute(f"RELEASE SAVEPOINT {sp}")
+                except BaseException:
+                    if depth == 0 and self._conn.in_transaction:
+                        try:
+                            self._conn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                    raise
+                finally:
+                    self._tx_depth = depth
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:

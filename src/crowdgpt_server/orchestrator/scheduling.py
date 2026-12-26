@@ -195,8 +195,9 @@ class SchedulingService:
         return [{**json.loads(r["entry"]), "queue_id": r["queue_id"]} for r in rows]
 
     def get_pool(self, pool_id: str) -> Optional[PoolView]:
-        row = self.store.query_one("SELECT * FROM pools WHERE pool_id=?", (pool_id,))
-        return self._pool(row) if row else None
+        with self.store.read():
+            row = self.store.query_one("SELECT * FROM pools WHERE pool_id=?", (pool_id,))
+            return self._pool(row) if row else None
 
     def load_pools(self, round_no: Optional[int] = None,
                    statuses: Optional[Iterable[str]] = None) -> list[PoolView]:
@@ -206,37 +207,84 @@ class SchedulingService:
         if round_no is not None:
             where.append("round=?")
             params.append(int(round_no))
-        if statuses:
-            marks = ",".join("?" for _ in statuses)
-            where.append(f"status IN ({marks})")
-            params.extend(statuses)
+        if statuses is not None:
+            status_list = list(statuses)
+            if status_list:
+                marks = ",".join("?" for _ in status_list)
+                where.append(f"status IN ({marks})")
+                params.extend(status_list)
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY created_at"
-        return [self._pool(r) for r in self.store.query(sql, tuple(params))]
+        with self.store.read() as conn:
+            rows = list(conn.execute(sql, tuple(params)).fetchall())
+            if not rows:
+                return []
+            pool_ids = [r["pool_id"] for r in rows]
+            members_by_pool: dict[str, list[str]] = {}
+            deltas_by_pool: dict[str, dict[str, str]] = {}
+            for i in range(0, len(pool_ids), 500):
+                chunk = pool_ids[i:i + 500]
+                marks = ",".join("?" for _ in chunk)
+                for m in conn.execute(
+                    f"SELECT pool_id,client_key FROM pool_members "
+                    f"WHERE pool_id IN ({marks}) ORDER BY position,rowid",
+                    tuple(chunk),
+                ).fetchall():
+                    members_by_pool.setdefault(m["pool_id"], []).append(m["client_key"])
+                for s in conn.execute(
+                    f"SELECT pool_id,client_key,delta_path FROM submissions "
+                    f"WHERE pool_id IN ({marks}) AND status='accepted' "
+                    f"AND delta_path IS NOT NULL ORDER BY created_at,rowid",
+                    tuple(chunk),
+                ).fetchall():
+                    deltas_by_pool.setdefault(s["pool_id"], {})[s["client_key"]] = s["delta_path"]
+            return [
+                self._pool_from_parts(
+                    r,
+                    members_by_pool.get(r["pool_id"], ()),
+                    deltas_by_pool.get(r["pool_id"], {}),
+                )
+                for r in rows
+            ]
 
     def pool_stats(self, round_no: Optional[int] = None) -> dict:
-        pools = self.load_pools(round_no)
+        if round_no is None:
+            rows = self.store.query("SELECT status, COUNT(*) AS n FROM pools GROUP BY status")
+        else:
+            rows = self.store.query(
+                "SELECT status, COUNT(*) AS n FROM pools WHERE round=? GROUP BY status",
+                (int(round_no),),
+            )
+        counts = {r["status"]: int(r["n"]) for r in rows}
         return {
-            "activePools": len(pools),
-            "formingPools": sum(1 for p in pools if p.status == "forming"),
-            "trainingPools": sum(1 for p in pools if p.status == "training"),
+            "activePools": sum(counts.values()),
+            "formingPools": counts.get("forming", 0),
+            "trainingPools": counts.get("training", 0),
         }
 
     def _pool(self, row) -> PoolView:
+        with self.store.read():
+            members = self.store.query(
+                "SELECT client_key,position FROM pool_members WHERE pool_id=? ORDER BY position,rowid",
+                (row["pool_id"],),
+            )
+            submissions = self.store.query(
+                "SELECT client_key,delta_path FROM submissions WHERE pool_id=? AND status='accepted' "
+                "AND delta_path IS NOT NULL ORDER BY created_at,rowid",
+                (row["pool_id"],),
+            )
+        return self._pool_from_parts(
+            row,
+            [m["client_key"] for m in members],
+            {s["client_key"]: s["delta_path"] for s in submissions},
+        )
+
+    def _pool_from_parts(self, row, clients: Iterable[str], deltas: dict[str, str]) -> PoolView:
         try:
             hardware_sig = tuple(json.loads(row["hardware_sig"] or "[]"))
         except ValueError:
             hardware_sig = ()
-        members = self.store.query(
-            "SELECT client_key,position FROM pool_members WHERE pool_id=? ORDER BY position,rowid",
-            (row["pool_id"],),
-        )
-        submissions = self.store.query(
-            "SELECT client_key,delta_path FROM submissions WHERE pool_id=? AND status='accepted' "
-            "AND delta_path IS NOT NULL ORDER BY created_at",
-            (row["pool_id"],),
-        )
         def optional_record(column):
             try:
                 value = json.loads(row[column] or "null")
@@ -247,7 +295,7 @@ class SchedulingService:
         return PoolView(
             recovery=optional_record("recovery"), pinned_hf=optional_record("pinned_hf"),
             pool_id=row["pool_id"], round=row["round"], status=row["status"],
-            clients=tuple(m["client_key"] for m in members), hardware_sig=hardware_sig,
+            clients=tuple(clients), hardware_sig=hardware_sig,
             created_at=row["created_at"], last_activity=row["last_activity"],
             activated_at=row["activated_at"], chunk_idx=row["chunk_idx"], task_id=row["task_id"],
             target_seed=row["target_seed"], target_autocast=row["target_autocast"],
@@ -258,7 +306,7 @@ class SchedulingService:
             base_step=row["base_step"], weight_step=row["weight_step"],
             power=bool(row["power"]),
             adaptive_solo=bool(row["adaptive_solo"]) if "adaptive_solo" in row.keys() else False,
-            deltas={s["client_key"]: s["delta_path"] for s in submissions},
+            deltas=dict(deltas),
         )
 
 

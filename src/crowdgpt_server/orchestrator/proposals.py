@@ -40,20 +40,46 @@ class ProposalService:
                 "VALUES(?,?,?,?,?,?)", (pid, title, body, str(author), "open", now))
         return self.get(pid)
 
-    def get(self, proposal_id: str) -> Optional[dict]:
-        row = self.store.query_one("SELECT * FROM proposals WHERE proposal_id=?",
-                                   (str(proposal_id),))
-        if not row: return None
+    @staticmethod
+    def _tally_rows(rows) -> dict:
+        return {"count": len(rows), "weight": sum(int(r["weight"]) for r in rows),
+                "voters": sorted({_public_actor(r["actor"]) for r in rows})}
+
+    @classmethod
+    def _proposal_from_row(cls, row, vote_rows) -> dict:
         return {"proposalId": row["proposal_id"], "title": row["title"],
                 "body": row["body"], "author": _public_actor(row["author"]),
                 "status": row["status"], "createdAt": row["created_at"],
-                "votes": self.tally(str(proposal_id))}
+                "votes": cls._tally_rows(vote_rows)}
+
+    def get(self, proposal_id: str) -> Optional[dict]:
+        pid = str(proposal_id)
+        with self.store.read():
+            row = self.store.query_one("SELECT * FROM proposals WHERE proposal_id=?", (pid,))
+            if not row: return None
+            vote_rows = self.store.query(
+                "SELECT actor, weight FROM votes WHERE proposal_id=?", (pid,))
+            return self._proposal_from_row(row, vote_rows)
 
     def list(self, limit: int = 100) -> list[dict]:
-        rows = self.store.query(
-            "SELECT proposal_id FROM proposals ORDER BY created_at DESC LIMIT ?",
-            (max(1, min(int(limit), 500)),))
-        return [self.get(r["proposal_id"]) for r in rows]
+        lim = max(1, min(int(limit), 500))
+        with self.store.read() as conn:
+            rows = list(conn.execute(
+                "SELECT * FROM proposals ORDER BY created_at DESC LIMIT ?", (lim,)
+            ).fetchall())
+            if not rows:
+                return []
+            pids = [r["proposal_id"] for r in rows]
+            votes_by_pid: dict[str, list] = {}
+            for i in range(0, len(pids), 500):
+                chunk = pids[i:i + 500]
+                marks = ",".join("?" for _ in chunk)
+                for v in conn.execute(
+                    f"SELECT proposal_id, actor, weight FROM votes WHERE proposal_id IN ({marks})",
+                    tuple(chunk),
+                ).fetchall():
+                    votes_by_pid.setdefault(v["proposal_id"], []).append(v)
+            return [self._proposal_from_row(r, votes_by_pid.get(r["proposal_id"], ())) for r in rows]
 
     def vote(self, proposal_id: str, actor: str, weight: int) -> dict:
         if self.get(proposal_id) is None:
@@ -76,8 +102,7 @@ class ProposalService:
     def tally(self, proposal_id: str) -> dict:
         rows = self.store.query(
             "SELECT actor, weight FROM votes WHERE proposal_id=?", (str(proposal_id),))
-        return {"count": len(rows), "weight": sum(int(r["weight"]) for r in rows),
-                "voters": sorted({_public_actor(r["actor"]) for r in rows})}
+        return self._tally_rows(rows)
 
 
 __all__ = ["ProposalService"]
