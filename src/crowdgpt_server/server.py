@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.25"
+SERVER_VERSION = "3.26"
 
 import numpy as np
 import torch
@@ -2476,6 +2476,11 @@ MATCHMAKING = {
     # that send X-Client-Tokens-Per-Sec).  The rest is for the weight download, the upload
     # and the partner.  0 turns the throughput cap off; values above 1 are clamped to 1.
     "STEP_BUDGET_FRACTION": _env_float("CROWDGPT_STEP_BUDGET_FRACTION", 0.6),
+    # Share of remaining post-margin round time `_round_step_cap` may budget for training
+    # (the rest absorbs download, torch.compile, encode/upload, and throughput jitter).
+    "ROUND_BUDGET_FRACTION": _env_float("CROWDGPT_ROUND_BUDGET_FRACTION", 0.75),
+    # Share of remaining post-margin rescue time a rescue peer's projected training may use.
+    "RESCUE_BUDGET_FRACTION": _env_float("CROWDGPT_RESCUE_BUDGET_FRACTION", 0.75),
     # Assumed tok/s for a member that sent NO measured throughput (first task on a
     # device, or a client too old to send X-Client-Tokens-Per-Sec).  Such a member
     # used to be ignored by both step caps, so a fast-looking peer (or nobody)
@@ -2520,6 +2525,9 @@ if MATCHMAKING["BF16_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["BF16_SOLO_DISSOLVE_S"]
 if MATCHMAKING["FP32_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["FP32_SOLO_DISSOLVE_S"] = 60
 _sbf = MATCHMAKING["STEP_BUDGET_FRACTION"]
 MATCHMAKING["STEP_BUDGET_FRACTION"] = min(1.0, max(0.0, _sbf)) if math.isfinite(_sbf) else 0.6
+for _fk, _fd in (("ROUND_BUDGET_FRACTION", 0.75), ("RESCUE_BUDGET_FRACTION", 0.75)):
+    _fv = MATCHMAKING[_fk]
+    MATCHMAKING[_fk] = min(1.0, _fv) if (math.isfinite(_fv) and _fv > 0.0) else _fd
 for _uk, _ud in (("UNMEASURED_TOK_S", 450.0), ("UNMEASURED_CPU_TOK_S", 150.0)):
     _uv = MATCHMAKING[_uk]
     MATCHMAKING[_uk] = _uv if (math.isfinite(_uv) and _uv >= 0) else _ud
@@ -4496,7 +4504,11 @@ def _round_step_cap(pool_id: str, clients: list, steps: int, precision: Optional
     if not rate: return steps, ""
     bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int((client_hardware.get(clients[0]) or {}).get("bs") or 1))
     accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
-    fit = int(left * rate // (bs * MODEL_CONFIG["maxSeqLen"])) // accum * accum
+    _raw_rf = MATCHMAKING.get("ROUND_BUDGET_FRACTION", 0.75)
+    r_frac = (float(_raw_rf) if (isinstance(_raw_rf, (int, float))
+                                 and not isinstance(_raw_rf, bool)
+                                 and 0.0 < float(_raw_rf) <= 1.0) else 0.75)
+    fit = int(left * r_frac * rate // (bs * MODEL_CONFIG["maxSeqLen"])) // accum * accum
     if fit >= steps: return steps, ""
     if fit < 2 * accum:
         log.info(f"⏳ Pool {pool_id}: {left / 60:.0f} min of training left in the round — too "
@@ -4567,6 +4579,23 @@ def _activate_pool(pool: dict):
              f"targetOptimizer={pool_optimizer}; targetLr={pool_lr:g}; warmup={pool_warmup}")
     pool.update({"status": "training", "chunk_idx": chunk_idx, "task_id": task_id,
         "target_seed": target_seed, "activated_at": time.time(), "target_steps": target_steps})
+    # When the 2-optimizer-step floor forces more work than a very slow peer can complete
+    # inside POOL_COMPLETE_S (e.g. 16-26 tok/s needing 84-136 min for 16 micro-steps),
+    # extend this pool's completion deadline (capped at POOL_TIMEOUT_S) instead of killing
+    # the pool midway through its own minimum legal step count.
+    if slowest_tok_s and slowest_tok_s > 0:
+        _eff_bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or client_bs
+        _est_s = target_steps * _eff_bs * MODEL_CONFIG["maxSeqLen"] / float(slowest_tok_s)
+        _raw_bf = MATCHMAKING.get("RESCUE_BUDGET_FRACTION", 0.75)
+        _bf = (float(_raw_bf) if (isinstance(_raw_bf, (int, float))
+                                  and not isinstance(_raw_bf, bool)
+                                  and 0.0 < float(_raw_bf) <= 1.0) else 0.75)
+        _base_complete = float(MATCHMAKING.get("POOL_COMPLETE_S", 75 * 60))
+        if _est_s > _base_complete * _bf:
+            _dl_margin = float(MATCHMAKING.get("RESCUE_DL_MARGIN_S", 300))
+            _max_complete = float(MATCHMAKING.get("POOL_TIMEOUT_S", 4 * 60 * 60))
+            _need_s = int(_est_s / _bf + 0.999999) + _dl_margin
+            pool["complete_s"] = min(_max_complete, _need_s)
     db["tasks"][task_id] = {
         "poolId": pool_id, "shardId": pool_id, "chunkIdx": chunk_idx,
         "round": round_state["current_round"], "createdAt": int(time.time() * 1000),
@@ -5668,7 +5697,7 @@ def _maybe_complete_pool(pool: dict) -> bool:
             pool["status"] = "completing"; return True
         return False
     age = time.time() - pool.get("activated_at", time.time())
-    timed_out = age > MATCHMAKING["POOL_COMPLETE_S"]
+    timed_out = age > float(pool.get("complete_s") or MATCHMAKING["POOL_COMPLETE_S"])
     if n >= len(pool["clients"]):
         if pool.get("left_why") and n < MATCHMAKING["POOL_SIZE"]:
             pool["closed_by"] = next(reversed(pool["left_why"].values()))
@@ -5731,7 +5760,8 @@ def _pool_deadline(pool: dict, now: float) -> float:
     """When the coordinator stops waiting for this pool's deltas (epoch seconds)."""
     rescue = pool.get("rescue")
     if rescue: return min(float(rescue["deadline"]), now + _round_time_left_s())
-    return min(float(pool.get("activated_at", now)) + MATCHMAKING["POOL_COMPLETE_S"],
+    complete_s = float(pool.get("complete_s") or MATCHMAKING["POOL_COMPLETE_S"])
+    return min(float(pool.get("activated_at", now)) + complete_s,
                now + _round_time_left_s())
 
 def _release_task(task_id: str, client_key: str, now: float) -> Tuple[str, Optional[dict]]:
@@ -5804,7 +5834,11 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
     tok_s = _measured_tok_s(hw, pool.get("target_autocast"))
     if not tok_s: return False   # unmeasured: no way to tell whether it makes the deadline
     bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
-    need_s = (int(pool.get("target_steps") or 0) * bs * MODEL_CONFIG["maxSeqLen"] / tok_s
+    _raw_rf = MATCHMAKING.get("RESCUE_BUDGET_FRACTION", 0.75)
+    r_frac = (float(_raw_rf) if (isinstance(_raw_rf, (int, float))
+                                 and not isinstance(_raw_rf, bool)
+                                 and 0.0 < float(_raw_rf) <= 1.0) else 0.75)
+    need_s = (int(pool.get("target_steps") or 0) * bs * MODEL_CONFIG["maxSeqLen"] / (tok_s * r_frac)
               + MATCHMAKING.get("RESCUE_DL_MARGIN_S", 300))
     return need_s <= min(rescue["deadline"] - now, _round_time_left_s() - ROUND_END_MARGIN_S)
 
@@ -6488,9 +6522,10 @@ def _pool_cleanup_tick():
                     if _after_member_left(pool, "silent", now):
                         to_spawn.append(pool); continue
                 age = now - pool.get("activated_at", now)
+                complete_s = float(pool.get("complete_s") or MATCHMAKING["POOL_COMPLETE_S"])
                 n_deltas = len(pool["deltas"])
                 rescue = pool.get("rescue")
-                if (rescue is None and age > MATCHMAKING["POOL_COMPLETE_S"] and n_deltas == 1
+                if (rescue is None and age > complete_s and n_deltas == 1
                         and _open_rescue_seat(pool, "deadline", now)):
                     continue   # the slow member keeps going: whoever delivers second first wins
                 if rescue is not None:
@@ -6508,7 +6543,7 @@ def _pool_cleanup_tick():
                             pools.pop(pid, None)
                             _persist_pool_removed(pid)
                     continue
-                if age > MATCHMAKING["POOL_COMPLETE_S"]:
+                if age > complete_s:
                     if n_deltas >= 1 and _maybe_complete_pool(pool): to_spawn.append(pool)
                     else:
                         log.warning(f"🧹 Timed-out training pool {pid} (age={age:.0f}s, deltas={n_deltas}) — releasing {len(pool['clients'])} client(s)")

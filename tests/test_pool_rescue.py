@@ -266,6 +266,16 @@ class TakeSeatTests(unittest.TestCase):
         self.ns["client_hardware"][C]["tok_s"] = 100.0
         self._assert_not_taken()
 
+    def test_refuses_marginal_rescue_without_speed_headroom(self):
+        # 232 steps x 4096 = 950,272 tokens; deadline_in=1500s -> 1200s usable after 300s margin.
+        # At 850 tok/s raw training is 1118s (< 1200s), but with 0.75 margin it needs 1491s -> refused.
+        self.p1["rescue"]["deadline"] = self.now + 1500
+        self.ns["client_hardware"][C]["tok_s"] = 850.0
+        self._assert_not_taken()
+        # At 1100 tok/s: 950,272 / (1100 * 0.75) = 1152s <= 1200s -> accepted.
+        self.ns["client_hardware"][C]["tok_s"] = 1100.0
+        self.assertIs(self._take(), self.p1)
+
     def test_rescue_uses_per_precision_throughput(self):
         # 232 steps x 4096 = 950,272 tokens; deadline_in=900 s (600 s after 300 s margin)
         # needs > 1,584 tok/s.
