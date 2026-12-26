@@ -4,10 +4,19 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.32 - 2026-12-26
+
+### Changed
+- Crowd-v1.7 coordinators publishing weights to Hugging Face now default to periodic checkpoint patches and require a compatible client at version 4.56 or newer. Set `CROWDGPT_HF_PATCH_MODE=off` or `paired` to keep full downloads available (#175).
+
 ## 3.31 - 2026-12-26
 
 ### Changed
-- Crowd-v1.7 coordinators publishing weights to Hugging Face now default to periodic checkpoint patches and require a compatible client at version 4.56 or newer. Set `CROWDGPT_HF_PATCH_MODE=off` or `paired` to keep full downloads available.
+- Crowd-v1.7 gives newly arrived CUDA and ROCm volunteers up to 90 seconds to retain BF16 or FLA when an older pool would immediately downgrade them. A long-waiting fallback pool can yield once to a compatible FLA pair. Set `CROWDGPT_V17_PEER_GRACE_S=0` to restore the previous policy (#162).
+- Pool start events count members offering BF16 and FLA together in `bf16FlaCapable` (#162).
+
+### Fixed
+- WebGPU desktop-FP32 fallback is now gated behind the `desktop-v2` recipe and `CROWDGPT_WEBGPU_DESKTOP_FALLBACK=1`, keeping legacy browser tabs isolated from desktop FP32 pools (#161).
 
 ## 3.30 - 2026-12-26
 

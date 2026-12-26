@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.31"
+SERVER_VERSION = "3.32"
 
 import numpy as np
 import torch
@@ -2421,6 +2421,12 @@ N2_MIN_COS = _env_float("CROWDGPT_N2_MIN_COS", 0.5)
 # Power-solo pools are not cross-checked, so they keep the client's native precision in every mode.
 POOL_BF16 = (os.getenv("CROWDGPT_POOL_BF16", "arch") or "arch").strip().lower()
 if POOL_BF16 not in ("off", "arch", "strict", "on"): POOL_BF16 = "arch"
+# Allow post-fix WebGPU browsers (X-Client-Train-Recipe: desktop-v2, with FP32 control
+# tensors + deterministic BF16 stochastic rounding) to fall back into non-WebGPU fp32 pools
+# after FALLBACK_WAIT_S. Disabled by default until live cohort cross-check parity between
+# desktop-v2 WebGPU and desktop FP32 peers is verified; legacy pre-fix "desktop" tabs are
+# never allowed to cross-pair with desktop FP32 pools.
+WEBGPU_DESKTOP_FALLBACK = os.getenv("CROWDGPT_WEBGPU_DESKTOP_FALLBACK", "0").strip().lower() in ("1", "true", "yes", "on")
 if CROSS_CHECK["MAX_OVERFLOW"] < 0: CROSS_CHECK["MAX_OVERFLOW"] = 0
 if CROSS_CHECK["MAX_OVERFLOW"] > 2: CROSS_CHECK["MAX_OVERFLOW"] = 2
 if CROSS_CHECK["TARGET_BATCH_SIZE"] < 0: CROSS_CHECK["TARGET_BATCH_SIZE"] = 0
@@ -2538,6 +2544,9 @@ MATCHMAKING = {
     # Total preference window from the older waiter's arrival, not an extra
     # timeout after FALLBACK_WAIT_S. Zero keeps ranking but adds no delay.
     "V17_FAST_WAIT_S": max(0, _env_int("CROWDGPT_V17_FAST_WAIT_S", 180)),
+    # Give a newly arrived BF16 or FLA peer its own short opportunity to match.
+    # This overlaps the existing wait. Either side reaching starvation ends it.
+    "V17_PEER_GRACE_S": max(0, _env_int("CROWDGPT_V17_PEER_GRACE_S", 90)),
     # When a duo is left with one useful member (the other went silent, handed its task back,
     # or is too slow for POOL_COMPLETE_S), the empty seat is offered with the SAME task to
     # another client instead of discarding the delta already delivered.  Unlike the old
@@ -4216,10 +4225,10 @@ def _hw_signature(client_key: str) -> tuple:
     engine = str(hw.get("engine") or "").split("/", 1)[0]
     if engine:
         sig = sig + (None,) * (10 - len(sig)) + (engine,)
-    # A browser that trains Crowd-v1.7 with the desktop client's recipe (X-Client-Train-Recipe:
-    # desktop) carries it at index 11. Browser builds without it keep the signature they had.
-    if backend == "WEBGPU" and hw.get("train_recipe") == "desktop" and globals().get("MODEL_VERSION") == "v1.7":
-        sig = sig + (None,) * (11 - len(sig)) + ("desktop",)
+    # A browser that declares a Crowd-v1.7 training recipe ("desktop-v2" or legacy "desktop")
+    # carries it at index 11 so pre-fix tabs, fixed tabs, and older builds never mix in one pool.
+    if backend == "WEBGPU" and hw.get("train_recipe") in ("desktop", "desktop-v2") and globals().get("MODEL_VERSION") == "v1.7":
+        sig = sig + (None,) * (11 - len(sig)) + (hw.get("train_recipe"),)
     return sig
 
 def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: bool = False) -> bool:
@@ -4244,19 +4253,27 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: boo
 
     Arch is intentionally ignored (cross-arch tolerated at 5× threshold)."""
     if len(client_sig) < 4 or len(pool_sig) < 4: return False
-    # Every client trains with the desktop recipe except a browser that did not say so (index 11),
-    # and an older browser build never pools with one on the desktop recipe.
-    def _recipe(sig):
-        if sig[0] != "WEBGPU": return "desktop"
+    # Browser builds declare their v1.7 training recipe at index 11 ("desktop-v2" for fixed
+    # FP32-control + stochastic-rounding tabs, "desktop" for legacy pre-fix BF16-RNE tabs, or
+    # None for older builds). Different browser recipes never mix with each other.
+    def _webgpu_recipe(sig):
         return sig[11] if len(sig) > 11 and sig[11] else None
-    if _recipe(client_sig) != _recipe(pool_sig): return False
-    if client_sig[0] != pool_sig[0]:
-        # Backend exact, except that a browser on the desktop recipe may pair with an fp32 pool
-        # of another backend once the fallback wait is over. Browsers are too few to find each
-        # other, and with the same rows, accumulation, warmup and clipping in fp32 its delta
-        # matches a desktop member's. A bf16 pool is never pulled down to fp32 for it.
-        if not (allow_fallback and "WEBGPU" in (client_sig[0], pool_sig[0])
-                and str(client_sig[2]).lower() == "fp32" and str(pool_sig[2]).lower() == "fp32"):
+    if client_sig[0] == "WEBGPU" and pool_sig[0] == "WEBGPU":
+        if _webgpu_recipe(client_sig) != _webgpu_recipe(pool_sig):
+            return False
+    elif client_sig[0] != pool_sig[0]:
+        # Backend exact, except that a post-fix browser on "desktop-v2" may pair with an fp32
+        # pool of another backend once the fallback wait is over AND
+        # CROWDGPT_WEBGPU_DESKTOP_FALLBACK=1 is explicitly enabled. Legacy pre-fix "desktop"
+        # tabs never cross-pair with desktop FP32 pools, and a bf16 pool is never pulled down
+        # to fp32 for a browser.
+        web_sig = client_sig if client_sig[0] == "WEBGPU" else (pool_sig if pool_sig[0] == "WEBGPU" else None)
+        if not (web_sig is not None
+                and allow_fallback
+                and bool(globals().get("WEBGPU_DESKTOP_FALLBACK", False))
+                and _webgpu_recipe(web_sig) == "desktop-v2"
+                and str(client_sig[2]).lower() == "fp32"
+                and str(pool_sig[2]).lower() == "fp32"):
             return False
     # Pools saved before the Engram flag have 7-entry signatures; treat them as Engram pools.
     c_engram = client_sig[7] if len(client_sig) > 7 else True
@@ -4686,6 +4703,9 @@ def _activate_pool(pool: dict):
         pace.update(deltaNetKernel=pool_dn_kernel,
                     bf16Capable=sum(h.get("autocast") == "bf16" for h in members),
                     flaCapable=sum(h.get("deltanet_kernel") == "fla" for h in members))
+        # Two separate counts cannot show whether the same peer offered both.
+        pace["bf16FlaCapable"] = sum(h.get("autocast") == "bf16" and h.get("deltanet_kernel") == "fla"
+                                    for h in members)
     PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx,
               steps=target_steps, batchSize=CROSS_CHECK["TARGET_BATCH_SIZE"], seqLen=MODEL_CONFIG["maxSeqLen"],
               autocast=pool_autocast, target_lr=pool_lr, target_warmup_steps=pool_warmup,
@@ -5293,6 +5313,18 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         if (prefer_fast and fast_wait
                 and _round_time_left_s() <= ROUND_END_MARGIN_S + ROUND_END_MIN_TRAIN_S + fast_wait):
             fast_wait = 0
+        grace = min(fast_wait, MATCHMAKING.get("V17_PEER_GRACE_S", 0)) if prefer_fast else 0
+
+        def loses_fast_path(key, cost):
+            # Cost 2 loses BF16, cost 1 keeps BF16 but loses FLA.
+            hw = client_hardware.get(key) or {}
+            return hw.get("autocast") == "bf16" and (cost == 2 or hw.get("deltanet_kernel") == "fla")
+
+        # A client can poll again from either side of the match. Use the same
+        # clock for both directions, including after a solo pool was restored.
+        own_age = client_waited
+        if existing_solo is not None and grace:
+            own_age = max(own_age, now_mm - float(existing_solo.get("created_at", now_mm)))
         my_can_fp32, my_8bit = _client_opt_caps(client_key)
         for pool in pools.values():
             if pool is existing_solo: continue
@@ -5333,6 +5365,13 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                     cost = _v17_match_cost(pool, client_key)
                     if cost and max(age, client_waited) < fast_wait:
                         continue
+                    if cost and grace:
+                        peer = pool["clients"][0]
+                        peer_waited = max(age, _waited_s(peer))
+                        if (max(own_age, peer_waited) < MATCHMAKING["STARVED_ADMIT_S"]
+                                and ((own_age < grace and loses_fast_path(client_key, cost))
+                                     or (peer_waited < grace and loses_fast_path(peer, cost)))):
+                            continue
             candidates.append((pool, used_fallback, cost))
 
         best = None
@@ -5363,6 +5402,22 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 return (cost, 1 if is_fb else 0, same_cc, opt_pref, _autocast_rank(p),
                         -len(p["clients"]), float(p.get("created_at", 0.0)))
             best, best_fallback, _ = min(candidates, key=_priority)
+            # A starved Torch pool has cost zero. If another *already
+            # eligible* fallback keeps FLA, allow it to go first just once.
+            # On the next such opportunity the long-waiting pool wins again.
+            # Never change rescue, strict or overflow admission.
+            yielded = None
+            if (grace and best_fallback and len(best["clients"]) == 1
+                    and loses_fast_path(client_key, 1)
+                    and not best.get("fla_yielded")
+                    and now_mm - float(best.get("created_at", now_mm)) >= MATCHMAKING["STARVED_ADMIT_S"]
+                    and _v17_match_cost(best, client_key)):
+                alternatives = [item for item in candidates if item[1]
+                                and len(item[0]["clients"]) == 1
+                                and not _v17_match_cost(item[0], client_key)]
+                if alternatives:
+                    yielded = best
+                    best, best_fallback, _ = min(alternatives, key=_priority)
 
         if best is not None:
             if existing_solo is not None:
@@ -5415,6 +5470,8 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                         return existing_solo
                     return {"pool_id": best["pool_id"], "clients": [], "status": "forming",
                             "round": round_state["current_round"]}
+            if yielded is not None:
+                yielded["fla_yielded"] = True
             return best
 
         if existing_solo is not None:
@@ -10779,9 +10836,14 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "deltanet_kernel": ((request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower()
                             if (request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower() in ("fla", "torch")
                             else ""),
-        # The browser trainer sends "desktop" when it trains with the desktop client's recipe.
-        "train_recipe": ("desktop" if (request.headers.get("X-Client-Train-Recipe") or "").strip().lower() == "desktop"
-                         else ""),
+        # Browser training recipe:
+        #   "desktop-v2" = CrowdGPT-Web with FP32 control tensors + deterministic BF16 stochastic rounding
+        #   "desktop"    = legacy pre-fix CrowdGPT-Web (packed BF16 RNE AdamW; isolated from desktop FP32 & desktop-v2)
+        "train_recipe": (
+            (request.headers.get("X-Client-Train-Recipe") or "").strip().lower()
+            if (request.headers.get("X-Client-Train-Recipe") or "").strip().lower() in ("desktop", "desktop-v2")
+            else ""
+        ),
         "last_seen": time.time(),
     }
     hw = client_hardware[client_key]

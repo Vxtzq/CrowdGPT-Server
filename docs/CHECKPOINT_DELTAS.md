@@ -4,7 +4,7 @@ This feature changes the coordinator-to-Hugging Face publication and the subsequ
 
 ## Rollout
 
-Starting with server 3.31, a v1.7 coordinator with HF publishing enabled selects `periodic` automatically. Upgrade clients first and restart the updated coordinator between rounds after pending uploads finish. The version check applies to submissions too. Check `hfPatchMode` and `minClientVersion` in `/fl/round_status`. Other models and servers without HF publishing stay in `off` mode.
+Starting with server 3.32, a v1.7 coordinator with HF publishing enabled selects `periodic` automatically. Upgrade clients first and restart the updated coordinator between rounds after pending uploads finish. The version check applies to submissions too. Check `hfPatchMode` and `minClientVersion` in `/fl/round_status`. Other models and servers without HF publishing stay in `off` mode.
 
 | Mode | HF publication | Compatibility |
 | --- | --- | --- |

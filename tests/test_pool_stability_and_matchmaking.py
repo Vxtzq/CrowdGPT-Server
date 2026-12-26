@@ -315,16 +315,20 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
         self.assertEqual(joined["pool_id"], p_old4090["pool_id"])
         self.assertEqual(joined["target_autocast"], "bf16")
 
-    def _rocm_join(self, peers, version="v1.7", wait=0, left=7200, waited=0, fallback=90):
+    def _rocm_join(self, peers, version="v1.7", wait=0, left=7200, waited=0, fallback=90,
+                   grace=0, joiner=None, capture=None):
         ns = self._make_mm_ns(fallback_wait_s=fallback)
         ns.update(MODEL_VERSION=version, ROUND_END_MARGIN_S=300, ROUND_END_MIN_TRAIN_S=600,
                   _round_time_left_s=lambda: left)
         ns["MATCHMAKING"]["V17_FAST_WAIT_S"] = wait
+        ns["MATCHMAKING"]["V17_PEER_GRACE_S"] = grace
+        if capture is not None:
+            capture.update(ns)
         ns["_WAITERS"]["me"] = {"since": time.time() - waited}
         base = dict(backend="ROCM", gpu="AMD Radeon AI PRO R9700", compute_cap="gfx_unknown",
                     autocast="bf16", bs=2, engram=True, optim="adamw8bit", optim_can_fp32=True,
                     optim_can_8bit=True, compiled=False, deltanet_kernel="fla")
-        ns["client_hardware"]["me"] = base
+        ns["client_hardware"]["me"] = {**base, **(joiner or {})}
         for key, age, hw in peers:
             ns["client_hardware"][key] = {**base, **hw}
             ns["pools"][key] = dict(pool_id=key, clients=[key], status="forming", round=1, deltas={},
@@ -334,6 +338,86 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
         if joined["status"] == "forming":
             return "waiting", None
         return joined["pool_id"], ns["_pool_target_deltanet_kernel"](joined)
+
+    def test_cuda_prefers_a_legal_fla_pair_and_never_relaxes_other_rules(self):
+        ns = self._make_mm_ns()
+        ns.update(MODEL_VERSION="v1.7", ROUND_END_MARGIN_S=300, ROUND_END_MIN_TRAIN_S=600,
+                  _round_time_left_s=lambda: 7200)
+        ns["MATCHMAKING"].update(V17_FAST_WAIT_S=180, V17_PEER_GRACE_S=90)
+        base = dict(backend="CUDA", gpu="RTX 5080", compute_cap="sm_120", autocast="bf16",
+                    bs=2, engram=True, optim="adamw8bit", optim_can_fp32=True, optim_can_8bit=True,
+                    compiled=True, deltanet_kernel="fla", client_ip="192.0.2.1")
+        ns["client_hardware"]["me"] = base
+        for key, extra in (("slow", dict(deltanet_kernel="torch")), ("own", dict(client_ip="192.0.2.1")),
+                           ("other", dict(backend="ROCM")), ("rs", dict(engine="crowdgpt-rs/1")),
+                           ("missing", dict(engram=False)), ("mixed", dict(gpu="RTX 4080", compute_cap="sm_89"))):
+            ns["client_hardware"][key] = {**base, "client_ip": "192.0.2.2", **extra}
+            ns["pools"][key] = dict(pool_id=key, clients=[key], status="forming", round=1,
+                                    hardware_sig=ns["_hw_signature"](key), created_at=time.time()-220)
+        self.assertEqual(ns["_matchmake"]("me")["status"], "forming")
+        ns["client_hardware"]["legal"] = {**base, "client_ip": "192.0.2.3"}
+        ns["pools"]["legal"] = dict(pool_id="legal", clients=["legal"], status="forming", round=1,
+                                     hardware_sig=ns["_hw_signature"]("legal"), created_at=time.time())
+        pool = ns["_matchmake"]("me")
+        self.assertEqual(set(pool["clients"]), {"me", "legal"})
+        self.assertEqual(pool["target_autocast"], "bf16")
+        self.assertEqual(ns["_pool_target_deltanet_kernel"](pool), "fla")
+
+    def test_fla_window_applies_from_either_poll_direction_and_expires(self):
+        slow = dict(deltanet_kernel="torch")
+        for elapsed in (0, 60, 89, 90, 150):
+            with self.subTest(elapsed=elapsed):
+                want = ("waiting", None) if elapsed < 90 else ("other", "torch")
+                self.assertEqual(self._rocm_join([("other", 210, slow)], wait=180, grace=90, waited=elapsed), want)
+                self.assertEqual(self._rocm_join([("other", elapsed, {})], wait=180, grace=90,
+                                                waited=210, joiner=slow), want)
+
+    def test_preserving_fla_cannot_push_fresh_bf16_torch_peers_straight_to_fp32(self):
+        peer = ("other", 210, dict(compute_cap="other", deltanet_kernel="torch"))
+        me = dict(deltanet_kernel="torch")
+        self.assertEqual(self._rocm_join([peer], wait=180, grace=90, joiner=me), ("waiting", None))
+        self.assertEqual(self._rocm_join([peer], wait=180, grace=90, joiner=me, waited=91), ("other", "torch"))
+
+    def test_real_polls_keep_the_original_clock_and_match_the_next_fla_peer(self):
+        ns = {}
+        self.assertEqual(self._rocm_join([("slow", 250, dict(deltanet_kernel="torch"))],
+                                         wait=180, grace=90, capture=ns), ("waiting", None))
+        self.assertEqual(ns["_matchmake"]("slow")["status"], "forming")
+        self.assertEqual(ns["_matchmake"]("me")["status"], "forming")
+        ns["client_hardware"]["fresh"] = ns["client_hardware"]["me"].copy()
+        pair = ns["_matchmake"]("fresh")
+        self.assertEqual(set(pair["clients"]), {"me", "fresh"})
+        self.assertEqual(ns["_pool_target_deltanet_kernel"](pair), "fla")
+        self.assertEqual(ns["pools"]["slow"]["clients"], ["slow"])
+
+    def test_no_extra_hold_when_urgent_disabled_or_not_fla(self):
+        for kwargs in (dict(left=950), dict(wait=0), dict(grace=0), dict(wait=45, waited=46),
+                       dict(joiner=dict(autocast="fp32")), dict(joiner=dict(deltanet_kernel="torch")),
+                       dict(waited=605)):
+            with self.subTest(**kwargs):
+                settings = dict(wait=180, grace=90)
+                settings.update(kwargs)
+                self.assertEqual(self._rocm_join([("other", 210, dict(deltanet_kernel="torch"))],
+                                                 **settings), ("other", "torch"))
+        self.assertEqual(self._rocm_join([("old", 610, dict(deltanet_kernel="torch"))],
+                                         wait=180, grace=90), ("old", "torch"))
+        self.assertEqual(self._rocm_join([("other", 210, dict(deltanet_kernel="torch"))],
+                                         wait=180, grace=90, version="v1.6"), ("other", None))
+
+    def test_starved_fallback_yields_to_an_eligible_fla_pair_only_once(self):
+        ns = {}
+        peers = [("old", 650, dict(deltanet_kernel="torch")), ("fast", 120, dict(compiled=True))]
+        self.assertEqual(self._rocm_join(peers, wait=180, grace=90, capture=ns), ("fast", "fla"))
+        self.assertTrue(ns["pools"]["old"]["fla_yielded"])
+        ns["client_hardware"]["next"] = ns["client_hardware"]["me"].copy()
+        ns["client_hardware"]["another"] = ns["client_hardware"]["fast"].copy()
+        ns["pools"]["another"] = dict(pool_id="another", clients=["another"], status="forming",
+                                      hardware_sig=ns["_hw_signature"]("another"), created_at=time.time()-110)
+        self.assertEqual(ns["_matchmake"]("next")["pool_id"], "old")
+        self.assertEqual(self._rocm_join(peers, wait=180, grace=90, left=920), ("old", "torch"))
+        self.assertEqual(self._rocm_join(peers, wait=180, grace=0), ("old", "torch"))
+        self.assertEqual(self._rocm_join([peers[0], ("fresh", 1, dict(compiled=True))],
+                                         wait=180, grace=90), ("old", "torch"))
 
     def test_fla_preserved_across_eligible_fallbacks(self):
         slow = ("torch", 160, dict(deltanet_kernel="torch"))
