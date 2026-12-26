@@ -31,15 +31,23 @@ class ReceiptService:
         registered = self.pubkey(client_key)
         if registered and registered != pubkey.lower():
             return False, "receipt_key_mismatch"
-        if receipt.get("ticket_id") != receipt.get("ticket_id", "").lower() or len(receipt.get("ticket_id", "")) != 32:
+        ticket_id = receipt.get("ticket_id")
+        if not isinstance(ticket_id, str) or ticket_id != ticket_id.lower() or len(ticket_id) != 32:
             return False, "receipt_ticket_invalid"
-        rid = digest_of({"ticket": receipt.get("ticket_id"), "client": client_key,
+        raw_round = receipt.get("round", 0)
+        if isinstance(raw_round, bool):
+            return False, "receipt_round_invalid"
+        try:
+            round_no = int(raw_round)
+        except (TypeError, ValueError, OverflowError):
+            return False, "receipt_round_invalid"
+        rid = digest_of({"ticket": ticket_id, "client": client_key,
                          "nonce": receipt.get("nonce")})
         with self.store.transaction() as conn:
             conn.execute(
                 "INSERT INTO receipts(receipt_id,client_key,round,payload,signature,pubkey,"
                 "verdict,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(receipt_id) DO NOTHING",
-                (rid, client_key, int(receipt.get("round", 0)), canonical_json(receipt),
+                (rid, client_key, round_no, canonical_json(receipt),
                  signature, pubkey.lower(), "accepted", time.time()))
         return True, "ok"
 

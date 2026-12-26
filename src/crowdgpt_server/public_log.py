@@ -98,11 +98,31 @@ class PublicLog:
     def _load_salt(self) -> str:
         try:
             if self.salt_file.exists():
-                return self.salt_file.read_text().strip()
+                return self.salt_file.read_text(encoding="utf-8").strip()
+            self.salt_file.parent.mkdir(parents=True, exist_ok=True)
             s = secrets.token_hex(16)
-            self.salt_file.write_text(s)
-            try: os.chmod(self.salt_file, 0o600)
-            except Exception: pass
+            tmp = self.salt_file.with_name(
+                f".{self.salt_file.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+            )
+            try:
+                fd = os.open(
+                    tmp,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                    0o600,
+                )
+                try:
+                    os.write(fd, s.encode("utf-8"))
+                    try: os.fsync(fd)
+                    except OSError: pass
+                finally:
+                    os.close(fd)
+                try: os.chmod(tmp, 0o600)
+                except OSError: pass
+                os.replace(tmp, self.salt_file)
+            finally:
+                if tmp.exists():
+                    try: tmp.unlink()
+                    except OSError: pass
             return s
         except Exception:
             return secrets.token_hex(16)

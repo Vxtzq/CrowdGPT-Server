@@ -265,9 +265,28 @@ def _open_orchestrator():
                 secret = secret_path.read_bytes()
             else:
                 secret = secrets.token_bytes(32)
-                secret_path.write_bytes(secret)
-                try: os.chmod(secret_path, 0o600)
-                except OSError: pass
+                tmp_secret = secret_path.with_name(
+                    f".{secret_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+                )
+                try:
+                    fd = os.open(
+                        tmp_secret,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                        0o600,
+                    )
+                    try:
+                        os.write(fd, secret)
+                        try: os.fsync(fd)
+                        except OSError: pass
+                    finally:
+                        os.close(fd)
+                    try: os.chmod(tmp_secret, 0o600)
+                    except OSError: pass
+                    os.replace(tmp_secret, secret_path)
+                finally:
+                    if tmp_secret.exists():
+                        try: tmp_secret.unlink()
+                        except OSError: pass
             OBJECT_STORE = LocalObjectStore(
                 obj_dir, secret=secret,
                 url_base=os.getenv("CROWDGPT_OBJECT_URL_BASE", "/fl/object"))
@@ -1741,6 +1760,15 @@ db = {"tasks": {}, "pendingSubmissions": {}, "shardMeta": {}}
 active_clients: Dict[str, float] = {}
 blacklisted_subnets: Dict[str, float] = {}
 byzantine_flag_counts: Dict[str, int] = {}
+_subnet_ban_lock = threading.Lock()
+
+
+def _snapshot_byzantine_flag_counts() -> dict:
+    _lock = globals().get("_subnet_ban_lock")
+    if _lock is not None:
+        with _lock:
+            return dict(byzantine_flag_counts)
+    return dict(byzantine_flag_counts)
 client_hardware: Dict[str, dict] = {}
 banned_users: Dict[str, dict] = {}
 banned_client_keys: Dict[str, float] = {}
@@ -2892,10 +2920,19 @@ def _credit_daily(stats: dict, tokens: int, steps: int):
 
 def _write_json_atomic(path: Path, obj) -> None:
     """Write to a temp file, fsync, then rename, so a crash mid-write never leaves a truncated file."""
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(obj, f, indent=2); f.flush(); os.fsync(f.fileno())
-    os.replace(tmp, path)
+    import secrets as _secrets
+    import threading as _threading
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{_threading.get_ident()}.{_secrets.token_hex(4)}.tmp"
+    )
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(obj, f, indent=2); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try: tmp.unlink()
+            except OSError: pass
 
 def save_users_db():
     try: _write_json_atomic(USERS_DB_FILE, users_db)
@@ -3699,14 +3736,24 @@ def get_subnet(ip: str) -> str:
     return ip
 def is_blacklisted(ip: str) -> bool:
     subnet = get_subnet(ip)
-    if subnet in blacklisted_subnets:
-        if time.time() < blacklisted_subnets[subnet]: return True
-        del blacklisted_subnets[subnet]
-    return False
+    _lock = globals().get("_subnet_ban_lock")
+    if _lock is not None: _lock.acquire()
+    try:
+        if subnet in blacklisted_subnets:
+            if time.time() < blacklisted_subnets[subnet]: return True
+            del blacklisted_subnets[subnet]
+        return False
+    finally:
+        if _lock is not None: _lock.release()
 def ban_subnet(ip: str, reason: str, hours: int = 24):
     PUB.event("subnet_ban", hours=hours, reason=reason)
     subnet = get_subnet(ip)
-    blacklisted_subnets[subnet] = time.time() + hours * 3600
+    _lock = globals().get("_subnet_ban_lock")
+    if _lock is not None: _lock.acquire()
+    try:
+        blacklisted_subnets[subnet] = time.time() + hours * 3600
+    finally:
+        if _lock is not None: _lock.release()
     log.warning(f"🔨 BANNED {subnet} for {hours}h — {reason}")
 
 def _flag_byzantine(client_key: str, client_ip: str, reason: str):
@@ -3725,9 +3772,15 @@ def _flag_byzantine(client_key: str, client_ip: str, reason: str):
             save_users_db()
     if client_ip and client_ip != "unknown":
         subnet = get_subnet(client_ip)
-        byzantine_flag_counts[subnet] = byzantine_flag_counts.get(subnet, 0) + 1
-        if byzantine_flag_counts[subnet] >= CROSS_CHECK["BAN_THRESHOLD"]:
-            ban_subnet(client_ip, f"subnet has {byzantine_flag_counts[subnet]} byzantine flags")
+        _lock = globals().get("_subnet_ban_lock")
+        if _lock is not None: _lock.acquire()
+        try:
+            count = byzantine_flag_counts.get(subnet, 0) + 1
+            byzantine_flag_counts[subnet] = count
+        finally:
+            if _lock is not None: _lock.release()
+        if count >= CROSS_CHECK["BAN_THRESHOLD"]:
+            ban_subnet(client_ip, f"subnet has {count} byzantine flags")
 
 # Deltas whose client declared an OOM-driven batch reduction. They are still
 # judged by the objective gate; they are only spared the byzantine flag, because a
@@ -7208,10 +7261,20 @@ def update_and_save_status(push_hf: bool = True):
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
             "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
             "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
-        "matchmaking": mm_snapshot, "byzantineFlagCounts": dict(byzantine_flag_counts)}
+        "matchmaking": mm_snapshot,
+        "byzantineFlagCounts": _snapshot_byzantine_flag_counts() if "_snapshot_byzantine_flag_counts" in globals() else dict(byzantine_flag_counts)}
     try:
-        with open(BASE_DIR / "status.json", 'w', encoding='utf-8') as f: json.dump(status_data, f, indent=2)
-        with open(BASE_DIR / "leaderboard.json", 'w', encoding='utf-8') as f: json.dump(leaderboard_sorted, f, indent=2)
+        _wja = globals().get("_write_json_atomic")
+        if callable(_wja):
+            _wja(BASE_DIR / "status.json", status_data)
+            _wja(BASE_DIR / "leaderboard.json", leaderboard_sorted)
+        else:
+            for _name, _payload in (("status.json", status_data), ("leaderboard.json", leaderboard_sorted)):
+                _p = BASE_DIR / _name
+                _tmp = _p.with_suffix(".json.tmp")
+                with open(_tmp, 'w', encoding='utf-8') as f:
+                    json.dump(_payload, f, indent=2); f.flush(); os.fsync(f.fileno())
+                os.replace(_tmp, _p)
     except Exception as e: log.error(f"❌ Failed to save json files: {e}")
     PUB.export_static()
     if not (push_hf and HF_ENABLED): return
@@ -7380,10 +7443,25 @@ def handle_checkpoints():
         globals()["_LAST_SAVED_STEP"] = int(global_step)
         if globals().get("WSD"):
             _record_wsd_checkpoint()
-        with open(CHECKPOINT_DIR / f"model_step_{global_step}.json", 'w', encoding='utf-8') as f:
-            json.dump({"globalStep": global_step, "savedAt": datetime.now(timezone.utc).isoformat(),
-                       "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
-                       **(_wsd_metadata() if globals().get("WSD") else {})}, f, indent=2)
+        _ckpt_root = os.path.normpath(os.path.abspath(str(CHECKPOINT_DIR)))
+        _ckpt_prefix = _ckpt_root if _ckpt_root.endswith(os.sep) else _ckpt_root + os.sep
+        def _ckpt_file(name: str) -> Path:
+            full = os.path.normpath(os.path.join(_ckpt_root, name))
+            if not full.startswith(_ckpt_prefix):
+                raise ValueError("Invalid checkpoint path")
+            return Path(full)
+        _meta_path = _ckpt_file(f"model_step_{global_step}.json")
+        _meta_obj = {"globalStep": global_step, "savedAt": datetime.now(timezone.utc).isoformat(),
+                     "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
+                     **(_wsd_metadata() if globals().get("WSD") else {})}
+        _wja = globals().get("_write_json_atomic")
+        if callable(_wja):
+            _wja(_meta_path, _meta_obj)
+        else:
+            _tmp_meta = _ckpt_file(f"model_step_{global_step}.json.tmp")
+            with open(_tmp_meta, 'w', encoding='utf-8') as f:
+                json.dump(_meta_obj, f, indent=2); f.flush(); os.fsync(f.fileno())
+            os.replace(_tmp_meta, _meta_path)
         files = sorted([f for f in CHECKPOINT_DIR.iterdir() if f.name.startswith("model_step_") and f.suffix == ".bin"],
                        key=lambda f: int(f.stem.split("_")[2]))
         while len(files) > FL_CONFIG["MAX_CHECKPOINTS"]:
@@ -7698,8 +7776,13 @@ def _cleanup_tick():
         if now - hw_ls > 24 * 3600: del client_hardware[k]
     for k in list(client_last_submit.keys()):
         if now - client_last_submit[k] > 24 * 3600: del client_last_submit[k]
-    for sn in list(blacklisted_subnets.keys()):
-        if now > blacklisted_subnets[sn]: del blacklisted_subnets[sn]
+    _sbl = globals().get("_subnet_ban_lock")
+    if _sbl is not None: _sbl.acquire()
+    try:
+        for sn in list(blacklisted_subnets.keys()):
+            if now > blacklisted_subnets[sn]: del blacklisted_subnets[sn]
+    finally:
+        if _sbl is not None: _sbl.release()
     for k in list(banned_client_keys.keys()):
         if banned_client_keys[k] and banned_client_keys[k] < now: del banned_client_keys[k]
     for k, ban in list(banned_users.items()):
@@ -7739,6 +7822,13 @@ def _cleanup_tick():
     if isinstance(_ss, dict):
         for k in list(_ss.keys()):
             if k not in active_clients: _ss.pop(k, None)
+    _cpm = globals().get("client_pool_map")
+    for _decl_name in ("_SOLO_DECL", "_PARADIGM_DECL"):
+        _dm = globals().get(_decl_name)
+        if isinstance(_dm, dict):
+            for k in list(_dm.keys()):
+                if k not in active_clients and (not isinstance(_cpm, dict) or k not in _cpm):
+                    _dm.pop(k, None)
     _dl = globals().get("_DENSE_LIARS")
     if isinstance(_dl, dict):
         _dll = globals().get("_DENSE_LIARS_LOCK")
@@ -11728,7 +11818,7 @@ def chunk_state(request: Request = None, secret: str = ""):
             "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
             "fp32SoloDissolveS": MATCHMAKING["FP32_SOLO_DISSOLVE_S"],
             "activePools": pool_snapshot, "readyPoolCount": ready_count},
-        "byzantineFlagCounts": dict(byzantine_flag_counts),
+        "byzantineFlagCounts": _snapshot_byzantine_flag_counts(),
         "clientHardware": {k: v for k, v in client_hardware.items()
                            if k in current_data_shard.get("assignedClients", [])}}
 
@@ -11977,7 +12067,8 @@ def admin_clear_byzantine(request: Request = None, secret: str = "", client_key:
         with users_lock:
             for u in users_db["users"].values(): u["stats"]["byzantine_flags"] = 0
             save_users_db()
-        byzantine_flag_counts.clear()
+        with _subnet_ban_lock:
+            byzantine_flag_counts.clear()
         try: update_and_save_status(push_hf=False)
         except Exception as e: log.error(f"status refresh after clear: {e}")
         return {"status": "all_cleared"}
@@ -12502,7 +12593,7 @@ def admin_ban_ip(request: Request = None, secret: str = "", ip: str = "", reason
 @app.post("/api/admin/clear_subnet_bans")
 def admin_clear_subnet_bans(request: Request = None, secret: str = "", subnet: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
-    with pool_lock:
+    with _subnet_ban_lock:
         if subnet:
             n = 1 if blacklisted_subnets.pop(subnet, None) else 0
             byzantine_flag_counts.pop(subnet, None)
@@ -12519,10 +12610,12 @@ def admin_clear_subnet_bans(request: Request = None, secret: str = "", subnet: s
 def admin_list_bans(request: Request = None, secret: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     now = time.time()
+    with _subnet_ban_lock:
+        subnets_snap = list(blacklisted_subnets.items())
     return {"users": [{"user_id": uid, **b} for uid, b in banned_users.items() if not b.get("until") or b["until"] > now],
         "client_keys": [{"client_key": k, "expires_in_s": int(v - now) if v else None}
                         for k, v in banned_client_keys.items() if not v or v > now],
-        "subnets": [{"subnet": k, "expires_in_s": int(v - now)} for k, v in blacklisted_subnets.items() if v > now],
+        "subnets": [{"subnet": k, "expires_in_s": int(v - now)} for k, v in subnets_snap if v > now],
         "force_end_at": round_state.get("force_end_at"), "current_round": round_state["current_round"],
         "is_aggregating": round_state.get("is_aggregating", False)}
 
@@ -12598,7 +12691,7 @@ def get_stats(request: Request):
             "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
             "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"],
             "banThreshold": CROSS_CHECK["BAN_THRESHOLD"]},
-        "matchmaking": mm, "byzantineFlagCounts": dict(byzantine_flag_counts),
+        "matchmaking": mm, "byzantineFlagCounts": _snapshot_byzantine_flag_counts(),
         "poolLag": _pool_lag_summary(),
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
             "uploadIntervalHours": HF_UPLOAD_INTERVAL_HOURS,

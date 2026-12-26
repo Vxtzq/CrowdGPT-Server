@@ -7,10 +7,13 @@ only has to return the same grant shape and verify the same token.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
+import ntpath
 import os
 import secrets
+import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,8 +46,13 @@ class LocalObjectStore:
 
     @staticmethod
     def _safe_key(key: str) -> str:
+        if not isinstance(key, str):
+            raise ValueError("invalid object key")
         key = key.strip().lstrip("/")
-        if not key or ".." in Path(key).parts or key.startswith("/"):
+        if not key or "\\" in key or "\x00" in key or ntpath.splitdrive(key)[0]:
+            raise ValueError("invalid object key")
+        parts = key.split("/")
+        if any(p in ("", ".", "..") for p in parts):
             raise ValueError("invalid object key")
         return key
 
@@ -79,7 +87,19 @@ class LocalObjectStore:
                                    str(signature))
 
     def path_for(self, key: str) -> Path:
-        return self.root / self._safe_key(key)
+        safe = self._safe_key(key)
+        root_norm = os.path.normpath(str(self.root))
+        root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+        full = os.path.normpath(os.path.join(root_norm, safe))
+        if not full.startswith(root_prefix):
+            raise ValueError("invalid object key")
+        resolved_root = self.root.resolve()
+        resolved_full = Path(full).resolve()
+        try:
+            resolved_full.relative_to(resolved_root)
+        except ValueError:
+            raise ValueError("invalid object key")
+        return Path(full)
 
     def put(self, key: str, data: bytes, *, expected_sha256: Optional[str] = None) -> dict:
         path = self.path_for(key)
@@ -105,7 +125,24 @@ class LocalObjectStore:
             raise ValueError("object_hash_mismatch")
         dest = self.path_for(key)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(source, dest)
+        try:
+            os.replace(source, dest)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            tmp = dest.with_name(dest.name + f".tmp.{secrets.token_hex(4)}")
+            try:
+                with open(source, "rb") as src_f, open(tmp, "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f, 4 * 1024 * 1024)
+                    dst_f.flush()
+                    os.fsync(dst_f.fileno())
+                os.replace(tmp, dest)
+                try: source.unlink()
+                except OSError: pass
+            finally:
+                if tmp.exists():
+                    try: tmp.unlink()
+                    except OSError: pass
         return {"key": key, "sha256": sha, "size": dest.stat().st_size}
 
     def verify_file(self, key: str, expected_sha256: str) -> bool:
