@@ -7,8 +7,8 @@ import threading
 import unittest
 from pathlib import Path
 
-from server_source import SERVER_PY as SERVER
-TREE = ast.parse(SERVER.read_text(encoding="utf-8"))
+from server_source import SERVER_PY as SERVER, server_ast, server_function
+TREE = server_ast()
 THREAD_LOCKS = {"pool_lock", "uploads_lock", "users_lock", "shard_lock", "stats_lock"}
 # submit_chunk only updates byte counters under uploads_lock, and no holder of that lock does large IO.
 # startup runs once before the server accepts requests.
@@ -16,10 +16,7 @@ ALLOWED = {"submit_chunk": {"uploads_lock"}, "startup": THREAD_LOCKS}
 
 
 def _function(name):
-    for node in TREE.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            return node
-    raise AssertionError(f"{name} not found in server.py")
+    return server_function(name)
 
 
 def _locks_taken(node):
@@ -33,11 +30,7 @@ def _calls(node, name):
 
 
 def _load(names, ns):
-    funcs = []
-    for n in names:
-        f = _function(n)
-        f.decorator_list = []
-        funcs.append(f)
+    funcs = [server_function(n, strip_decorators=True) for n in names]
     exec(compile(ast.Module(body=funcs, type_ignores=[]), str(SERVER), "exec"), ns)
     return ns
 
@@ -111,7 +104,7 @@ class LoginTest(unittest.TestCase):
         self.saves = []
         self.ns = _load(("hash_password", "_login_user"), {
             "hashlib": hashlib, "secrets": secrets, "HTTPException": _HTTPException,
-            "LEGACY_PBKDF2_ITERATIONS": 100000, "PBKDF2_ITERATIONS": 600000, "_UNKNOWN_USER_SALT": "cd" * 8,
+            "LEGACY_PBKDF2_ITERATIONS": 1, "PBKDF2_ITERATIONS": 1, "_UNKNOWN_USER_SALT": "cd" * 8,
             "users_lock": threading.Lock(), "_is_user_banned": lambda uid: False,
             "generate_token": lambda: "tok", "save_users_db": lambda: self.saves.append(1),
             "_add_session": lambda token, uid: self.ns["users_db"]["tokens"].__setitem__(token, uid),

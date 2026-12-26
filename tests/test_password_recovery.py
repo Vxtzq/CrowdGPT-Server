@@ -31,6 +31,7 @@ class PasswordRecoveryTests(unittest.TestCase):
             banned_users={}, _register_attempts={}, _login_attempts={},
             _reset_requests={}, _reset_attempts={}, _reset_mailer=self.mailer,
             _reset_mail_executor=self.mail_worker, _reset_mail_slots=threading.BoundedSemaphore(4),
+            PBKDF2_ITERATIONS=1, LEGACY_PBKDF2_ITERATIONS=1,
         ))
         self.addCleanup(self.mail_worker.shutdown)
         # Avoid the model and dataset startup hooks. The registered HTTP routes are unchanged.

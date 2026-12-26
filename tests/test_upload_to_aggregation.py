@@ -311,7 +311,8 @@ class UploadToAggregationTest(unittest.TestCase):
             resp = server._start_async_finalize(
                 _Req(), {"uploadId": upload_id, "taskId": "task-1", "async": True}, upload_id)
             self.assertEqual(resp.status_code, 202)
-            deadline = time.time() + 3
+            # Stay past the 1.0s sync-wait floor (`max(1.0, float(wait_s))`) to prove the sync budget is not used.
+            deadline = time.time() + 1.4
             while time.time() < deadline:
                 polled = server._finalize_status(upload_id, _Req(), "task-1")
                 self.assertEqual(polled.status_code, 202)
