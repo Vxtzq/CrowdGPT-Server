@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 import struct
 import tempfile
@@ -814,6 +815,226 @@ class ServerAdaptiveIntegrationTests(unittest.TestCase):
                 self.assertEqual(survivors, [(str(p_short), 1.0)])
                 self.assertEqual(fake_users["users"]["slow-vet"]["stats"]["consecutive_valid"], 30)
                 self.assertEqual(fake_users["users"]["slow-vet"]["stats"]["adaptive_solo_accepted"], 1)
+    def test_paired_ref_stats_load_handles_malformed_types_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "ref.json"
+            for payload in (
+                {"modelSize": None, "profileBands": 16, "entries": []},
+                {"modelSize": "not-an-int", "profileBands": 16, "entries": []},
+                {"modelSize": True, "profileBands": 16, "entries": []},
+                {"modelSize": 64, "profileBands": None, "entries": []},
+                {"modelSize": 64, "profileBands": False, "entries": []},
+                {"modelSize": 64, "profileBands": 16, "entries": 123},
+                {"modelSize": 64, "profileBands": 16, "entries": [{"rate": True, "profile": [1.0] * 16}]},
+                {"modelSize": 64, "profileBands": 16, "entries": [{"rate": 1.0, "profile": [None] * 16}]},
+                {"modelSize": 64, "profileBands": 16, "entries": [{"rate": 1.0, "profile": ["bad"] * 16}]},
+                {"modelSize": 64, "profileBands": 16, "entries": [{"rate": 1.0, "profile": [True] * 16}]},
+            ):
+                p.write_text(json.dumps(payload), encoding="utf-8")
+                loaded = AR.PairedRefStats.load(p, model_size=64, profile_bands=16)
+                self.assertEqual(loaded.count, 0)
+
+    @unittest.skipIf(os.name == "nt", "POSIX unlink-while-mapped semantics")
+    def test_outer_grad_buffer_atomic_replace_preserves_live_fleet_ref_mmap(self):
+        from crowdgpt_server import server
+
+        model_size = 64
+        with tempfile.TemporaryDirectory() as tmp:
+            om_path = Path(tmp) / "outer_momentum.f32"
+            seed = np.arange(1, model_size + 1, dtype=np.float32)
+            seed.tofile(om_path)
+            meta_path = om_path.with_suffix(".meta.json")
+            meta_path.write_text(json.dumps({"stale": True}), encoding="utf-8")
+
+            with (mock.patch.object(server, "MODEL_SIZE", model_size),
+                  mock.patch.object(server, "OUTER_MOMENTUM_FILE", om_path),
+                  mock.patch.object(server, "_OUTER", {"grad": None, "momentum": None, "rounds": 0}),
+                  mock.patch.object(server, "outer_momentum", lambda: 0.9),
+                  mock.patch.object(server, "_wte_param_slice_end", lambda: 0),
+                  mock.patch.object(server, "_mem_guard", lambda *a, **k: True),
+                  mock.patch.object(server, "_free_disk_bytes", lambda: 100 * 1024 ** 3)):
+                ref_vec, ref_start, mm_close = server._adaptive_fleet_ref()
+                self.assertIsNotNone(ref_vec)
+                self.assertIsNotNone(mm_close)
+                self.assertEqual(ref_start, 0)
+                try:
+                    # Re-zeroing due to config signature mismatch must atomically replace
+                    # the file so the open mmap keeps seeing the old inode without SIGBUS.
+                    g = server._outer_grad_buffer()
+                    self.assertIsNotNone(g)
+                    self.assertEqual(float(g.abs().sum().item()), 0.0)
+                    np.testing.assert_allclose(np.asarray(ref_vec), seed)
+                finally:
+                    mm_close._mmap.close()
+                    if server._OUTER.get("grad") is not None:
+                        mm = getattr(server._OUTER["grad"], "_outer_mm", None)
+                        if mm is not None:
+                            mm._mmap.close()
+
+    def test_adaptive_solo_check_acquires_apply_lock_around_fleet_ref(self):
+        from crowdgpt_server import server
+
+        class _TrackingLock:
+            def __init__(self):
+                self.held = False
+                self.acquires = 0
+                self.seen_held_in_ref = False
+
+            def acquire(self):
+                self.held = True
+                self.acquires += 1
+                return True
+
+            def release(self):
+                self.held = False
+
+        model_size = 64
+        vec = torch.ones(model_size, dtype=torch.float32) * 0.25
+        tracker = _TrackingLock()
+
+        def _fake_fleet_ref():
+            tracker.seen_held_in_ref = tracker.held
+            return -vec.clone(), 0, None
+
+        ref = AR.PairedRefStats(model_size=model_size, max_entries=16, profile_bands=16)
+        cfg = AR.AdaptiveConfig(enabled=True, min_ref_pools=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = _write_dense_delta(Path(tmp) / "solo.bin", vec,
+                                   {"nodeKey": "user:u1", "tokensProcessed": 100, "optimizerSteps": 10})
+            pool = {"pool_id": "p_lock", "clients": ["user:u1"], "adaptive_solo": True,
+                    "target_steps": 10, "deltas": {"user:u1": str(p)}}
+            with (mock.patch.object(server, "MODEL_SIZE", model_size),
+                  mock.patch.object(server, "ADAPTIVE_CFG", cfg),
+                  mock.patch.object(server, "_ADAPTIVE_REF", ref),
+                  mock.patch.object(server, "_apply_lock", tracker),
+                  mock.patch.object(server, "_adaptive_fleet_ref", _fake_fleet_ref),
+                  mock.patch.object(server, "_mem_guard", lambda *a, **k: True),
+                  mock.patch.object(server, "users_db", {"users": {}, "tokens": {}})):
+                server._run_adaptive_solo_check(pool)
+        self.assertEqual(tracker.acquires, 1)
+        self.assertTrue(tracker.seen_held_in_ref)
+        self.assertFalse(tracker.held)
+
+    def test_reset_adaptive_ref_clears_memory_and_file_and_getters_lock(self):
+        from crowdgpt_server import server
+
+        class _CountingLock:
+            def __init__(self):
+                self.enters = 0
+
+            def __enter__(self):
+                self.enters += 1
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_file = Path(tmp) / "adaptive_ref_stats.json"
+            ref = AR.PairedRefStats(model_size=64, max_entries=16, profile_bands=16)
+            ref.record(norm=10.0, opt_steps=100, band_norms=[1.0] * 16)
+            ref.save(ref_file)
+            self.assertEqual(ref.count, 1)
+            self.assertTrue(ref_file.exists())
+
+            cfg_lock = _CountingLock()
+            ref_lock = _CountingLock()
+            with (mock.patch.object(server, "MODEL_SIZE", 64),
+                  mock.patch.object(server, "_ADAPTIVE_REF", ref),
+                  mock.patch.object(server, "ADAPTIVE_REF_FILE", ref_file),
+                  mock.patch.object(server, "_adaptive_cfg_lock", cfg_lock),
+                  mock.patch.object(server, "_adaptive_ref_lock", ref_lock)):
+                _ = server._get_adaptive_cfg()
+                self.assertEqual(server._get_adaptive_ref_count(), 1)
+                self.assertEqual(cfg_lock.enters, 1)
+                self.assertEqual(ref_lock.enters, 1)
+
+                server._reset_adaptive_ref()
+                self.assertEqual(ref.count, 0)
+                self.assertFalse(ref_file.exists())
+                self.assertEqual(ref_lock.enters, 2)
+
+    def test_weight_swap_paths_reset_adaptive_ref(self):
+        from crowdgpt_server import server
+
+        model_size = 8
+        eng_size = 4
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp)
+            np.arange(model_size, dtype=np.float32).tofile(ckpt / "model_step_10.bin")
+            np.arange(eng_size, dtype=np.float32).tofile(ckpt / "engram_step_10.bin")
+            np.arange(model_size, dtype=np.float32).tofile(ckpt / "ema_weights.f32")
+            ref_file = ckpt / "adaptive_ref_stats.json"
+
+            def _seed_ref():
+                r = AR.PairedRefStats(model_size=model_size, max_entries=16, profile_bands=16)
+                r.record(norm=10.0, opt_steps=100, band_norms=[1.0] * 16)
+                r.save(ref_file)
+                return r
+
+            def _common():
+                return dict(
+                    CHECKPOINT_DIR=ckpt,
+                    EMA_WEIGHTS_FILE=ckpt / "ema_weights.f32",
+                    EMA_ENGRAM_FILE=ckpt / "ema_engram.f32",
+                    OUTER_MOMENTUM_FILE=ckpt / "outer_momentum.f32",
+                    ADAPTIVE_REF_FILE=ref_file,
+                    MODEL_SIZE=model_size,
+                    ENG_PARAMS=eng_size,
+                    WSD=None,
+                    global_weights=torch.zeros(model_size, dtype=torch.float32),
+                    global_engram_weights=torch.zeros(eng_size, dtype=torch.float32),
+                    global_step=10,
+                    round_state={"is_aggregating": False},
+                    _OUTER={"grad": None, "rounds": 0, "wte_zeroed": False},
+                    _EMA={"pending_dt": 0.0, "updates": 1, "step": 10},
+                    loss_ratchet_state={"lastAcceptedLoss": 1.0, "lastAcceptedStep": 10, "history": []},
+                    _admin_ok=lambda s: s == "ok",
+                    _admin_secret=lambda req, s="": s,
+                    _save_loss_state=lambda: None,
+                    _release_weight_snapshot=lambda purge_ring=False: None,
+                    save_latest_checkpoint=lambda: None,
+                    sync_huggingface_state=lambda: None,
+                    update_and_save_status=lambda push_hf=True: None,
+                    _reset_weight_ema=lambda: None,
+                    _reset_round_base_digest=lambda: None,
+                    _gc_trim=lambda: 0.0,
+                    _trim_heap=lambda: 0.0,
+                    _drop_page_cache=lambda _p: None,
+                )
+
+            # 1. reload_checkpoint
+            ref1 = _seed_ref()
+            with mock.patch.multiple(server, _ADAPTIVE_REF=ref1, **_common()):
+                server.reload_checkpoint(step=10, secret="ok")
+            self.assertEqual(ref1.count, 0)
+            self.assertFalse(ref_file.exists())
+
+            # 2. admin_promote_ema
+            ref2 = _seed_ref()
+            with mock.patch.multiple(server, _ADAPTIVE_REF=ref2, **_common()):
+                server.admin_promote_ema(secret="ok", push=0)
+            self.assertEqual(ref2.count, 0)
+            self.assertFalse(ref_file.exists())
+
+            # 3. _finish_with_loss_check enforce rollback
+            ref3 = _seed_ref()
+            with mock.patch.multiple(
+                server,
+                _ADAPTIVE_REF=ref3,
+                HARDEN={**server.HARDEN, "LOSS_CHECK_MODE": "enforce", "LOSS_TOLERANCE": 0.0},
+                _stage_candidate=lambda: ckpt / "cand.bin",
+                _query_evaluator=lambda step, cand: 9.9,
+                _clear_candidate=lambda: None,
+                load_model_weights=lambda: True,
+                load_engram_weights=lambda: True,
+                save_global_state=lambda: None,
+                **_common(),
+            ):
+                ok = server._finish_with_loss_check(step_before=9)
+            self.assertFalse(ok)
+            self.assertEqual(ref3.count, 0)
+            self.assertFalse(ref_file.exists())
 
 
 if __name__ == "__main__":

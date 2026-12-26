@@ -540,19 +540,40 @@ class PairedRefStats:
             return inst
         if not isinstance(data, dict):
             return inst
-        if int(data.get("version", 0)) != REF_STATS_VERSION:
+        raw_version = data.get("version", 0)
+        if isinstance(raw_version, bool):
             return inst
-        if int(data.get("modelSize", -1)) != int(model_size):
+        try:
+            version = int(raw_version)
+        except (TypeError, ValueError):
             return inst
-        if int(data.get("profileBands", -1)) != int(profile_bands):
+        if version != REF_STATS_VERSION:
             return inst
-        for entry in data.get("entries") or []:
+        raw_model_size = data.get("modelSize", -1)
+        raw_profile_bands = data.get("profileBands", -1)
+        if isinstance(raw_model_size, bool) or isinstance(raw_profile_bands, bool):
+            return inst
+        try:
+            file_model_size = int(raw_model_size)
+            file_profile_bands = int(raw_profile_bands)
+        except (TypeError, ValueError):
+            return inst
+        if file_model_size != int(model_size):
+            return inst
+        if file_profile_bands != int(profile_bands):
+            return inst
+        raw_entries = data.get("entries")
+        if not isinstance(raw_entries, list):
+            return inst
+        for entry in raw_entries:
             if not isinstance(entry, dict):
                 continue
             rate = entry.get("rate")
             prof = entry.get("profile")
-            if (isinstance(rate, (int, float)) and math.isfinite(rate) and rate > 0
-                    and isinstance(prof, list) and len(prof) == profile_bands):
+            if (isinstance(rate, (int, float)) and not isinstance(rate, bool)
+                    and math.isfinite(rate) and rate > 0
+                    and isinstance(prof, list) and len(prof) == profile_bands
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in prof)):
                 normed = normalize_profile(prof)
                 if normed is not None:
                     inst.entries.append({"rate": float(rate), "profile": normed})
