@@ -29,6 +29,7 @@ import torch
 
 from crowdgpt_server import server
 
+ROOT = Path(__file__).resolve().parent.parent
 PROD_MODEL_SIZE = 657_787_392
 PROD_ENG_PARAMS = 350_000_640
 DISK_BUDGET_GB = 150
@@ -117,7 +118,9 @@ def _reset_pool():
 
 
 def _submit(blob):
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".bin.gz", dir=str(ROOT / "work_tmp")) as f:
+    work_tmp = ROOT / "work_tmp"
+    work_tmp.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".bin.gz", dir=str(work_tmp)) as f:
         f.write(blob)
         p = f.name
     try:

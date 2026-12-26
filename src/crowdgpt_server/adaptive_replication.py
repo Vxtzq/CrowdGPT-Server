@@ -44,6 +44,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
 PROFILE_BANDS = 16
+REF_STATS_VERSION = 2
+DEFAULT_REF_LR = 1e-4
 MIN_RATE_LO = 0.01
 MIN_RATE_HI = 1.0
 MIN_STREAK_LO = 1
@@ -419,6 +421,40 @@ def cosine_lists(a: Sequence[float], b: Sequence[float]) -> float:
     return max(-1.0, min(1.0, dot / (na * nb)))
 
 
+def effective_step_scale(opt_steps: int, *, warmup_steps: int = 0,
+                         target_lr: Optional[float] = None,
+                         ref_lr: float = DEFAULT_REF_LR) -> float:
+    """Expected RMS norm scale for ``opt_steps`` AdamW steps under linear LR warmup.
+
+    Clients apply linear warmup ``scale(k) = min(1.0, (k + 1) / warmup_steps)`` for
+    0-based optimizer step ``k``. For independent step updates whose magnitudes scale
+    with learning rate, the RMS delta norm scales with:
+
+        sqrt(sum_{k=0}^{opt_steps-1} scale(k)^2) * (target_lr / ref_lr)
+
+    When ``warmup_steps <= 0`` and ``target_lr is None`` this reduces exactly to
+    ``sqrt(opt_steps)``. Accounting for warmup prevents false ``norm_envelope``
+    rejections on slow GPUs running 2-3 optimizer steps under ``targetWarmupSteps=10``
+    (where average LR is 5-7x below full LR), and accounting for ``target_lr`` keeps
+    mixed-LR and WSD-decayed pools calibrated on a single scale.
+    """
+    steps = max(1, int(opt_steps or 1))
+    ws = max(0, int(warmup_steps or 0))
+    if ws <= 0:
+        eff_steps = float(steps)
+    else:
+        w_n = min(steps, ws)
+        # sum_{k=1}^{w_n} (k / ws)^2 = w_n * (w_n + 1) * (2*w_n + 1) / (6 * ws^2)
+        warmup_sq = (w_n * (w_n + 1) * (2 * w_n + 1)) / (6.0 * ws * ws)
+        eff_steps = warmup_sq + max(0, steps - ws)
+    scale = math.sqrt(max(1e-12, eff_steps))
+    if target_lr is not None:
+        lr_val = float(target_lr)
+        if math.isfinite(lr_val) and lr_val > 0.0 and math.isfinite(ref_lr) and ref_lr > 0.0:
+            scale *= lr_val / float(ref_lr)
+    return scale
+
+
 class PairedRefStats:
     """Rolling statistical baseline calibrated solely from passed *paired* pools."""
 
@@ -438,16 +474,17 @@ class PairedRefStats:
         self.entries.clear()
 
     def record(self, *, norm: float, opt_steps: int, band_norms: Sequence[float],
+               warmup_steps: int = 0, target_lr: Optional[float] = None,
                model_size: Optional[int] = None) -> bool:
         if model_size is not None and int(model_size) != self.model_size:
             self.reset(int(model_size))
         if not math.isfinite(norm) or norm <= 0.0:
             return False
-        steps = max(1, int(opt_steps or 1))
+        scale = effective_step_scale(opt_steps, warmup_steps=warmup_steps, target_lr=target_lr)
         prof = normalize_profile(band_norms)
         if prof is None or len(prof) != self.profile_bands:
             return False
-        rate = float(norm) / math.sqrt(float(steps))
+        rate = float(norm) / scale
         self.entries.append({"rate": rate, "profile": [round(v, 6) for v in prof]})
         if len(self.entries) > self.max_entries:
             self.entries = self.entries[-self.max_entries:]
@@ -469,7 +506,7 @@ class PairedRefStats:
 
     def to_dict(self) -> dict:
         return {
-            "version": 1,
+            "version": REF_STATS_VERSION,
             "modelSize": self.model_size,
             "profileBands": self.profile_bands,
             "entries": list(self.entries),
@@ -503,17 +540,40 @@ class PairedRefStats:
             return inst
         if not isinstance(data, dict):
             return inst
-        if int(data.get("modelSize", -1)) != int(model_size):
+        raw_version = data.get("version", 0)
+        if isinstance(raw_version, bool):
             return inst
-        if int(data.get("profileBands", -1)) != int(profile_bands):
+        try:
+            version = int(raw_version)
+        except (TypeError, ValueError):
             return inst
-        for entry in data.get("entries") or []:
+        if version != REF_STATS_VERSION:
+            return inst
+        raw_model_size = data.get("modelSize", -1)
+        raw_profile_bands = data.get("profileBands", -1)
+        if isinstance(raw_model_size, bool) or isinstance(raw_profile_bands, bool):
+            return inst
+        try:
+            file_model_size = int(raw_model_size)
+            file_profile_bands = int(raw_profile_bands)
+        except (TypeError, ValueError):
+            return inst
+        if file_model_size != int(model_size):
+            return inst
+        if file_profile_bands != int(profile_bands):
+            return inst
+        raw_entries = data.get("entries")
+        if not isinstance(raw_entries, list):
+            return inst
+        for entry in raw_entries:
             if not isinstance(entry, dict):
                 continue
             rate = entry.get("rate")
             prof = entry.get("profile")
-            if (isinstance(rate, (int, float)) and math.isfinite(rate) and rate > 0
-                    and isinstance(prof, list) and len(prof) == profile_bands):
+            if (isinstance(rate, (int, float)) and not isinstance(rate, bool)
+                    and math.isfinite(rate) and rate > 0
+                    and isinstance(prof, list) and len(prof) == profile_bands
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in prof)):
                 normed = normalize_profile(prof)
                 if normed is not None:
                     inst.entries.append({"rate": float(rate), "profile": normed})
@@ -526,21 +586,29 @@ def evaluate_solo_stats(*, norm: float, opt_steps: int,
                         band_norms: Optional[Sequence[float]],
                         fleet_cos: Optional[float],
                         ref_stats: PairedRefStats,
-                        cfg: AdaptiveConfig) -> dict:
+                        cfg: AdaptiveConfig,
+                        warmup_steps: int = 0,
+                        target_lr: Optional[float] = None) -> dict:
     """CPU statistical gate for an adaptive-solo delta.
 
     Returns ``{"accepted": bool, "reason": str, "metrics": dict}``.
     """
+    steps = max(1, int(opt_steps or 1))
+    ws = max(0, int(warmup_steps or 0))
+    eff_scale = effective_step_scale(steps, warmup_steps=ws, target_lr=target_lr)
     metrics: dict = {
         "norm": float(norm) if math.isfinite(norm) else None,
-        "optSteps": max(1, int(opt_steps or 1)),
+        "optSteps": steps,
+        "warmupSteps": ws,
+        "stepScale": eff_scale,
         "refPools": ref_stats.count,
     }
+    if target_lr is not None and math.isfinite(float(target_lr)) and float(target_lr) > 0.0:
+        metrics["targetLr"] = float(target_lr)
     if not math.isfinite(norm) or norm <= 0.0:
         return {"accepted": False, "reason": "non_finite_or_zero", "metrics": metrics}
 
-    steps = max(1, int(opt_steps or 1))
-    step_rate = float(norm) / math.sqrt(float(steps))
+    step_rate = float(norm) / eff_scale
     metrics["stepRate"] = step_rate
 
     if fleet_cos is not None:

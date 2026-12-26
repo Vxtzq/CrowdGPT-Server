@@ -36,3 +36,24 @@ def test_receipt_signature_and_key_binding(tmp_path):
     ok4, reason4 = svc.verify_and_record("ip:a", receipt, sig, key.public_key_hex)
     assert not ok4 and reason4 == "receipt_key_mismatch"
     store.close()
+
+
+def test_receipt_rejects_non_string_ticket_id_and_bad_round_without_crashing(tmp_path):
+    store = StateStore(tmp_path / "state.sqlite3"); svc = ReceiptService(store)
+    key = NodeIdentity.generate()
+    svc.register_key("ip:a", key.public_key_hex)
+
+    for bad_ticket in (None, 12345, ["a" * 32], {"id": "a" * 32}):
+        r = _receipt()
+        r["ticket_id"] = bad_ticket
+        sig = key.sign(canonical_json(r).encode())
+        ok, reason = svc.verify_and_record("ip:a", r, sig, key.public_key_hex)
+        assert not ok and reason == "receipt_ticket_invalid"
+
+    for bad_round in (True, "not-an-int", None, float("inf"), float("-inf")):
+        r = _receipt()
+        r["round"] = bad_round
+        sig = key.sign(canonical_json(r).encode())
+        ok, reason = svc.verify_and_record("ip:a", r, sig, key.public_key_hex)
+        assert not ok and reason == "receipt_round_invalid"
+    store.close()

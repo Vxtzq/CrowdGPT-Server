@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.26"
+SERVER_VERSION = "3.30"
 
 import numpy as np
 import torch
@@ -99,7 +99,7 @@ def read_exact(file_obj, num_bytes):
         data.extend(chunk)
     return bytes(data)
 
-from crowdgpt_server import spk3
+from crowdgpt_server import checkpoint_diff, spk3
 from crowdgpt_server.krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
                           read_engram_tail, open_delta, streaming_pairwise_sq_l2,
                           _parse_sparse as _parse_sparse_block)
@@ -265,9 +265,28 @@ def _open_orchestrator():
                 secret = secret_path.read_bytes()
             else:
                 secret = secrets.token_bytes(32)
-                secret_path.write_bytes(secret)
-                try: os.chmod(secret_path, 0o600)
-                except OSError: pass
+                tmp_secret = secret_path.with_name(
+                    f".{secret_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+                )
+                try:
+                    fd = os.open(
+                        tmp_secret,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                        0o600,
+                    )
+                    try:
+                        os.write(fd, secret)
+                        try: os.fsync(fd)
+                        except OSError: pass
+                    finally:
+                        os.close(fd)
+                    try: os.chmod(tmp_secret, 0o600)
+                    except OSError: pass
+                    os.replace(tmp_secret, secret_path)
+                finally:
+                    if tmp_secret.exists():
+                        try: tmp_secret.unlink()
+                        except OSError: pass
             OBJECT_STORE = LocalObjectStore(
                 obj_dir, secret=secret,
                 url_base=os.getenv("CROWDGPT_OBJECT_URL_BASE", "/fl/object"))
@@ -329,6 +348,8 @@ ADMIN_SECRET = ""
 ADMIN_SECRET = ADMIN_SECRET or os.getenv("CROWDGPT_ADMIN_SECRET", "")
 os.environ.setdefault("CROWDGPT_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
 HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
+_HF_DIFF = checkpoint_diff.Publisher(
+    os.getenv("CROWDGPT_HF_PATCH_MODE", "off") if MODEL_VERSION == "v1.7" and HF_ENABLED else "off")
 
 # ============ AGGREGATION MODE ============
 # "round"  : one update per round, the N deltas of the round are token-averaged into it
@@ -1739,6 +1760,15 @@ db = {"tasks": {}, "pendingSubmissions": {}, "shardMeta": {}}
 active_clients: Dict[str, float] = {}
 blacklisted_subnets: Dict[str, float] = {}
 byzantine_flag_counts: Dict[str, int] = {}
+_subnet_ban_lock = threading.Lock()
+
+
+def _snapshot_byzantine_flag_counts() -> dict:
+    _lock = globals().get("_subnet_ban_lock")
+    if _lock is not None:
+        with _lock:
+            return dict(byzantine_flag_counts)
+    return dict(byzantine_flag_counts)
 client_hardware: Dict[str, dict] = {}
 banned_users: Dict[str, dict] = {}
 banned_client_keys: Dict[str, float] = {}
@@ -2898,10 +2928,19 @@ def _credit_daily(stats: dict, tokens: int, steps: int):
 
 def _write_json_atomic(path: Path, obj) -> None:
     """Write to a temp file, fsync, then rename, so a crash mid-write never leaves a truncated file."""
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(obj, f, indent=2); f.flush(); os.fsync(f.fileno())
-    os.replace(tmp, path)
+    import secrets as _secrets
+    import threading as _threading
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{_threading.get_ident()}.{_secrets.token_hex(4)}.tmp"
+    )
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(obj, f, indent=2); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try: tmp.unlink()
+            except OSError: pass
 
 def save_users_db():
     try: _write_json_atomic(USERS_DB_FILE, users_db)
@@ -3705,14 +3744,24 @@ def get_subnet(ip: str) -> str:
     return ip
 def is_blacklisted(ip: str) -> bool:
     subnet = get_subnet(ip)
-    if subnet in blacklisted_subnets:
-        if time.time() < blacklisted_subnets[subnet]: return True
-        del blacklisted_subnets[subnet]
-    return False
+    _lock = globals().get("_subnet_ban_lock")
+    if _lock is not None: _lock.acquire()
+    try:
+        if subnet in blacklisted_subnets:
+            if time.time() < blacklisted_subnets[subnet]: return True
+            del blacklisted_subnets[subnet]
+        return False
+    finally:
+        if _lock is not None: _lock.release()
 def ban_subnet(ip: str, reason: str, hours: int = 24):
     PUB.event("subnet_ban", hours=hours, reason=reason)
     subnet = get_subnet(ip)
-    blacklisted_subnets[subnet] = time.time() + hours * 3600
+    _lock = globals().get("_subnet_ban_lock")
+    if _lock is not None: _lock.acquire()
+    try:
+        blacklisted_subnets[subnet] = time.time() + hours * 3600
+    finally:
+        if _lock is not None: _lock.release()
     log.warning(f"🔨 BANNED {subnet} for {hours}h — {reason}")
 
 def _flag_byzantine(client_key: str, client_ip: str, reason: str):
@@ -3731,9 +3780,15 @@ def _flag_byzantine(client_key: str, client_ip: str, reason: str):
             save_users_db()
     if client_ip and client_ip != "unknown":
         subnet = get_subnet(client_ip)
-        byzantine_flag_counts[subnet] = byzantine_flag_counts.get(subnet, 0) + 1
-        if byzantine_flag_counts[subnet] >= CROSS_CHECK["BAN_THRESHOLD"]:
-            ban_subnet(client_ip, f"subnet has {byzantine_flag_counts[subnet]} byzantine flags")
+        _lock = globals().get("_subnet_ban_lock")
+        if _lock is not None: _lock.acquire()
+        try:
+            count = byzantine_flag_counts.get(subnet, 0) + 1
+            byzantine_flag_counts[subnet] = count
+        finally:
+            if _lock is not None: _lock.release()
+        if count >= CROSS_CHECK["BAN_THRESHOLD"]:
+            ban_subnet(client_ip, f"subnet has {count} byzantine flags")
 
 # Deltas whose client declared an OOM-driven batch reduction. They are still
 # judged by the objective gate; they are only spared the byzantine flag, because a
@@ -4710,6 +4765,47 @@ _ADAPTIVE_REF = ADAPTIVE_POLICY.PairedRefStats.load(
 )
 
 
+def _get_adaptive_cfg():
+    _lock = globals().get("_adaptive_cfg_lock")
+    if _lock is not None:
+        with _lock:
+            return globals().get("ADAPTIVE_CFG")
+    return globals().get("ADAPTIVE_CFG")
+
+
+def _get_adaptive_ref_count() -> int:
+    _ref = globals().get("_ADAPTIVE_REF")
+    if _ref is None:
+        return 0
+    _lock = globals().get("_adaptive_ref_lock")
+    if _lock is not None:
+        with _lock:
+            return int(getattr(_ref, "count", 0))
+    return int(getattr(_ref, "count", 0))
+
+
+def _reset_adaptive_ref() -> None:
+    _ref = globals().get("_ADAPTIVE_REF")
+    _lock = globals().get("_adaptive_ref_lock")
+    _afile = globals().get("ADAPTIVE_REF_FILE")
+
+    def _do_reset():
+        if _ref is not None:
+            _ref.reset(MODEL_SIZE)
+        if _afile is not None:
+            try:
+                if Path(_afile).exists():
+                    Path(_afile).unlink()
+            except OSError:
+                pass
+
+    if _lock is not None:
+        with _lock:
+            _do_reset()
+    else:
+        _do_reset()
+
+
 def _verified_orch_submissions(uid: str) -> int:
     _orch = globals().get("ORCH")
     if _orch is None or not uid:
@@ -4722,7 +4818,8 @@ def _verified_orch_submissions(uid: str) -> int:
 
 def _adaptive_decide_for_client(client_key: str) -> tuple[str, dict]:
     """Decide ``"pair"`` or ``"solo"`` for ``client_key``. Never hold pool_lock."""
-    cfg = globals().get("ADAPTIVE_CFG")
+    _gcfg = globals().get("_get_adaptive_cfg")
+    cfg = _gcfg() if callable(_gcfg) else globals().get("ADAPTIVE_CFG")
     if cfg is None or not cfg.enabled:
         return "pair", {"streak": 0, "pairingRate": 1.0, "reason": "disabled", "changed": False}
     uid = _user_id_from_key(client_key)
@@ -4840,12 +4937,34 @@ def _adaptive_fleet_ref():
         return g, ref_start, None
     size_bytes = MODEL_SIZE * 4
     try:
-        if OUTER_MOMENTUM_FILE.exists() and OUTER_MOMENTUM_FILE.stat().st_size == size_bytes:
-            mm = np.memmap(OUTER_MOMENTUM_FILE, dtype=np.float32, mode="r", shape=(MODEL_SIZE,))
-            return mm, ref_start, mm
+        import os as _os
+        with open(OUTER_MOMENTUM_FILE, "rb") as f:
+            if _os.fstat(f.fileno()).st_size == size_bytes:
+                mm = np.memmap(f, dtype=np.float32, mode="r", shape=(MODEL_SIZE,))
+                return mm, ref_start, mm
     except Exception:
         pass
     return None, 0, None
+
+
+def _adaptive_pool_schedule(pool: dict, md: Optional[dict]) -> tuple[int, int, float]:
+    """Return ``(opt_steps, warmup_steps, target_lr)`` for adaptive-solo norm scaling."""
+    opt_steps = (_delta_opt_steps(md)
+                 or _round_ref_steps(pool.get("target_steps") or CROSS_CHECK["TARGET_LOCAL_STEPS"])
+                 or 1)
+    raw_wu = pool.get("target_warmup_steps")
+    try:
+        warmup_steps = max(0, int(raw_wu)) if raw_wu is not None else 0
+    except (TypeError, ValueError):
+        warmup_steps = 0
+    raw_lr = pool.get("target_lr")
+    try:
+        target_lr = float(raw_lr) if raw_lr is not None else float(LEGACY_CLIENT_LR)
+        if not math.isfinite(target_lr) or target_lr <= 0.0:
+            target_lr = float(LEGACY_CLIENT_LR)
+    except (TypeError, ValueError):
+        target_lr = float(LEGACY_CLIENT_LR)
+    return opt_steps, warmup_steps, target_lr
 
 
 def _adaptive_record_paired_reference(pool: dict, kept_paths: list[str]) -> None:
@@ -4854,15 +4973,20 @@ def _adaptive_record_paired_reference(pool: dict, kept_paths: list[str]) -> None
         return
     path = kept_paths[0]
     try:
+        _gcfg = globals().get("_get_adaptive_cfg")
+        cfg = _gcfg() if callable(_gcfg) else globals().get("ADAPTIVE_CFG")
+        n_bands = cfg.profile_bands if cfg is not None else ADAPTIVE_CFG.profile_bands
         df = open_delta(path, MODEL_SIZE)
-        fp = _delta_fingerprint(df, n_bands=ADAPTIVE_CFG.profile_bands)
+        fp = _delta_fingerprint(df, n_bands=n_bands)
         if not fp.get("finite") or fp["norm"] <= 0.0:
             return
         md = _delta_metadata(path) or {}
-        opt_steps = _delta_opt_steps(md) or int(pool.get("target_steps") or CROSS_CHECK["TARGET_LOCAL_STEPS"])
+        opt_steps, warmup_steps, target_lr = _adaptive_pool_schedule(pool, md)
         with _adaptive_ref_lock:
             if _ADAPTIVE_REF.record(norm=fp["norm"], opt_steps=opt_steps,
-                                    band_norms=fp["band_norms"], model_size=MODEL_SIZE):
+                                    band_norms=fp["band_norms"],
+                                    warmup_steps=warmup_steps, target_lr=target_lr,
+                                    model_size=MODEL_SIZE):
                 try:
                     _ADAPTIVE_REF.save(ADAPTIVE_REF_FILE)
                 except Exception as exc:
@@ -4882,7 +5006,8 @@ def _run_adaptive_solo_check(pool: dict) -> Optional[list]:
             except Exception: pass
         return None
     ck, path = items[0]
-    cfg = ADAPTIVE_CFG
+    _gcfg = globals().get("_get_adaptive_cfg")
+    cfg = _gcfg() if callable(_gcfg) else ADAPTIVE_CFG
 
     with _cross_check_lock:
         try:
@@ -4909,8 +5034,11 @@ def _run_adaptive_solo_check(pool: dict) -> Optional[list]:
             except Exception: pass
             return None
 
-        ref_vec, ref_start, mm_close = _adaptive_fleet_ref()
+        _al = globals().get("_apply_lock")
+        if _al is not None: _al.acquire()
+        mm_close = None
         try:
+            ref_vec, ref_start, mm_close = _adaptive_fleet_ref()
             if _delta_fingerprint is not None:
                 fp = _delta_fingerprint(df, n_bands=cfg.profile_bands,
                                         ref_vec=ref_vec, ref_start=ref_start, ref_sign=-1.0)
@@ -4921,9 +5049,10 @@ def _run_adaptive_solo_check(pool: dict) -> Optional[list]:
             if mm_close is not None:
                 try: mm_close._mmap.close()
                 except Exception: pass
+            if _al is not None: _al.release()
 
     md = _delta_metadata(path) or {}
-    opt_steps = _delta_opt_steps(md) or int(pool.get("target_steps") or CROSS_CHECK["TARGET_LOCAL_STEPS"])
+    opt_steps, warmup_steps, target_lr = _adaptive_pool_schedule(pool, md)
     with _adaptive_ref_lock:
         verdict = ADAPTIVE_POLICY.evaluate_solo_stats(
             norm=fp["norm"] if fp.get("finite") else 0.0,
@@ -4932,6 +5061,8 @@ def _run_adaptive_solo_check(pool: dict) -> Optional[list]:
             fleet_cos=fp.get("fleet_cos"),
             ref_stats=_ADAPTIVE_REF,
             cfg=cfg,
+            warmup_steps=warmup_steps,
+            target_lr=target_lr,
         )
 
     uid = _user_id_from_key(ck)
@@ -5801,6 +5932,9 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
     if client_key in pool.get("left", ()) or client_key in pool["clients"]: return False
     if now >= rescue["deadline"]: return False
     if pool.get("restored"):
+        if (((pool.get("pinned_hf") or {}).get("checkpointDiff") or {}).get("patchOnly")
+                and not client_hardware.get(client_key, {}).get("checkpoint_diff")):
+            return False
         if not pool.get("recovery_known") or not MATCHMAKING.get("RESCUE_ENABLED"): return False
         pin = pool.get("pinned_hf")
         if not pin or not HF_ENABLED or pin.get("repo") != HF_REPO_ID: return False
@@ -6757,16 +6891,19 @@ def _get_hf_config_step(revision: Optional[str]) -> Optional[int]:
             if gs is not None: return int(gs)
     except Exception as e: log.warning(f"Could not read HF training_state.json: {e}")
     return None
-def _refresh_hf_file_info(revision: Optional[str]) -> Dict[str, Dict]:
+def _refresh_hf_file_info(revision: Optional[str], diff=None) -> Dict[str, Dict]:
     info = {}
     if not revision: return info
     remote_sha = {}
+    wanted = set(HF_WEIGHT_FILES)
+    if diff:
+        wanted.update(checkpoint_diff.patch(role) for role in checkpoint_diff.ROLES)
     try:
         r = requests.get(f"https://huggingface.co/api/models/{HF_REPO_ID}/tree/{revision}",
                          params={"recursive": "true"}, timeout=30)
         if r.ok:
             for entry in r.json():
-                if entry.get("path") in HF_WEIGHT_FILES:
+                if entry.get("path") in wanted:
                     oid = (entry.get("lfs") or {}).get("oid") or entry.get("oid")
                     if oid and len(oid) == 64: remote_sha[entry["path"]] = oid.lower()
     except Exception as e:
@@ -6780,18 +6917,22 @@ def _refresh_hf_file_info(revision: Optional[str]) -> Dict[str, Dict]:
                     info[fn] = {"size": size, "etag": r.headers.get("etag"),
                                 "sha256": remote_sha.get(fn)}
         except Exception as e: log.warning(f"Could not HEAD HF file {fn}: {e}")
+    if diff:
+        return checkpoint_diff.verified_files(info, remote_sha, diff)
     return info
 _HF_REVISIONS: List[dict] = []   # newest-first ring of recent HF commits so in-flight pools never miss on lag < 0
 HF_REVISION_RING_MAX = 8
 
 
-def _set_hf_revision(revision: Optional[str], step: int) -> bool:
+def _set_hf_revision(revision: Optional[str], step: int, diff=None) -> bool:
     global current_hf_revision, hf_revision_global_step, hf_files_info
     if not revision: return False
-    info = _refresh_hf_file_info(revision)
+    info = _refresh_hf_file_info(revision, diff) if diff else _refresh_hf_file_info(revision)
     if len(info) < len(HF_WEIGHT_FILES):
         log.warning("HF file info incomplete; HF direct downloads disabled"); return False
     entry = {"revision": revision, "step": int(step), "files": dict(info)}
+    if diff:
+        entry["checkpointDiff"] = diff
     with hf_info_lock:
         hf_files_info = info
         _HF_REVISIONS[:] = [entry] + [r for r in _HF_REVISIONS if r.get("revision") != revision][:HF_REVISION_RING_MAX - 1]
@@ -6858,10 +6999,13 @@ def _hf_metadata_from_entry(entry: dict) -> Optional[dict]:
         fi = info.get(fn)
         if not fi or not fi.get("size"):
             return None
-        files[role] = {"path": fn, "url": _hf_resolve_url(rev, fn),
+        files[role] = {"path": fn,
                        "size": int(fi["size"]), "dtype": "bf16", "layout": "flat",
                        "tensorKey": "weights", "sha256": fi.get("sha256")}
+        if not (entry.get("checkpointDiff") or {}).get("patchOnly"):
+            files[role]["url"] = _hf_resolve_url(rev, fn)
     return {"source": "huggingface", "repo": HF_REPO_ID, "revision": rev,
+            **({"checkpointDiff": entry["checkpointDiff"]} if entry.get("checkpointDiff") else {}),
             "step": int(entry["step"]), "format": "bf16", "files": files}
 
 
@@ -6981,7 +7125,7 @@ def _save_flat_safetensors_from_f32_file(out_path, f32_path, n, dtype, piece=4_0
     _drop_page_cache(f32_path)
     return sz
 
-def upload_to_huggingface(retries: int = 3) -> bool:
+def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bool:
     global last_hf_upload_time
     if not HF_ENABLED: return False
     with hf_upload_lock:
@@ -7066,10 +7210,18 @@ def upload_to_huggingface(retries: int = 3) -> bool:
                 if _audit_jsonl.exists(): shutil.copy2(_audit_jsonl, temp_dir / "rounds.jsonl")
                 _nutrition = DATA_DIR / "nutrition.json"
                 if _nutrition.exists(): shutil.copy2(_nutrition, temp_dir / "nutrition.json")
-                commit = api.upload_folder(folder_path=str(temp_dir), repo_id=HF_REPO_ID, repo_type="model",
-                    commit_message=f"Update step {step_snap} round {round_snap}")
-                rev = _extract_commit_sha(commit) or _latest_hf_revision()
-                if rev and _set_hf_revision(rev, step_snap):
+                # Patch generation never holds _apply_lock. A retry or an archive always ships full weights.
+                diff = _HF_DIFF.prepare(temp_dir, step_snap, intermediate and not (_save_fp32 or _want_ema),
+                                        retry=attempt > 1)
+                message = f"Update step {step_snap} round {round_snap}"
+                if diff and diff["patchOnly"]:
+                    message = f"Checkpoint diff step {step_snap} from {diff['baseStep']}"
+                commit = checkpoint_diff.publish(api, CommitOperationAdd, HF_REPO_ID, temp_dir, message, diff)
+                rev = _extract_commit_sha(commit)
+                if not diff and not rev and _HF_DIFF.mode == "off":
+                    rev = _latest_hf_revision()
+                if rev and _set_hf_revision(rev, step_snap, diff):
+                    _HF_DIFF.remember(temp_dir, rev, step_snap, hf_files_info, diff)
                     last_hf_upload_time = time.time()
                     if _save_fp32: _HF_UPLOAD_TIMESTAMPS["fp32"] = last_hf_upload_time
                     if _want_ema: _HF_UPLOAD_TIMESTAMPS["ema"] = last_hf_upload_time
@@ -7144,10 +7296,20 @@ def update_and_save_status(push_hf: bool = True):
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
             "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
             "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
-        "matchmaking": mm_snapshot, "byzantineFlagCounts": dict(byzantine_flag_counts)}
+        "matchmaking": mm_snapshot,
+        "byzantineFlagCounts": _snapshot_byzantine_flag_counts() if "_snapshot_byzantine_flag_counts" in globals() else dict(byzantine_flag_counts)}
     try:
-        with open(BASE_DIR / "status.json", 'w', encoding='utf-8') as f: json.dump(status_data, f, indent=2)
-        with open(BASE_DIR / "leaderboard.json", 'w', encoding='utf-8') as f: json.dump(leaderboard_sorted, f, indent=2)
+        _wja = globals().get("_write_json_atomic")
+        if callable(_wja):
+            _wja(BASE_DIR / "status.json", status_data)
+            _wja(BASE_DIR / "leaderboard.json", leaderboard_sorted)
+        else:
+            for _name, _payload in (("status.json", status_data), ("leaderboard.json", leaderboard_sorted)):
+                _p = BASE_DIR / _name
+                _tmp = _p.with_suffix(".json.tmp")
+                with open(_tmp, 'w', encoding='utf-8') as f:
+                    json.dump(_payload, f, indent=2); f.flush(); os.fsync(f.fileno())
+                os.replace(_tmp, _p)
     except Exception as e: log.error(f"❌ Failed to save json files: {e}")
     PUB.export_static()
     if not (push_hf and HF_ENABLED): return
@@ -7316,10 +7478,25 @@ def handle_checkpoints():
         globals()["_LAST_SAVED_STEP"] = int(global_step)
         if globals().get("WSD"):
             _record_wsd_checkpoint()
-        with open(CHECKPOINT_DIR / f"model_step_{global_step}.json", 'w', encoding='utf-8') as f:
-            json.dump({"globalStep": global_step, "savedAt": datetime.now(timezone.utc).isoformat(),
-                       "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
-                       **(_wsd_metadata() if globals().get("WSD") else {})}, f, indent=2)
+        _ckpt_root = os.path.normpath(os.path.abspath(str(CHECKPOINT_DIR)))
+        _ckpt_prefix = _ckpt_root if _ckpt_root.endswith(os.sep) else _ckpt_root + os.sep
+        def _ckpt_file(name: str) -> Path:
+            full = os.path.normpath(os.path.join(_ckpt_root, name))
+            if not full.startswith(_ckpt_prefix):
+                raise ValueError("Invalid checkpoint path")
+            return Path(full)
+        _meta_path = _ckpt_file(f"model_step_{global_step}.json")
+        _meta_obj = {"globalStep": global_step, "savedAt": datetime.now(timezone.utc).isoformat(),
+                     "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
+                     **(_wsd_metadata() if globals().get("WSD") else {})}
+        _wja = globals().get("_write_json_atomic")
+        if callable(_wja):
+            _wja(_meta_path, _meta_obj)
+        else:
+            _tmp_meta = _ckpt_file(f"model_step_{global_step}.json.tmp")
+            with open(_tmp_meta, 'w', encoding='utf-8') as f:
+                json.dump(_meta_obj, f, indent=2); f.flush(); os.fsync(f.fileno())
+            os.replace(_tmp_meta, _meta_path)
         files = sorted([f for f in CHECKPOINT_DIR.iterdir() if f.name.startswith("model_step_") and f.suffix == ".bin"],
                        key=lambda f: int(f.stem.split("_")[2]))
         while len(files) > FL_CONFIG["MAX_CHECKPOINTS"]:
@@ -7457,6 +7634,8 @@ def _finish_with_loss_check(step_before: int) -> bool:
                         if callable(_rst_ema): _rst_ema()
                         _rst_dig = globals().get("_reset_round_base_digest")
                         if callable(_rst_dig): _rst_dig()
+                        _rst_aref = globals().get("_reset_adaptive_ref")
+                        if callable(_rst_aref): _rst_aref()
                 finally:
                     if _wl is not None: _wl.release()
                 if reloaded:
@@ -7632,8 +7811,13 @@ def _cleanup_tick():
         if now - hw_ls > 24 * 3600: del client_hardware[k]
     for k in list(client_last_submit.keys()):
         if now - client_last_submit[k] > 24 * 3600: del client_last_submit[k]
-    for sn in list(blacklisted_subnets.keys()):
-        if now > blacklisted_subnets[sn]: del blacklisted_subnets[sn]
+    _sbl = globals().get("_subnet_ban_lock")
+    if _sbl is not None: _sbl.acquire()
+    try:
+        for sn in list(blacklisted_subnets.keys()):
+            if now > blacklisted_subnets[sn]: del blacklisted_subnets[sn]
+    finally:
+        if _sbl is not None: _sbl.release()
     for k in list(banned_client_keys.keys()):
         if banned_client_keys[k] and banned_client_keys[k] < now: del banned_client_keys[k]
     for k, ban in list(banned_users.items()):
@@ -7673,6 +7857,13 @@ def _cleanup_tick():
     if isinstance(_ss, dict):
         for k in list(_ss.keys()):
             if k not in active_clients: _ss.pop(k, None)
+    _cpm = globals().get("client_pool_map")
+    for _decl_name in ("_SOLO_DECL", "_PARADIGM_DECL"):
+        _dm = globals().get(_decl_name)
+        if isinstance(_dm, dict):
+            for k in list(_dm.keys()):
+                if k not in active_clients and (not isinstance(_cpm, dict) or k not in _cpm):
+                    _dm.pop(k, None)
     _dl = globals().get("_DENSE_LIARS")
     if isinstance(_dl, dict):
         _dll = globals().get("_DENSE_LIARS_LOCK")
@@ -7729,12 +7920,12 @@ def _cleanup_tick():
         log.info(f"🧹 GC: cleaned {len(expired_tasks)} tasks + {len(stale_shards)} shards")
     gc.collect(); _trim_heap()
 
-def _bg_hf_upload_and_status():
+def _bg_hf_upload_and_status(intermediate=False):
     if not _mem_guard(2.0, "HF weights upload"):
         log.warning("⚠️ Skipping HF weights upload — memory pressure.")
         return
     try:
-        if upload_to_huggingface(retries=3): log.info("✅ HF weights synced (bg)")
+        if upload_to_huggingface(retries=3, intermediate=intermediate): log.info("✅ HF weights synced (bg)")
         else: log.warning("❌ HF sync failed (bg)")
     except Exception as e: log.error(f"❌ BG HF upload error: {e}")
     try: update_and_save_status(push_hf=True)
@@ -7943,7 +8134,7 @@ def round_watchdog():
             elif _should_periodic_hf_upload(time.time()):
                 globals()["_last_periodic_hf_attempt"] = time.time()
                 log.info(f"🤗 Triggering periodic HF bf16 sync (step={global_step}, hfStep={hf_revision_global_step}, lag={global_step - hf_revision_global_step})")
-                threading.Thread(target=_bg_hf_upload_and_status, daemon=True).start()
+                threading.Thread(target=_bg_hf_upload_and_status, args=(True,), daemon=True).start()
         except Exception as e:
             log.error(f"❌ round_watchdog error: {e}")
             import traceback; traceback.print_exc()
@@ -9338,21 +9529,39 @@ def _outer_grad_buffer():
             need_zero = True
             log.info(f"🔄 Outer momentum schedule changed ({prev_sig} → {cur_sig}); "
                      f"zeroing {OUTER_MOMENTUM_FILE.name} to drop stale velocity")
+    import os as _os, secrets as _secrets
     if need_zero:
+        tmp_om = OUTER_MOMENTUM_FILE.with_name(
+            f".{OUTER_MOMENTUM_FILE.name}.{_os.getpid()}.{_secrets.token_hex(4)}.tmp"
+        )
         try:
-            # truncate() leaves a sparse file: logical zeros, no 2.45 GB of writes
-            with open(OUTER_MOMENTUM_FILE, "wb") as f:
+            # Create a fresh sparse file and replace atomically so any concurrent
+            # read-only mmap on the old inode never receives SIGBUS from truncation.
+            with open(tmp_om, "wb") as f:
                 f.truncate(size_bytes)
+            _os.replace(tmp_om, OUTER_MOMENTUM_FILE)
         except Exception as e:
             log.warning(f"⚠️ Outer momentum disabled this round: cannot create "
                         f"{OUTER_MOMENTUM_FILE.name}: {e}")
             return None
+        finally:
+            if tmp_om.exists():
+                try: tmp_om.unlink()
+                except OSError: pass
         log.info(f"💾 Outer momentum buffer: {OUTER_MOMENTUM_FILE.name} "
                  f"({need:.2f} GiB on disk, zeroed)")
+    tmp_meta = meta_path.with_name(
+        f".{meta_path.name}.{_os.getpid()}.{_secrets.token_hex(4)}.tmp"
+    )
     try:
-        meta_path.write_text(json.dumps(cur_sig, sort_keys=True), encoding="utf-8")
+        tmp_meta.write_text(json.dumps(cur_sig, sort_keys=True), encoding="utf-8")
+        _os.replace(tmp_meta, meta_path)
     except Exception as e:
         log.warning(f"⚠️ Could not write {meta_path.name}: {e}")
+    finally:
+        if tmp_meta.exists():
+            try: tmp_meta.unlink()
+            except OSError: pass
     try:
         mm = np.memmap(OUTER_MOMENTUM_FILE, dtype=np.float32, mode="r+", shape=(MODEL_SIZE,))
         g = torch.from_numpy(mm)
@@ -10175,7 +10384,7 @@ async def _count_refusals(request: Request, call_next):
     response = await call_next(request)
     if response.status_code < 400 or not request.url.path.startswith("/fl/"):
         return response
-    try:
+    def _record_refusal():
         detail = _public_refusal_detail(_refusal_detail(response))
         key = f"{request.url.path}|{response.status_code}|{detail}"
         with _REFUSED_LOCK:
@@ -10191,6 +10400,12 @@ async def _count_refusals(request: Request, call_next):
                       detail=detail or "?", n=n, user=PUB.who(get_client_key(request)),
                       version=request.headers.get("X-Client-Version"),
                       codec=request.headers.get("X-Client-Delta-Codec"))
+    try:
+        _rit = globals().get("run_in_threadpool")
+        if _rit is not None:
+            await _rit(_record_refusal)
+        else:
+            _record_refusal()
     except Exception:
         pass
     return response
@@ -10200,7 +10415,11 @@ async def _stamp_country_middleware(request: Request, call_next):
     if request.url.path == "/health":
         return await call_next(request)
     response = await call_next(request)
-    stamp_client_country(request)
+    _rit = globals().get("run_in_threadpool")
+    if _rit is not None:
+        await _rit(stamp_client_country, request)
+    else:
+        stamp_client_country(request)
     return response
 
 @app.get("/api/geo")
@@ -10498,6 +10717,9 @@ def _reconcile_training_assignment(client_key: str, reported_kernel: str) -> boo
 
 @app.get("/fl/task")
 def get_task(request: Request, format: str = "bf16", skip_weights: bool = False):
+    supports_patches = skip_weights and request.headers.get("X-Client-Checkpoint-Diff") == "xor-zlib-v1"
+    if getattr(globals().get("_HF_DIFF"), "mode", None) == "periodic" and not supports_patches:
+        raise HTTPException(status_code=426, detail="This coordinator requires verified HF checkpoint diffs")
     if USE_SPK3 and request.headers.get("X-Client-SPK3") != spk3.TAG:
         raise HTTPException(status_code=426, detail="This coordinator requires Crowd v1.7 SPK3 support")
     if round_state.get("is_aggregating", False):
@@ -10547,6 +10769,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "engram": request.headers.get("X-Client-Engram", "1") != "0",
         "engram_codec": (request.headers.get("X-Client-Engram-Codec") or "bf16").strip().lower(),
         "compiled": _parse_bool_header(request.headers.get("X-Client-Compiled")),
+        "checkpoint_diff": supports_patches,
         "supports_target_lr": _parse_bool_header(request.headers.get("X-Client-Target-Lr")) is True,
         "supports_target_warmup": _parse_bool_header(request.headers.get("X-Client-Target-Warmup")) is True,
         "model_versions": sorted(_parse_client_model_versions(request.headers.get("X-Client-Model-Versions"))),
@@ -10646,6 +10869,9 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         pool_id = pool["pool_id"]
         pool_size = len(pool["clients"])
         pool_base_step = pool.get("base_step")
+        # A restored pool may pin a patch-only commit even after periodic mode is disabled.
+        if not supports_patches and ((pool.get("pinned_hf") or {}).get("checkpointDiff") or {}).get("patchOnly"):
+            raise HTTPException(status_code=426, detail="This task requires verified HF checkpoint diffs")
         _note_task_issued(client_key, pool)
         _issue_ticket(client_key, task_id)
         metadata = _build_task_payload(pool, client_key)
@@ -10689,15 +10915,68 @@ async def object_put(request: Request, key: str, exp: int, sha256: str, sig: str
         raise HTTPException(404, "Object store disabled")
     if not OBJECT_STORE.verify(key, exp, sha256, sig):
         raise HTTPException(403, {"reason": "bad_or_expired_grant"})
+    import threading as _threading
     tmp = WORK_TMP / f"obj_{uuid.uuid4().hex}.part"
     total = 0
+    file_lock = _threading.Lock()
+    state = {"fh": None, "closed": False}
+    buf = bytearray()
+    _flush_bytes = 1024 * 1024
+
+    def _open_tmp():
+        with file_lock:
+            if state["closed"]:
+                return
+            state["fh"] = open(tmp, "wb")
+
+    def _write_buf(data: bytes):
+        with file_lock:
+            fh = state["fh"]
+            if fh is None or state["closed"]:
+                return
+            fh.write(data)
+
+    def _close_only():
+        with file_lock:
+            state["closed"] = True
+            fh = state["fh"]
+            state["fh"] = None
+            if fh is not None:
+                fh.close()
+
+    def _close_and_unlink():
+        with file_lock:
+            state["closed"] = True
+            fh = state["fh"]
+            state["fh"] = None
+            if fh is not None:
+                try: fh.close()
+                except Exception: pass
+            try:
+                if tmp.exists(): tmp.unlink()
+            except OSError: pass
+
     try:
-        with open(tmp, "wb") as f:
+        await run_in_threadpool(_open_tmp)
+        try:
             async for chunk in request.stream():
+                if not chunk:
+                    continue
                 total += len(chunk)
                 if total > MAX_TOTAL_UPLOAD_BYTES:
                     raise HTTPException(413, "Object too large")
-                f.write(chunk)
+                buf.extend(chunk)
+                if len(buf) >= _flush_bytes:
+                    data = bytes(buf)
+                    buf.clear()
+                    await run_in_threadpool(_write_buf, data)
+            if buf:
+                data = bytes(buf)
+                buf.clear()
+                await run_in_threadpool(_write_buf, data)
+        except ClientDisconnect:
+            raise HTTPException(status_code=499, detail="Client disconnected during upload")
+        await run_in_threadpool(_close_only)
         if total == 0: raise HTTPException(400, "Empty object")
         result = await run_in_threadpool(OBJECT_STORE.commit_file, key, tmp, expected_sha256=sha256)
         return {"ok": True, **result}
@@ -10705,8 +10984,10 @@ async def object_put(request: Request, key: str, exp: int, sha256: str, sig: str
         raise HTTPException(400, {"reason": str(e)})
     finally:
         try:
-            if tmp.exists(): tmp.unlink()
-        except OSError: pass
+            await run_in_threadpool(_close_and_unlink)
+        except BaseException:
+            _close_and_unlink()
+            raise
 
 @app.post("/fl/submit")
 async def submit_delta(request: Request):
@@ -10732,27 +11013,82 @@ async def submit_delta(request: Request):
     if not _take_direct_upload_slot(sender):
         raise HTTPException(status_code=429, detail="Too many direct uploads at once; use /fl/submit/init",
                             headers={"Retry-After": "30"})
-    temp_compressed = None
+    import threading as _threading
+    _io_lane = globals().get("_run_bulk") or _run_upload
+    file_lock = _threading.Lock()
+    state = {"path": None, "fh": None, "closed": False}
+    buf = bytearray()
+    _flush_bytes = 1024 * 1024
+
+    def _open_temp():
+        with file_lock:
+            if state["closed"]:
+                return None
+            tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".bin.gz")
+            state["path"] = tmp_file.name
+            state["fh"] = tmp_file
+            return tmp_file.name
+
+    def _write_buf(data: bytes):
+        with file_lock:
+            fh = state["fh"]
+            if fh is None or state["closed"]:
+                return
+            fh.write(data)
+
+    def _close_only():
+        with file_lock:
+            state["closed"] = True
+            fh = state["fh"]
+            state["fh"] = None
+            if fh is not None:
+                fh.close()
+
+    def _close_and_unlink():
+        with file_lock:
+            state["closed"] = True
+            fh = state["fh"]
+            state["fh"] = None
+            if fh is not None:
+                try: fh.close()
+                except Exception: pass
+            path = state["path"]
+            state["path"] = None
+            if path and os.path.exists(path):
+                try: os.unlink(path)
+                except Exception: pass
+
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".bin.gz") as tmp_file:
-            temp_compressed = tmp_file.name
+        temp_compressed = await _io_lane(_open_temp)
         size = 0
         try:
-            with open(temp_compressed, 'wb') as f:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > MAX_DIRECT_BODY_BYTES:
-                        raise HTTPException(status_code=413, detail="Too large; use /fl/submit/init")
-                    f.write(chunk)
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > MAX_DIRECT_BODY_BYTES:
+                    raise HTTPException(status_code=413, detail="Too large; use /fl/submit/init")
+                buf.extend(chunk)
+                if len(buf) >= _flush_bytes:
+                    data = bytes(buf)
+                    buf.clear()
+                    await _io_lane(_write_buf, data)
+            if buf:
+                data = bytes(buf)
+                buf.clear()
+                await _io_lane(_write_buf, data)
         except ClientDisconnect:
             raise HTTPException(status_code=499, detail="Client disconnected during upload")
+        await _io_lane(_close_only)
         if size == 0: raise HTTPException(status_code=400, detail="Empty upload")
         return await _run_upload(_guarded_process, temp_compressed, client_ip, client_key, request, None)
     finally:
         _give_direct_upload_slot(sender)
-        if temp_compressed and os.path.exists(temp_compressed):
-            try: os.unlink(temp_compressed)
-            except Exception: pass
+        try:
+            await _io_lane(_close_and_unlink)
+        except BaseException:
+            _close_and_unlink()
+            raise
 
 @app.post("/fl/submit/init")
 async def submit_init(request: Request):
@@ -10873,14 +11209,21 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
     _reason = _banned_reason(request)
     if _reason: raise HTTPException(status_code=403, detail=_reason)
     if not _valid_upload_id(uploadId): raise HTTPException(400, "Invalid uploadId")
-    with uploads_lock:
-        up = _active_uploads.get(uploadId)
-        if not up: raise HTTPException(404, "Unknown uploadId")
-        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
-        if index < 0 or index >= up["chunks"]: raise HTTPException(400, "Chunk out of range")
-        _assert_upload_owner(up, request)
-        up_dir = up["dir"]; up["last_activity"] = time.time()
-        chunk_limit = up["chunk_size"]
+    _offload = globals().get("run_in_threadpool")
+    async def _io(fn, *args):
+        if _offload is not None:
+            return await _offload(fn, *args)
+        return fn(*args)
+    def _begin_chunk():
+        with uploads_lock:
+            up = _active_uploads.get(uploadId)
+            if not up: raise HTTPException(404, "Unknown uploadId")
+            if up.get("status") != "open": raise HTTPException(409, "Upload not open")
+            if index < 0 or index >= up["chunks"]: raise HTTPException(400, "Chunk out of range")
+            _assert_upload_owner(up, request)
+            up["last_activity"] = time.time()
+            return up["dir"], up["chunk_size"]
+    up_dir, chunk_limit = await _io(_begin_chunk)
     up_root = os.path.normpath(str(up_dir))
     up_prefix = up_root if up_root.endswith(os.sep) else up_root + os.sep
     def _chunk_path(name: str) -> Path:
@@ -10888,50 +11231,105 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
         if not full.startswith(up_prefix):
             raise HTTPException(400, "Invalid chunk path")
         return Path(full)
+    import threading as _threading
     part_tmp = _chunk_path(f"part_{index:06d}.{uuid.uuid4().hex}.tmp")
     part_final = _chunk_path(f"part_{index:06d}.bin")
     h = hashlib.sha256(); size = 0
+    file_lock = _threading.Lock()
+    state = {"fh": None, "closed": False}
+    buf = bytearray()
+    _flush_bytes = 1024 * 1024
+
+    def _open_part():
+        with file_lock:
+            if state["closed"]:
+                return
+            state["fh"] = open(part_tmp, 'wb')
+
+    def _write_and_hash(data: bytes):
+        with file_lock:
+            fh = state["fh"]
+            if fh is None or state["closed"]:
+                return
+            fh.write(data)
+            h.update(data)
+
+    def _close_only():
+        with file_lock:
+            state["closed"] = True
+            fh = state["fh"]
+            state["fh"] = None
+            if fh is not None:
+                fh.close()
+
+    def _close_and_unlink():
+        with file_lock:
+            state["closed"] = True
+            fh = state["fh"]
+            state["fh"] = None
+            if fh is not None:
+                try: fh.close()
+                except Exception: pass
+            try:
+                if part_tmp.exists(): part_tmp.unlink()
+            except Exception: pass
+
     try:
         try:
-            f = open(part_tmp, 'wb')
+            await _io(_open_part)
         except FileNotFoundError:
             raise HTTPException(404, "Unknown uploadId")
-        with f:
-            try:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > chunk_limit: raise HTTPException(413, "Chunk larger than declared chunkSize")
-                    f.write(chunk); h.update(chunk)
-            except ClientDisconnect:
-                raise HTTPException(status_code=499, detail="Client disconnected during chunk upload")
+        try:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > chunk_limit: raise HTTPException(413, "Chunk larger than declared chunkSize")
+                buf.extend(chunk)
+                if len(buf) >= _flush_bytes:
+                    data = bytes(buf)
+                    buf.clear()
+                    await _io(_write_and_hash, data)
+            if buf:
+                data = bytes(buf)
+                buf.clear()
+                await _io(_write_and_hash, data)
+        except ClientDisconnect:
+            raise HTTPException(status_code=499, detail="Client disconnected during chunk upload")
+        await _io(_close_only)
         if size == 0: raise HTTPException(400, "Empty chunk")
         expected_sha = request.headers.get("X-Chunk-Sha256")
         if expected_sha and expected_sha.lower() != h.hexdigest():
             raise HTTPException(400, "Checksum mismatch")
-        with uploads_lock:
-            up = _active_uploads.get(uploadId)
-            if not up: raise HTTPException(404, "Unknown uploadId")
-            if up.get("status") != "open": raise HTTPException(409, "Upload not open")
-            old = up["chunk_sizes"].get(index, 0)
-            if up["bytes_received"] - old + size > up["total_bytes"]:
-                raise HTTPException(413, "Upload larger than declared totalBytes")
-            try:
-                os.replace(part_tmp, part_final)
-            except FileNotFoundError:
-                raise HTTPException(404, "Unknown uploadId")
-            up["chunk_sizes"][index] = size
-            up["bytes_received"] = up["bytes_received"] - old + size
-            up["received"].add(index); up["last_activity"] = time.time()
-            received_chunks = len(up["received"]); total_chunks = up["chunks"]
-        if ORCH is not None:
-            try: ORCH.submission.mark_chunk(uploadId, index, size=size)
-            except Exception as e: log.warning(f"⚠️ chunk persist failed: {e}")
+        def _commit_chunk():
+            with uploads_lock:
+                up = _active_uploads.get(uploadId)
+                if not up: raise HTTPException(404, "Unknown uploadId")
+                if up.get("status") != "open": raise HTTPException(409, "Upload not open")
+                old = up["chunk_sizes"].get(index, 0)
+                if up["bytes_received"] - old + size > up["total_bytes"]:
+                    raise HTTPException(413, "Upload larger than declared totalBytes")
+                try:
+                    os.replace(part_tmp, part_final)
+                except FileNotFoundError:
+                    raise HTTPException(404, "Unknown uploadId")
+                up["chunk_sizes"][index] = size
+                up["bytes_received"] = up["bytes_received"] - old + size
+                up["received"].add(index); up["last_activity"] = time.time()
+                received_chunks = len(up["received"]); total_chunks = up["chunks"]
+            if ORCH is not None:
+                try: ORCH.submission.mark_chunk(uploadId, index, size=size)
+                except Exception as e: log.warning(f"⚠️ chunk persist failed: {e}")
+            return received_chunks, total_chunks
+        received_chunks, total_chunks = await _io(_commit_chunk)
         return {"ok": True, "index": index, "size": size,
                 "receivedChunks": received_chunks, "totalChunks": total_chunks}
     finally:
         try:
-            if part_tmp.exists(): part_tmp.unlink()
-        except Exception: pass
+            await _io(_close_and_unlink)
+        except BaseException:
+            _close_and_unlink()
+            raise
 
 # Async finalize registry: uploadId -> {"done": bool, "result": dict|None,
 #   "error_status": int, "error_detail": object, "finished_at": float,
@@ -11474,7 +11872,7 @@ def auth_me(request: Request):
     return {"uuid": user["uuid"], "username": user["username"], "email": user.get("email"),
             "stats": user["stats"], "trustScore": compute_trust_score(user["stats"]),
             "adaptiveReplication": ADAPTIVE_POLICY.user_adaptive_summary(
-                user["stats"], ADAPTIVE_CFG,
+                user["stats"], _get_adaptive_cfg(),
                 verified_submissions=_verified_orch_submissions(user["uuid"]),
             ),
             "globalRank": compute_global_rank(user["uuid"])}
@@ -11632,12 +12030,12 @@ def chunk_state(request: Request = None, secret: str = ""):
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
             "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
             "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
-        "adaptiveReplication": {**ADAPTIVE_CFG.describe(), "refPools": _ADAPTIVE_REF.count},
+        "adaptiveReplication": {**_get_adaptive_cfg().describe(), "refPools": _get_adaptive_ref_count()},
         "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
             "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
             "fp32SoloDissolveS": MATCHMAKING["FP32_SOLO_DISSOLVE_S"],
             "activePools": pool_snapshot, "readyPoolCount": ready_count},
-        "byzantineFlagCounts": dict(byzantine_flag_counts),
+        "byzantineFlagCounts": _snapshot_byzantine_flag_counts(),
         "clientHardware": {k: v for k, v in client_hardware.items()
                            if k in current_data_shard.get("assignedClients", [])}}
 
@@ -11740,6 +12138,8 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
                     _reset_weight_ema()
                 if "_reset_round_base_digest" in globals():
                     _reset_round_base_digest()
+                _rst_aref = globals().get("_reset_adaptive_ref")
+                if callable(_rst_aref): _rst_aref()
                 loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
             finally:
                 if _wl is not None: _wl.release()
@@ -11795,6 +12195,8 @@ def admin_promote_ema(request: Request = None, secret: str = "", push: int = 1):
                 _EMA["pending_dt"] = 0.0
                 if "_reset_round_base_digest" in globals():
                     _reset_round_base_digest()
+                _rst_aref = globals().get("_reset_adaptive_ref")
+                if callable(_rst_aref): _rst_aref()
                 gc.collect(); _trim_heap()
             finally:
                 if _wl is not None: _wl.release()
@@ -11882,7 +12284,8 @@ def admin_clear_byzantine(request: Request = None, secret: str = "", client_key:
         with users_lock:
             for u in users_db["users"].values(): u["stats"]["byzantine_flags"] = 0
             save_users_db()
-        byzantine_flag_counts.clear()
+        with _subnet_ban_lock:
+            byzantine_flag_counts.clear()
         try: update_and_save_status(push_hf=False)
         except Exception as e: log.error(f"status refresh after clear: {e}")
         return {"status": "all_cleared"}
@@ -12269,7 +12672,7 @@ def admin_get_adaptive_replication(request: Request = None, secret: str = ""):
         cfg = ADAPTIVE_CFG
         overrides = dict(_ADAPTIVE_OVERRIDES)
     return {
-        "adaptiveReplication": {**cfg.describe(), "refPools": _ADAPTIVE_REF.count},
+        "adaptiveReplication": {**cfg.describe(), "refPools": _get_adaptive_ref_count()},
         "overrides": overrides,
         "envDefaults": ADAPTIVE_POLICY.config_from_env().describe(),
     }
@@ -12305,7 +12708,7 @@ def admin_set_adaptive_replication(
                   enabled=cfg.enabled, min_streak=cfg.min_streak, solo_weight=cfg.solo_weight)
         log.warning(f"🎲 Admin reset adaptive replication to env defaults: "
                     f"enabled={cfg.enabled}, min_rate={cfg.min_rate:.2%}, min_streak={cfg.min_streak}")
-        return {"status": "reset", "adaptiveReplication": {**cfg.describe(), "refPools": _ADAPTIVE_REF.count},
+        return {"status": "reset", "adaptiveReplication": {**cfg.describe(), "refPools": _get_adaptive_ref_count()},
                 "overrides": overrides}
     try:
         patch = ADAPTIVE_POLICY.validate_override_fields(
@@ -12327,7 +12730,7 @@ def admin_set_adaptive_replication(
               enabled=cfg.enabled, min_streak=cfg.min_streak, solo_weight=cfg.solo_weight)
     log.warning(f"🎲 Admin updated adaptive replication: enabled={cfg.enabled}, "
                 f"min_rate={cfg.min_rate:.2%}, min_streak={cfg.min_streak}, solo_weight={cfg.solo_weight}")
-    return {"status": "ok", "adaptiveReplication": {**cfg.describe(), "refPools": _ADAPTIVE_REF.count},
+    return {"status": "ok", "adaptiveReplication": {**cfg.describe(), "refPools": _get_adaptive_ref_count()},
             "overrides": overrides}
 
 @app.post("/api/admin/ban_user")
@@ -12407,7 +12810,7 @@ def admin_ban_ip(request: Request = None, secret: str = "", ip: str = "", reason
 @app.post("/api/admin/clear_subnet_bans")
 def admin_clear_subnet_bans(request: Request = None, secret: str = "", subnet: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
-    with pool_lock:
+    with _subnet_ban_lock:
         if subnet:
             n = 1 if blacklisted_subnets.pop(subnet, None) else 0
             byzantine_flag_counts.pop(subnet, None)
@@ -12424,10 +12827,12 @@ def admin_clear_subnet_bans(request: Request = None, secret: str = "", subnet: s
 def admin_list_bans(request: Request = None, secret: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     now = time.time()
+    with _subnet_ban_lock:
+        subnets_snap = list(blacklisted_subnets.items())
     return {"users": [{"user_id": uid, **b} for uid, b in banned_users.items() if not b.get("until") or b["until"] > now],
         "client_keys": [{"client_key": k, "expires_in_s": int(v - now) if v else None}
                         for k, v in banned_client_keys.items() if not v or v > now],
-        "subnets": [{"subnet": k, "expires_in_s": int(v - now)} for k, v in blacklisted_subnets.items() if v > now],
+        "subnets": [{"subnet": k, "expires_in_s": int(v - now)} for k, v in subnets_snap if v > now],
         "force_end_at": round_state.get("force_end_at"), "current_round": round_state["current_round"],
         "is_aggregating": round_state.get("is_aggregating", False)}
 
@@ -12503,7 +12908,7 @@ def get_stats(request: Request):
             "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
             "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"],
             "banThreshold": CROSS_CHECK["BAN_THRESHOLD"]},
-        "matchmaking": mm, "byzantineFlagCounts": dict(byzantine_flag_counts),
+        "matchmaking": mm, "byzantineFlagCounts": _snapshot_byzantine_flag_counts(),
         "poolLag": _pool_lag_summary(),
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
             "uploadIntervalHours": HF_UPLOAD_INTERVAL_HOURS,
@@ -12536,17 +12941,25 @@ def list_proposals(limit: int = 100):
 @app.post("/api/proposals")
 async def create_proposal(request: Request):
     if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
-    user = get_current_user(request)
-    if not user: raise HTTPException(401, "Invalid or expired token")
-    if not _rate_limit_auth(get_client_ip(request), _proposal_create_attempts, 5, 3600):
-        raise HTTPException(429, "Too many proposals; try again later")
+    _offload = globals().get("run_in_threadpool")
+    async def _io(fn, *args):
+        if _offload is not None:
+            return await _offload(fn, *args)
+        return fn(*args)
+    def _auth_and_limit():
+        user = get_current_user(request)
+        if not user: raise HTTPException(401, "Invalid or expired token")
+        if not _rate_limit_auth(get_client_ip(request), _proposal_create_attempts, 5, 3600):
+            raise HTTPException(429, "Too many proposals; try again later")
+        return user["uuid"]
+    user_uuid = await _io(_auth_and_limit)
     body = await _read_json_object(request, 32768)
     title = body.get("title")
     text = body.get("body", "")
     if not isinstance(title, str) or not isinstance(text, str):
         raise HTTPException(400, {"reason": "title and body must be strings"})
     try:
-        return ORCH.proposals.create(title, text, user["uuid"])
+        return await _io(ORCH.proposals.create, title, text, user_uuid)
     except ValueError as exc:
         raise HTTPException(400, {"reason": str(exc)})
 
@@ -12659,7 +13072,7 @@ def get_model_info():
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
             "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
             "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
-        "adaptiveReplication": {**ADAPTIVE_CFG.describe(), "refPools": _ADAPTIVE_REF.count},
+        "adaptiveReplication": {**_get_adaptive_cfg().describe(), "refPools": _get_adaptive_ref_count()},
         "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
             "formingTimeoutS": MATCHMAKING["FORMING_TIMEOUT_S"],
             "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
@@ -12823,6 +13236,8 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
                 if callable(_rst_ema): _rst_ema()
                 if "_reset_round_base_digest" in globals():
                     _reset_round_base_digest()
+                _rst_aref = globals().get("_reset_adaptive_ref")
+                if callable(_rst_aref): _rst_aref()
                 _lrs = globals().get("loss_ratchet_state")
                 if isinstance(_lrs, dict):
                     _lrs.update({"lastAcceptedLoss": None, "lastAcceptedStep": None})
@@ -12940,12 +13355,14 @@ async def startup():
              f"overflow={MATCHMAKING['POOL_OVERFLOW_MAX']} (duos only) "
              f"ticket_ttl={MATCHMAKING['POOL_TIMEOUT_S']}s "
              f"complete_by={MATCHMAKING['POOL_COMPLETE_S']}s")
-    _acfg = globals().get("ADAPTIVE_CFG")
-    _aref = globals().get("_ADAPTIVE_REF")
+    _gcfg = globals().get("_get_adaptive_cfg")
+    _acfg = _gcfg() if callable(_gcfg) else globals().get("ADAPTIVE_CFG")
+    _grefc = globals().get("_get_adaptive_ref_count")
+    _aref_count = _grefc() if callable(_grefc) else getattr(globals().get("_ADAPTIVE_REF"), "count", 0)
     if _acfg is not None and isinstance(getattr(_acfg, "min_rate", None), (int, float)):
         log.info(f"🎲 Adaptive replication: {'ON' if _acfg.enabled else 'OFF'} "
                  f"(min_streak={_acfg.min_streak}, min_rate={_acfg.min_rate:.0%}, "
-                 f"ref_pools={getattr(_aref, 'count', 0)}/{_acfg.min_ref_pools})")
+                 f"ref_pools={_aref_count}/{_acfg.min_ref_pools})")
     log.info(f"   → bf16 solo dissolve={MATCHMAKING['BF16_SOLO_DISSOLVE_S']}s, "
              f"fp32 solo dissolve={MATCHMAKING['FP32_SOLO_DISSOLVE_S']}s")
     log.info(f"🎯 Priority: FP32 pools > BF16 pools; FP32 accepts any, BF16 bf16-only")

@@ -15,12 +15,34 @@ import torch
 from crowdgpt_server import server  # noqa: E402
 
 
+def _compact_model_cfg(base: dict) -> dict:
+    """Scaled-down copy of the active model config for fast init-buffer allocation tests."""
+    cfg = dict(base)
+    cfg.update({
+        "vocabSize": 512,
+        "dim": 128,
+        "nHeads": 4,
+        "nKvHeads": 2,
+        "headDim": 32,
+        "mlpHidden": 256,
+        "nLayers": 6,
+        "numEntryLayers": 1,
+        "numCoreLayers": 4,
+        "numExitLayers": 1,
+        "numLoops": 2,
+        "effectiveLayers": 10,
+        "engramDim": 64,
+        "engramBuckets": 64,
+    })
+    return cfg
+
+
 class FlatNormTest(unittest.TestCase):
     def test_matches_float64_reference(self):
         torch.manual_seed(0)
-        t = (torch.randn(30_000_000) * 0.02).float()
+        t = (torch.randn(2_000_000) * 0.02).float()
         want = float(t.double().norm())
-        got = server.flat_norm(t, chunk=1_000_000)
+        got = server.flat_norm(t, chunk=100_000)
         self.assertAlmostEqual(got / want, 1.0, places=9)
 
     def test_empty_buffer_is_zero(self):
@@ -31,7 +53,7 @@ class InitGateTest(unittest.TestCase):
     """The gate the server applies at startup, on the buffer the server builds."""
 
     def test_gate_passes_for_both_init_modes(self):
-        cfg = server.MODEL_CONFIG
+        cfg = _compact_model_cfg(server.MODEL_CONFIG)
         for mode in ("ln_identity", "flat"):
             with self.subTest(mode=mode):
                 w = server.build_init_weights(cfg, mode=mode)
@@ -41,9 +63,22 @@ class InitGateTest(unittest.TestCase):
                                      f"G0 gate: ‖W‖={got:.2f} vs expected ≈{want:.2f} ({mode})")
                 del w
                 gc.collect()
+        # Production config formula sanity without allocating 661M floats.
+        prod_cfg = server.MODEL_CONFIG
+        self.assertGreater(
+            server.expected_init_norm(prod_cfg, mode="ln_identity"),
+            server.expected_init_norm(prod_cfg, mode="flat"),
+        )
 
     def test_ln_identity_sets_layer_norm_slices_only(self):
-        cfg = server.MODEL_CONFIG
+        # Verify production layout metadata (zero allocation).
+        prod_cfg = server.MODEL_CONFIG
+        prod_slices = server.flat_ln_slices(prod_cfg)
+        self.assertEqual(prod_slices[0][1], prod_cfg["dim"])
+        self.assertGreater(len(prod_slices), 2 * prod_cfg["nLayers"])
+
+        # Verify actual tensor initialisation on compact config of the same architecture.
+        cfg = _compact_model_cfg(prod_cfg)
         w = server.build_init_weights(cfg, mode="ln_identity")
         slices = server.flat_ln_slices(cfg)
         self.assertEqual(slices[0][1], cfg["dim"])

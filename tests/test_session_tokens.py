@@ -34,7 +34,9 @@ class SessionTokens(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
         for p in (mock.patch.object(server, "users_db", self.db),
                   mock.patch.object(server, "USERS_DB_FILE", Path(tmp.name) / "users.json"),
-                  mock.patch.object(server, "save_users_db", lambda: None)):
+                  mock.patch.object(server, "save_users_db", lambda: None),
+                  mock.patch.object(server, "PBKDF2_ITERATIONS", 1),
+                  mock.patch.object(server, "LEGACY_PBKDF2_ITERATIONS", 1)):
             p.start(); self.addCleanup(p.stop)
         reg = server._register_user({"username": "tester_one", "email": "t1@example.com", "password": "correct horse"})
         self.uid, self.first = reg["uuid"], reg["token"]
