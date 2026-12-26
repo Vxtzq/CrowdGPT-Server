@@ -4681,6 +4681,47 @@ _ADAPTIVE_REF = ADAPTIVE_POLICY.PairedRefStats.load(
 )
 
 
+def _get_adaptive_cfg():
+    _lock = globals().get("_adaptive_cfg_lock")
+    if _lock is not None:
+        with _lock:
+            return globals().get("ADAPTIVE_CFG")
+    return globals().get("ADAPTIVE_CFG")
+
+
+def _get_adaptive_ref_count() -> int:
+    _ref = globals().get("_ADAPTIVE_REF")
+    if _ref is None:
+        return 0
+    _lock = globals().get("_adaptive_ref_lock")
+    if _lock is not None:
+        with _lock:
+            return int(getattr(_ref, "count", 0))
+    return int(getattr(_ref, "count", 0))
+
+
+def _reset_adaptive_ref() -> None:
+    _ref = globals().get("_ADAPTIVE_REF")
+    _lock = globals().get("_adaptive_ref_lock")
+    _afile = globals().get("ADAPTIVE_REF_FILE")
+
+    def _do_reset():
+        if _ref is not None:
+            _ref.reset(MODEL_SIZE)
+        if _afile is not None:
+            try:
+                if Path(_afile).exists():
+                    Path(_afile).unlink()
+            except OSError:
+                pass
+
+    if _lock is not None:
+        with _lock:
+            _do_reset()
+    else:
+        _do_reset()
+
+
 def _verified_orch_submissions(uid: str) -> int:
     _orch = globals().get("ORCH")
     if _orch is None or not uid:
@@ -4693,7 +4734,8 @@ def _verified_orch_submissions(uid: str) -> int:
 
 def _adaptive_decide_for_client(client_key: str) -> tuple[str, dict]:
     """Decide ``"pair"`` or ``"solo"`` for ``client_key``. Never hold pool_lock."""
-    cfg = globals().get("ADAPTIVE_CFG")
+    _gcfg = globals().get("_get_adaptive_cfg")
+    cfg = _gcfg() if callable(_gcfg) else globals().get("ADAPTIVE_CFG")
     if cfg is None or not cfg.enabled:
         return "pair", {"streak": 0, "pairingRate": 1.0, "reason": "disabled", "changed": False}
     uid = _user_id_from_key(client_key)
@@ -4811,9 +4853,11 @@ def _adaptive_fleet_ref():
         return g, ref_start, None
     size_bytes = MODEL_SIZE * 4
     try:
-        if OUTER_MOMENTUM_FILE.exists() and OUTER_MOMENTUM_FILE.stat().st_size == size_bytes:
-            mm = np.memmap(OUTER_MOMENTUM_FILE, dtype=np.float32, mode="r", shape=(MODEL_SIZE,))
-            return mm, ref_start, mm
+        import os as _os
+        with open(OUTER_MOMENTUM_FILE, "rb") as f:
+            if _os.fstat(f.fileno()).st_size == size_bytes:
+                mm = np.memmap(f, dtype=np.float32, mode="r", shape=(MODEL_SIZE,))
+                return mm, ref_start, mm
     except Exception:
         pass
     return None, 0, None
@@ -4825,8 +4869,11 @@ def _adaptive_record_paired_reference(pool: dict, kept_paths: list[str]) -> None
         return
     path = kept_paths[0]
     try:
+        _gcfg = globals().get("_get_adaptive_cfg")
+        cfg = _gcfg() if callable(_gcfg) else globals().get("ADAPTIVE_CFG")
+        n_bands = cfg.profile_bands if cfg is not None else ADAPTIVE_CFG.profile_bands
         df = open_delta(path, MODEL_SIZE)
-        fp = _delta_fingerprint(df, n_bands=ADAPTIVE_CFG.profile_bands)
+        fp = _delta_fingerprint(df, n_bands=n_bands)
         if not fp.get("finite") or fp["norm"] <= 0.0:
             return
         md = _delta_metadata(path) or {}
@@ -4853,7 +4900,8 @@ def _run_adaptive_solo_check(pool: dict) -> Optional[list]:
             except Exception: pass
         return None
     ck, path = items[0]
-    cfg = ADAPTIVE_CFG
+    _gcfg = globals().get("_get_adaptive_cfg")
+    cfg = _gcfg() if callable(_gcfg) else ADAPTIVE_CFG
 
     with _cross_check_lock:
         try:
@@ -4880,8 +4928,11 @@ def _run_adaptive_solo_check(pool: dict) -> Optional[list]:
             except Exception: pass
             return None
 
-        ref_vec, ref_start, mm_close = _adaptive_fleet_ref()
+        _al = globals().get("_apply_lock")
+        if _al is not None: _al.acquire()
+        mm_close = None
         try:
+            ref_vec, ref_start, mm_close = _adaptive_fleet_ref()
             if _delta_fingerprint is not None:
                 fp = _delta_fingerprint(df, n_bands=cfg.profile_bands,
                                         ref_vec=ref_vec, ref_start=ref_start, ref_sign=-1.0)
@@ -4892,6 +4943,7 @@ def _run_adaptive_solo_check(pool: dict) -> Optional[list]:
             if mm_close is not None:
                 try: mm_close._mmap.close()
                 except Exception: pass
+            if _al is not None: _al.release()
 
     md = _delta_metadata(path) or {}
     opt_steps = _delta_opt_steps(md) or int(pool.get("target_steps") or CROSS_CHECK["TARGET_LOCAL_STEPS"])
@@ -7422,6 +7474,8 @@ def _finish_with_loss_check(step_before: int) -> bool:
                         if callable(_rst_ema): _rst_ema()
                         _rst_dig = globals().get("_reset_round_base_digest")
                         if callable(_rst_dig): _rst_dig()
+                        _rst_aref = globals().get("_reset_adaptive_ref")
+                        if callable(_rst_aref): _rst_aref()
                 finally:
                     if _wl is not None: _wl.release()
                 if reloaded:
@@ -9303,21 +9357,39 @@ def _outer_grad_buffer():
             need_zero = True
             log.info(f"🔄 Outer momentum schedule changed ({prev_sig} → {cur_sig}); "
                      f"zeroing {OUTER_MOMENTUM_FILE.name} to drop stale velocity")
+    import os as _os, secrets as _secrets
     if need_zero:
+        tmp_om = OUTER_MOMENTUM_FILE.with_name(
+            f".{OUTER_MOMENTUM_FILE.name}.{_os.getpid()}.{_secrets.token_hex(4)}.tmp"
+        )
         try:
-            # truncate() leaves a sparse file: logical zeros, no 2.45 GB of writes
-            with open(OUTER_MOMENTUM_FILE, "wb") as f:
+            # Create a fresh sparse file and replace atomically so any concurrent
+            # read-only mmap on the old inode never receives SIGBUS from truncation.
+            with open(tmp_om, "wb") as f:
                 f.truncate(size_bytes)
+            _os.replace(tmp_om, OUTER_MOMENTUM_FILE)
         except Exception as e:
             log.warning(f"⚠️ Outer momentum disabled this round: cannot create "
                         f"{OUTER_MOMENTUM_FILE.name}: {e}")
             return None
+        finally:
+            if tmp_om.exists():
+                try: tmp_om.unlink()
+                except OSError: pass
         log.info(f"💾 Outer momentum buffer: {OUTER_MOMENTUM_FILE.name} "
                  f"({need:.2f} GiB on disk, zeroed)")
+    tmp_meta = meta_path.with_name(
+        f".{meta_path.name}.{_os.getpid()}.{_secrets.token_hex(4)}.tmp"
+    )
     try:
-        meta_path.write_text(json.dumps(cur_sig, sort_keys=True), encoding="utf-8")
+        tmp_meta.write_text(json.dumps(cur_sig, sort_keys=True), encoding="utf-8")
+        _os.replace(tmp_meta, meta_path)
     except Exception as e:
         log.warning(f"⚠️ Could not write {meta_path.name}: {e}")
+    finally:
+        if tmp_meta.exists():
+            try: tmp_meta.unlink()
+            except OSError: pass
     try:
         mm = np.memmap(OUTER_MOMENTUM_FILE, dtype=np.float32, mode="r+", shape=(MODEL_SIZE,))
         g = torch.from_numpy(mm)
@@ -11439,7 +11511,7 @@ def auth_me(request: Request):
     return {"uuid": user["uuid"], "username": user["username"], "email": user.get("email"),
             "stats": user["stats"], "trustScore": compute_trust_score(user["stats"]),
             "adaptiveReplication": ADAPTIVE_POLICY.user_adaptive_summary(
-                user["stats"], ADAPTIVE_CFG,
+                user["stats"], _get_adaptive_cfg(),
                 verified_submissions=_verified_orch_submissions(user["uuid"]),
             ),
             "globalRank": compute_global_rank(user["uuid"])}
@@ -11597,7 +11669,7 @@ def chunk_state(request: Request = None, secret: str = ""):
             "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
             "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
             "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
-        "adaptiveReplication": {**ADAPTIVE_CFG.describe(), "refPools": _ADAPTIVE_REF.count},
+        "adaptiveReplication": {**_get_adaptive_cfg().describe(), "refPools": _get_adaptive_ref_count()},
         "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
             "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
             "fp32SoloDissolveS": MATCHMAKING["FP32_SOLO_DISSOLVE_S"],
@@ -11705,6 +11777,8 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
                     _reset_weight_ema()
                 if "_reset_round_base_digest" in globals():
                     _reset_round_base_digest()
+                _rst_aref = globals().get("_reset_adaptive_ref")
+                if callable(_rst_aref): _rst_aref()
                 loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
             finally:
                 if _wl is not None: _wl.release()
@@ -11760,6 +11834,8 @@ def admin_promote_ema(request: Request = None, secret: str = "", push: int = 1):
                 _EMA["pending_dt"] = 0.0
                 if "_reset_round_base_digest" in globals():
                     _reset_round_base_digest()
+                _rst_aref = globals().get("_reset_adaptive_ref")
+                if callable(_rst_aref): _rst_aref()
                 gc.collect(); _trim_heap()
             finally:
                 if _wl is not None: _wl.release()
@@ -12234,7 +12310,7 @@ def admin_get_adaptive_replication(request: Request = None, secret: str = ""):
         cfg = ADAPTIVE_CFG
         overrides = dict(_ADAPTIVE_OVERRIDES)
     return {
-        "adaptiveReplication": {**cfg.describe(), "refPools": _ADAPTIVE_REF.count},
+        "adaptiveReplication": {**cfg.describe(), "refPools": _get_adaptive_ref_count()},
         "overrides": overrides,
         "envDefaults": ADAPTIVE_POLICY.config_from_env().describe(),
     }
@@ -12270,7 +12346,7 @@ def admin_set_adaptive_replication(
                   enabled=cfg.enabled, min_streak=cfg.min_streak, solo_weight=cfg.solo_weight)
         log.warning(f"🎲 Admin reset adaptive replication to env defaults: "
                     f"enabled={cfg.enabled}, min_rate={cfg.min_rate:.2%}, min_streak={cfg.min_streak}")
-        return {"status": "reset", "adaptiveReplication": {**cfg.describe(), "refPools": _ADAPTIVE_REF.count},
+        return {"status": "reset", "adaptiveReplication": {**cfg.describe(), "refPools": _get_adaptive_ref_count()},
                 "overrides": overrides}
     try:
         patch = ADAPTIVE_POLICY.validate_override_fields(
@@ -12292,7 +12368,7 @@ def admin_set_adaptive_replication(
               enabled=cfg.enabled, min_streak=cfg.min_streak, solo_weight=cfg.solo_weight)
     log.warning(f"🎲 Admin updated adaptive replication: enabled={cfg.enabled}, "
                 f"min_rate={cfg.min_rate:.2%}, min_streak={cfg.min_streak}, solo_weight={cfg.solo_weight}")
-    return {"status": "ok", "adaptiveReplication": {**cfg.describe(), "refPools": _ADAPTIVE_REF.count},
+    return {"status": "ok", "adaptiveReplication": {**cfg.describe(), "refPools": _get_adaptive_ref_count()},
             "overrides": overrides}
 
 @app.post("/api/admin/ban_user")
@@ -12624,7 +12700,7 @@ def get_model_info():
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
             "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"], "targetLr": CROSS_CHECK["TARGET_LR"],
             "targetWarmupSteps": CROSS_CHECK["TARGET_WARMUP_STEPS"]},
-        "adaptiveReplication": {**ADAPTIVE_CFG.describe(), "refPools": _ADAPTIVE_REF.count},
+        "adaptiveReplication": {**_get_adaptive_cfg().describe(), "refPools": _get_adaptive_ref_count()},
         "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
             "formingTimeoutS": MATCHMAKING["FORMING_TIMEOUT_S"],
             "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
@@ -12788,6 +12864,8 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
                 if callable(_rst_ema): _rst_ema()
                 if "_reset_round_base_digest" in globals():
                     _reset_round_base_digest()
+                _rst_aref = globals().get("_reset_adaptive_ref")
+                if callable(_rst_aref): _rst_aref()
                 _lrs = globals().get("loss_ratchet_state")
                 if isinstance(_lrs, dict):
                     _lrs.update({"lastAcceptedLoss": None, "lastAcceptedStep": None})
@@ -12905,12 +12983,14 @@ async def startup():
              f"overflow={MATCHMAKING['POOL_OVERFLOW_MAX']} (duos only) "
              f"ticket_ttl={MATCHMAKING['POOL_TIMEOUT_S']}s "
              f"complete_by={MATCHMAKING['POOL_COMPLETE_S']}s")
-    _acfg = globals().get("ADAPTIVE_CFG")
-    _aref = globals().get("_ADAPTIVE_REF")
+    _gcfg = globals().get("_get_adaptive_cfg")
+    _acfg = _gcfg() if callable(_gcfg) else globals().get("ADAPTIVE_CFG")
+    _grefc = globals().get("_get_adaptive_ref_count")
+    _aref_count = _grefc() if callable(_grefc) else getattr(globals().get("_ADAPTIVE_REF"), "count", 0)
     if _acfg is not None and isinstance(getattr(_acfg, "min_rate", None), (int, float)):
         log.info(f"🎲 Adaptive replication: {'ON' if _acfg.enabled else 'OFF'} "
                  f"(min_streak={_acfg.min_streak}, min_rate={_acfg.min_rate:.0%}, "
-                 f"ref_pools={getattr(_aref, 'count', 0)}/{_acfg.min_ref_pools})")
+                 f"ref_pools={_aref_count}/{_acfg.min_ref_pools})")
     log.info(f"   → bf16 solo dissolve={MATCHMAKING['BF16_SOLO_DISSOLVE_S']}s, "
              f"fp32 solo dissolve={MATCHMAKING['FP32_SOLO_DISSOLVE_S']}s")
     log.info(f"🎯 Priority: FP32 pools > BF16 pools; FP32 accepts any, BF16 bf16-only")
