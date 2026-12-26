@@ -430,6 +430,8 @@ class _Spk1BandReader:
         if len(idx_raw) < count * 4:
             raise ValueError("short SPK1 index block")
         self.idx_u32 = np.frombuffer(idx_raw, dtype="<u4").copy()
+        if count > 0 and int(self.idx_u32.max()) >= self.total:
+            raise ValueError(f"SPK1 index {int(self.idx_u32.max())} out of range [0, {self.total})")
         self.is_sorted = (count <= 1) or bool(np.all(self.idx_u32[1:] >= self.idx_u32[:-1]))
         self._unsorted_vals = None
         if not self.is_sorted and count > 0:
@@ -618,6 +620,22 @@ def sparse_dot(i, vi, j, vj):
     return float((vi[ok][hit].double() * vj[pp[hit]].double()).sum().item())
 
 
+def _fill_bad_peer_distances(dist, bad, sq):
+    """Apply the canonical zero-vector contract for bad/corrupt peers across all paths."""
+    n = len(bad)
+    for i in range(n):
+        if bad[i]:
+            sq[i] = 0.0
+    for i in range(n):
+        if bad[i]:
+            for j in range(n):
+                if i == j:
+                    dist[i, j] = 0.0
+                else:
+                    val = 0.0 if bad[j] else float(sq[j].item())
+                    dist[i, j] = dist[j, i] = val
+
+
 def _sparse_pairwise_sq_l2(dfs, max_ram_bytes=None):
     """Exact pairwise squared L2 for SPK1 deltas, without ever building a dense vector.
 
@@ -661,6 +679,7 @@ def _sparse_pairwise_sq_l2(dfs, max_ram_bytes=None):
                                                            vecs[j][0], vecs[j][1]))
                 d = max(0.0, d)      # rounding, not physics
                 dist[i, j] = dist[j, i] = d
+        _fill_bad_peer_distances(dist, bad, sq)
         return dist, bad, sq
     finally:
         vecs.clear()
@@ -700,9 +719,7 @@ def _banded_pairwise_sq_l2(dfs, counts):
         for reader in readers:
             if reader is not None: reader.close()
     dist += dist.T.clone()
-    for i in range(n):
-        if bad[i]:
-            sq[i] = 0.0; dist[i, :] = 0.0; dist[:, i] = 0.0
+    _fill_bad_peer_distances(dist, bad, sq)
     return dist, bad, sq
 
 
@@ -794,17 +811,7 @@ def streaming_pairwise_sq_l2(dfs, max_ram_bytes=None):
                     pass
     # Match legacy semantics: any bad/corrupt peer is treated as a zero vector
     # (sq[i] == 0 and dist[i, j] == sq[j] for every healthy peer j).
-    for i in range(n):
-        if bad[i]:
-            sq[i] = 0.0
-    for i in range(n):
-        if bad[i]:
-            for j in range(n):
-                if i == j:
-                    dist[i, j] = 0.0
-                else:
-                    val = 0.0 if bad[j] else float(sq[j].item())
-                    dist[i, j] = dist[j, i] = val
+    _fill_bad_peer_distances(dist, bad, sq)
     return dist, bad, sq
 
 def stream_add_base_delta(weights, df, scale):

@@ -36,3 +36,45 @@ def test_put_verifies_hash_and_rejects_traversal(tmp_path):
     with pytest.raises(ValueError):
         s.grant_put("../escape.bin", sha)
     assert s.path_for("deltas/r1/a.bin").read_bytes() == payload
+
+
+def test_safe_key_rejects_backslashes_null_and_dot_segments(tmp_path):
+    s = store(tmp_path)
+    sha = "a" * 64
+    for bad in (
+        "deltas\\..\\escape.bin",
+        "deltas/a\x00.bin",
+        "deltas/./a.bin",
+        "deltas//a.bin",
+        "C:escape.bin",
+    ):
+        with pytest.raises(ValueError):
+            s.path_for(bad)
+        assert s.verify(bad, int(time.time()) + 60, sha, "sig") is False
+
+
+def test_commit_file_falls_back_on_exdev_cross_device_link(tmp_path):
+    import errno
+    import hashlib
+    from unittest import mock
+
+    s = store(tmp_path)
+    src = tmp_path / "incoming.part"
+    payload = b"cross-mount-delta-payload"
+    src.write_bytes(payload)
+    sha = hashlib.sha256(payload).hexdigest()
+
+    real_replace = __import__("os").replace
+
+    def fake_replace(a, b):
+        if Path(a) == src:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_replace(a, b)
+
+    with mock.patch("crowdgpt_server.orchestrator.objects.os.replace", side_effect=fake_replace):
+        info = s.commit_file("deltas/r2/moved.bin", src, expected_sha256=sha)
+
+    assert info["size"] == len(payload)
+    assert info["sha256"] == sha
+    assert s.path_for("deltas/r2/moved.bin").read_bytes() == payload
+    assert not src.exists()
