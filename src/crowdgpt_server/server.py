@@ -2422,6 +2422,12 @@ N2_MIN_COS = _env_float("CROWDGPT_N2_MIN_COS", 0.5)
 # Power-solo pools are not cross-checked, so they keep the client's native precision in every mode.
 POOL_BF16 = (os.getenv("CROWDGPT_POOL_BF16", "arch") or "arch").strip().lower()
 if POOL_BF16 not in ("off", "arch", "strict", "on"): POOL_BF16 = "arch"
+# Allow post-fix WebGPU browsers (X-Client-Train-Recipe: desktop-v2, with FP32 control
+# tensors + deterministic BF16 stochastic rounding) to fall back into non-WebGPU fp32 pools
+# after FALLBACK_WAIT_S. Disabled by default until live cohort cross-check parity between
+# desktop-v2 WebGPU and desktop FP32 peers is verified; legacy pre-fix "desktop" tabs are
+# never allowed to cross-pair with desktop FP32 pools.
+WEBGPU_DESKTOP_FALLBACK = os.getenv("CROWDGPT_WEBGPU_DESKTOP_FALLBACK", "0").strip().lower() in ("1", "true", "yes", "on")
 if CROSS_CHECK["MAX_OVERFLOW"] < 0: CROSS_CHECK["MAX_OVERFLOW"] = 0
 if CROSS_CHECK["MAX_OVERFLOW"] > 2: CROSS_CHECK["MAX_OVERFLOW"] = 2
 if CROSS_CHECK["TARGET_BATCH_SIZE"] < 0: CROSS_CHECK["TARGET_BATCH_SIZE"] = 0
@@ -4205,10 +4211,10 @@ def _hw_signature(client_key: str) -> tuple:
     engine = str(hw.get("engine") or "").split("/", 1)[0]
     if engine:
         sig = sig + (None,) * (10 - len(sig)) + (engine,)
-    # A browser that trains Crowd-v1.7 with the desktop client's recipe (X-Client-Train-Recipe:
-    # desktop) carries it at index 11. Browser builds without it keep the signature they had.
-    if backend == "WEBGPU" and hw.get("train_recipe") == "desktop" and globals().get("MODEL_VERSION") == "v1.7":
-        sig = sig + (None,) * (11 - len(sig)) + ("desktop",)
+    # A browser that declares a Crowd-v1.7 training recipe ("desktop-v2" or legacy "desktop")
+    # carries it at index 11 so pre-fix tabs, fixed tabs, and older builds never mix in one pool.
+    if backend == "WEBGPU" and hw.get("train_recipe") in ("desktop", "desktop-v2") and globals().get("MODEL_VERSION") == "v1.7":
+        sig = sig + (None,) * (11 - len(sig)) + (hw.get("train_recipe"),)
     return sig
 
 def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: bool = False) -> bool:
@@ -4233,19 +4239,27 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: boo
 
     Arch is intentionally ignored (cross-arch tolerated at 5× threshold)."""
     if len(client_sig) < 4 or len(pool_sig) < 4: return False
-    # Every client trains with the desktop recipe except a browser that did not say so (index 11),
-    # and an older browser build never pools with one on the desktop recipe.
-    def _recipe(sig):
-        if sig[0] != "WEBGPU": return "desktop"
+    # Browser builds declare their v1.7 training recipe at index 11 ("desktop-v2" for fixed
+    # FP32-control + stochastic-rounding tabs, "desktop" for legacy pre-fix BF16-RNE tabs, or
+    # None for older builds). Different browser recipes never mix with each other.
+    def _webgpu_recipe(sig):
         return sig[11] if len(sig) > 11 and sig[11] else None
-    if _recipe(client_sig) != _recipe(pool_sig): return False
-    if client_sig[0] != pool_sig[0]:
-        # Backend exact, except that a browser on the desktop recipe may pair with an fp32 pool
-        # of another backend once the fallback wait is over. Browsers are too few to find each
-        # other, and with the same rows, accumulation, warmup and clipping in fp32 its delta
-        # matches a desktop member's. A bf16 pool is never pulled down to fp32 for it.
-        if not (allow_fallback and "WEBGPU" in (client_sig[0], pool_sig[0])
-                and str(client_sig[2]).lower() == "fp32" and str(pool_sig[2]).lower() == "fp32"):
+    if client_sig[0] == "WEBGPU" and pool_sig[0] == "WEBGPU":
+        if _webgpu_recipe(client_sig) != _webgpu_recipe(pool_sig):
+            return False
+    elif client_sig[0] != pool_sig[0]:
+        # Backend exact, except that a post-fix browser on "desktop-v2" may pair with an fp32
+        # pool of another backend once the fallback wait is over AND
+        # CROWDGPT_WEBGPU_DESKTOP_FALLBACK=1 is explicitly enabled. Legacy pre-fix "desktop"
+        # tabs never cross-pair with desktop FP32 pools, and a bf16 pool is never pulled down
+        # to fp32 for a browser.
+        web_sig = client_sig if client_sig[0] == "WEBGPU" else (pool_sig if pool_sig[0] == "WEBGPU" else None)
+        if not (web_sig is not None
+                and allow_fallback
+                and bool(globals().get("WEBGPU_DESKTOP_FALLBACK", False))
+                and _webgpu_recipe(web_sig) == "desktop-v2"
+                and str(client_sig[2]).lower() == "fp32"
+                and str(pool_sig[2]).lower() == "fp32"):
             return False
     # Pools saved before the Engram flag have 7-entry signatures; treat them as Engram pools.
     c_engram = client_sig[7] if len(client_sig) > 7 else True
@@ -10731,9 +10745,14 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "deltanet_kernel": ((request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower()
                             if (request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower() in ("fla", "torch")
                             else ""),
-        # The browser trainer sends "desktop" when it trains with the desktop client's recipe.
-        "train_recipe": ("desktop" if (request.headers.get("X-Client-Train-Recipe") or "").strip().lower() == "desktop"
-                         else ""),
+        # Browser training recipe:
+        #   "desktop-v2" = CrowdGPT-Web with FP32 control tensors + deterministic BF16 stochastic rounding
+        #   "desktop"    = legacy pre-fix CrowdGPT-Web (packed BF16 RNE AdamW; isolated from desktop FP32 & desktop-v2)
+        "train_recipe": (
+            (request.headers.get("X-Client-Train-Recipe") or "").strip().lower()
+            if (request.headers.get("X-Client-Train-Recipe") or "").strip().lower() in ("desktop", "desktop-v2")
+            else ""
+        ),
         "last_seen": time.time(),
     }
     hw = client_hardware[client_key]
