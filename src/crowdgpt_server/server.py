@@ -10140,7 +10140,7 @@ async def _count_refusals(request: Request, call_next):
     response = await call_next(request)
     if response.status_code < 400 or not request.url.path.startswith("/fl/"):
         return response
-    try:
+    def _record_refusal():
         detail = _public_refusal_detail(_refusal_detail(response))
         key = f"{request.url.path}|{response.status_code}|{detail}"
         with _REFUSED_LOCK:
@@ -10156,6 +10156,12 @@ async def _count_refusals(request: Request, call_next):
                       detail=detail or "?", n=n, user=PUB.who(get_client_key(request)),
                       version=request.headers.get("X-Client-Version"),
                       codec=request.headers.get("X-Client-Delta-Codec"))
+    try:
+        _rit = globals().get("run_in_threadpool")
+        if _rit is not None:
+            await _rit(_record_refusal)
+        else:
+            _record_refusal()
     except Exception:
         pass
     return response
@@ -10165,7 +10171,11 @@ async def _stamp_country_middleware(request: Request, call_next):
     if request.url.path == "/health":
         return await call_next(request)
     response = await call_next(request)
-    stamp_client_country(request)
+    _rit = globals().get("run_in_threadpool")
+    if _rit is not None:
+        await _rit(stamp_client_country, request)
+    else:
+        stamp_client_country(request)
     return response
 
 @app.get("/api/geo")
@@ -10654,15 +10664,68 @@ async def object_put(request: Request, key: str, exp: int, sha256: str, sig: str
         raise HTTPException(404, "Object store disabled")
     if not OBJECT_STORE.verify(key, exp, sha256, sig):
         raise HTTPException(403, {"reason": "bad_or_expired_grant"})
+    import threading as _threading
     tmp = WORK_TMP / f"obj_{uuid.uuid4().hex}.part"
     total = 0
+    file_lock = _threading.Lock()
+    state = {"fh": None, "closed": False}
+    buf = bytearray()
+    _flush_bytes = 1024 * 1024
+
+    def _open_tmp():
+        with file_lock:
+            if state["closed"]:
+                return
+            state["fh"] = open(tmp, "wb")
+
+    def _write_buf(data: bytes):
+        with file_lock:
+            fh = state["fh"]
+            if fh is None or state["closed"]:
+                return
+            fh.write(data)
+
+    def _close_only():
+        with file_lock:
+            state["closed"] = True
+            fh = state["fh"]
+            state["fh"] = None
+            if fh is not None:
+                fh.close()
+
+    def _close_and_unlink():
+        with file_lock:
+            state["closed"] = True
+            fh = state["fh"]
+            state["fh"] = None
+            if fh is not None:
+                try: fh.close()
+                except Exception: pass
+            try:
+                if tmp.exists(): tmp.unlink()
+            except OSError: pass
+
     try:
-        with open(tmp, "wb") as f:
+        await run_in_threadpool(_open_tmp)
+        try:
             async for chunk in request.stream():
+                if not chunk:
+                    continue
                 total += len(chunk)
                 if total > MAX_TOTAL_UPLOAD_BYTES:
                     raise HTTPException(413, "Object too large")
-                f.write(chunk)
+                buf.extend(chunk)
+                if len(buf) >= _flush_bytes:
+                    data = bytes(buf)
+                    buf.clear()
+                    await run_in_threadpool(_write_buf, data)
+            if buf:
+                data = bytes(buf)
+                buf.clear()
+                await run_in_threadpool(_write_buf, data)
+        except ClientDisconnect:
+            raise HTTPException(status_code=499, detail="Client disconnected during upload")
+        await run_in_threadpool(_close_only)
         if total == 0: raise HTTPException(400, "Empty object")
         result = await run_in_threadpool(OBJECT_STORE.commit_file, key, tmp, expected_sha256=sha256)
         return {"ok": True, **result}
@@ -10670,8 +10733,10 @@ async def object_put(request: Request, key: str, exp: int, sha256: str, sig: str
         raise HTTPException(400, {"reason": str(e)})
     finally:
         try:
-            if tmp.exists(): tmp.unlink()
-        except OSError: pass
+            await run_in_threadpool(_close_and_unlink)
+        except BaseException:
+            _close_and_unlink()
+            raise
 
 @app.post("/fl/submit")
 async def submit_delta(request: Request):
@@ -10697,27 +10762,82 @@ async def submit_delta(request: Request):
     if not _take_direct_upload_slot(sender):
         raise HTTPException(status_code=429, detail="Too many direct uploads at once; use /fl/submit/init",
                             headers={"Retry-After": "30"})
-    temp_compressed = None
+    import threading as _threading
+    _io_lane = globals().get("_run_bulk") or _run_upload
+    file_lock = _threading.Lock()
+    state = {"path": None, "fh": None, "closed": False}
+    buf = bytearray()
+    _flush_bytes = 1024 * 1024
+
+    def _open_temp():
+        with file_lock:
+            if state["closed"]:
+                return None
+            tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".bin.gz")
+            state["path"] = tmp_file.name
+            state["fh"] = tmp_file
+            return tmp_file.name
+
+    def _write_buf(data: bytes):
+        with file_lock:
+            fh = state["fh"]
+            if fh is None or state["closed"]:
+                return
+            fh.write(data)
+
+    def _close_only():
+        with file_lock:
+            state["closed"] = True
+            fh = state["fh"]
+            state["fh"] = None
+            if fh is not None:
+                fh.close()
+
+    def _close_and_unlink():
+        with file_lock:
+            state["closed"] = True
+            fh = state["fh"]
+            state["fh"] = None
+            if fh is not None:
+                try: fh.close()
+                except Exception: pass
+            path = state["path"]
+            state["path"] = None
+            if path and os.path.exists(path):
+                try: os.unlink(path)
+                except Exception: pass
+
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".bin.gz") as tmp_file:
-            temp_compressed = tmp_file.name
+        temp_compressed = await _io_lane(_open_temp)
         size = 0
         try:
-            with open(temp_compressed, 'wb') as f:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > MAX_DIRECT_BODY_BYTES:
-                        raise HTTPException(status_code=413, detail="Too large; use /fl/submit/init")
-                    f.write(chunk)
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > MAX_DIRECT_BODY_BYTES:
+                    raise HTTPException(status_code=413, detail="Too large; use /fl/submit/init")
+                buf.extend(chunk)
+                if len(buf) >= _flush_bytes:
+                    data = bytes(buf)
+                    buf.clear()
+                    await _io_lane(_write_buf, data)
+            if buf:
+                data = bytes(buf)
+                buf.clear()
+                await _io_lane(_write_buf, data)
         except ClientDisconnect:
             raise HTTPException(status_code=499, detail="Client disconnected during upload")
+        await _io_lane(_close_only)
         if size == 0: raise HTTPException(status_code=400, detail="Empty upload")
         return await _run_upload(_guarded_process, temp_compressed, client_ip, client_key, request, None)
     finally:
         _give_direct_upload_slot(sender)
-        if temp_compressed and os.path.exists(temp_compressed):
-            try: os.unlink(temp_compressed)
-            except Exception: pass
+        try:
+            await _io_lane(_close_and_unlink)
+        except BaseException:
+            _close_and_unlink()
+            raise
 
 @app.post("/fl/submit/init")
 async def submit_init(request: Request):
@@ -10838,14 +10958,21 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
     _reason = _banned_reason(request)
     if _reason: raise HTTPException(status_code=403, detail=_reason)
     if not _valid_upload_id(uploadId): raise HTTPException(400, "Invalid uploadId")
-    with uploads_lock:
-        up = _active_uploads.get(uploadId)
-        if not up: raise HTTPException(404, "Unknown uploadId")
-        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
-        if index < 0 or index >= up["chunks"]: raise HTTPException(400, "Chunk out of range")
-        _assert_upload_owner(up, request)
-        up_dir = up["dir"]; up["last_activity"] = time.time()
-        chunk_limit = up["chunk_size"]
+    _offload = globals().get("run_in_threadpool")
+    async def _io(fn, *args):
+        if _offload is not None:
+            return await _offload(fn, *args)
+        return fn(*args)
+    def _begin_chunk():
+        with uploads_lock:
+            up = _active_uploads.get(uploadId)
+            if not up: raise HTTPException(404, "Unknown uploadId")
+            if up.get("status") != "open": raise HTTPException(409, "Upload not open")
+            if index < 0 or index >= up["chunks"]: raise HTTPException(400, "Chunk out of range")
+            _assert_upload_owner(up, request)
+            up["last_activity"] = time.time()
+            return up["dir"], up["chunk_size"]
+    up_dir, chunk_limit = await _io(_begin_chunk)
     up_root = os.path.normpath(str(up_dir))
     up_prefix = up_root if up_root.endswith(os.sep) else up_root + os.sep
     def _chunk_path(name: str) -> Path:
@@ -10853,50 +10980,105 @@ async def submit_chunk(request: Request, uploadId: str, index: int):
         if not full.startswith(up_prefix):
             raise HTTPException(400, "Invalid chunk path")
         return Path(full)
+    import threading as _threading
     part_tmp = _chunk_path(f"part_{index:06d}.{uuid.uuid4().hex}.tmp")
     part_final = _chunk_path(f"part_{index:06d}.bin")
     h = hashlib.sha256(); size = 0
+    file_lock = _threading.Lock()
+    state = {"fh": None, "closed": False}
+    buf = bytearray()
+    _flush_bytes = 1024 * 1024
+
+    def _open_part():
+        with file_lock:
+            if state["closed"]:
+                return
+            state["fh"] = open(part_tmp, 'wb')
+
+    def _write_and_hash(data: bytes):
+        with file_lock:
+            fh = state["fh"]
+            if fh is None or state["closed"]:
+                return
+            fh.write(data)
+            h.update(data)
+
+    def _close_only():
+        with file_lock:
+            state["closed"] = True
+            fh = state["fh"]
+            state["fh"] = None
+            if fh is not None:
+                fh.close()
+
+    def _close_and_unlink():
+        with file_lock:
+            state["closed"] = True
+            fh = state["fh"]
+            state["fh"] = None
+            if fh is not None:
+                try: fh.close()
+                except Exception: pass
+            try:
+                if part_tmp.exists(): part_tmp.unlink()
+            except Exception: pass
+
     try:
         try:
-            f = open(part_tmp, 'wb')
+            await _io(_open_part)
         except FileNotFoundError:
             raise HTTPException(404, "Unknown uploadId")
-        with f:
-            try:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > chunk_limit: raise HTTPException(413, "Chunk larger than declared chunkSize")
-                    f.write(chunk); h.update(chunk)
-            except ClientDisconnect:
-                raise HTTPException(status_code=499, detail="Client disconnected during chunk upload")
+        try:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > chunk_limit: raise HTTPException(413, "Chunk larger than declared chunkSize")
+                buf.extend(chunk)
+                if len(buf) >= _flush_bytes:
+                    data = bytes(buf)
+                    buf.clear()
+                    await _io(_write_and_hash, data)
+            if buf:
+                data = bytes(buf)
+                buf.clear()
+                await _io(_write_and_hash, data)
+        except ClientDisconnect:
+            raise HTTPException(status_code=499, detail="Client disconnected during chunk upload")
+        await _io(_close_only)
         if size == 0: raise HTTPException(400, "Empty chunk")
         expected_sha = request.headers.get("X-Chunk-Sha256")
         if expected_sha and expected_sha.lower() != h.hexdigest():
             raise HTTPException(400, "Checksum mismatch")
-        with uploads_lock:
-            up = _active_uploads.get(uploadId)
-            if not up: raise HTTPException(404, "Unknown uploadId")
-            if up.get("status") != "open": raise HTTPException(409, "Upload not open")
-            old = up["chunk_sizes"].get(index, 0)
-            if up["bytes_received"] - old + size > up["total_bytes"]:
-                raise HTTPException(413, "Upload larger than declared totalBytes")
-            try:
-                os.replace(part_tmp, part_final)
-            except FileNotFoundError:
-                raise HTTPException(404, "Unknown uploadId")
-            up["chunk_sizes"][index] = size
-            up["bytes_received"] = up["bytes_received"] - old + size
-            up["received"].add(index); up["last_activity"] = time.time()
-            received_chunks = len(up["received"]); total_chunks = up["chunks"]
-        if ORCH is not None:
-            try: ORCH.submission.mark_chunk(uploadId, index, size=size)
-            except Exception as e: log.warning(f"⚠️ chunk persist failed: {e}")
+        def _commit_chunk():
+            with uploads_lock:
+                up = _active_uploads.get(uploadId)
+                if not up: raise HTTPException(404, "Unknown uploadId")
+                if up.get("status") != "open": raise HTTPException(409, "Upload not open")
+                old = up["chunk_sizes"].get(index, 0)
+                if up["bytes_received"] - old + size > up["total_bytes"]:
+                    raise HTTPException(413, "Upload larger than declared totalBytes")
+                try:
+                    os.replace(part_tmp, part_final)
+                except FileNotFoundError:
+                    raise HTTPException(404, "Unknown uploadId")
+                up["chunk_sizes"][index] = size
+                up["bytes_received"] = up["bytes_received"] - old + size
+                up["received"].add(index); up["last_activity"] = time.time()
+                received_chunks = len(up["received"]); total_chunks = up["chunks"]
+            if ORCH is not None:
+                try: ORCH.submission.mark_chunk(uploadId, index, size=size)
+                except Exception as e: log.warning(f"⚠️ chunk persist failed: {e}")
+            return received_chunks, total_chunks
+        received_chunks, total_chunks = await _io(_commit_chunk)
         return {"ok": True, "index": index, "size": size,
                 "receivedChunks": received_chunks, "totalChunks": total_chunks}
     finally:
         try:
-            if part_tmp.exists(): part_tmp.unlink()
-        except Exception: pass
+            await _io(_close_and_unlink)
+        except BaseException:
+            _close_and_unlink()
+            raise
 
 # Async finalize registry: uploadId -> {"done": bool, "result": dict|None,
 #   "error_status": int, "error_detail": object, "finished_at": float,
@@ -12501,17 +12683,25 @@ def list_proposals(limit: int = 100):
 @app.post("/api/proposals")
 async def create_proposal(request: Request):
     if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
-    user = get_current_user(request)
-    if not user: raise HTTPException(401, "Invalid or expired token")
-    if not _rate_limit_auth(get_client_ip(request), _proposal_create_attempts, 5, 3600):
-        raise HTTPException(429, "Too many proposals; try again later")
+    _offload = globals().get("run_in_threadpool")
+    async def _io(fn, *args):
+        if _offload is not None:
+            return await _offload(fn, *args)
+        return fn(*args)
+    def _auth_and_limit():
+        user = get_current_user(request)
+        if not user: raise HTTPException(401, "Invalid or expired token")
+        if not _rate_limit_auth(get_client_ip(request), _proposal_create_attempts, 5, 3600):
+            raise HTTPException(429, "Too many proposals; try again later")
+        return user["uuid"]
+    user_uuid = await _io(_auth_and_limit)
     body = await _read_json_object(request, 32768)
     title = body.get("title")
     text = body.get("body", "")
     if not isinstance(title, str) or not isinstance(text, str):
         raise HTTPException(400, {"reason": "title and body must be strings"})
     try:
-        return ORCH.proposals.create(title, text, user["uuid"])
+        return await _io(ORCH.proposals.create, title, text, user_uuid)
     except ValueError as exc:
         raise HTTPException(400, {"reason": str(exc)})
 
