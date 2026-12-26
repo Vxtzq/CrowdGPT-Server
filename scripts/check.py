@@ -22,7 +22,7 @@ SHELLCHECK_ABSENT = not _SHELL_SCRIPTS
 # argv is either a single command list, or a list of command lists (run in order).
 CHECKS = [
     {"name": "py_compile", "tier": "fast", "tool": None, "required": True,
-     "argv": [sys.executable, "-m", "py_compile", "src/crowdgpt_server/server.py"], "hint": "run with the project interpreter (python3.11 in CI)"},
+     "argv": [sys.executable, "-m", "py_compile"], "hint": "run with the project interpreter (python3.11 in CI)"},
     {"name": "yaml_parse", "tier": "fast", "tool": None, "required": False,
      "argv": [sys.executable, "-c", "import yaml"], "hint": "pip install pyyaml"},
     {"name": "secret_literals", "tier": "fast", "tool": None, "required": True,
@@ -48,9 +48,9 @@ CHECKS += [
     {"name": "trivy_fs", "tier": "full", "tool": "trivy", "required": False,
      "argv": ["trivy", "fs", "--severity", "HIGH,CRITICAL", "--exit-code", "1", "."],
      "hint": "see https://aquasecurity.github.io/trivy/ — CI is authoritative for this check"},
-    {"name": "unittest", "tier": "opt-in", "tool": None, "required": False,
-     "argv": [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
-     "hint": "server suite excluded by default (red baseline); pass --tests to run anyway"},
+    {"name": "pytest", "tier": "opt-in", "tool": None, "required": False,
+     "argv": [sys.executable, "-m", "pytest", "-q", "tests"],
+     "hint": "install test dependencies (`pip install -e '.[test]'`) and pass --tests to run the full test suite"},
 ]
 
 
@@ -105,11 +105,13 @@ def run_check(check, root=None, fix=False):
                 return "FAIL", f"{f}: {exc}\nfix hint: {hint}"
         return "PASS", f"parsed {len(files)} YAML file(s)"
 
-    commands = argv if (argv and isinstance(argv[0], list)) else [argv]
-    if name == "shell_syntax":
-        commands = [c for c in commands if (root / c[2]).exists()]
-        if not commands:
-            return "SKIP", "no shell scripts present"
+    if name == "py_compile":
+        files = _py_files(root)
+        if not files:
+            return "SKIP", "no Python files found"
+        commands = [argv + files[i:i + 100] for i in range(0, len(files), 100)]
+    else:
+        commands = argv if (argv and isinstance(argv[0], list)) else [argv]
     # pip_audit: only audit requirement files that are present.
     if name == "pip_audit":
         commands = [c for c in commands if (root / c[2]).exists()]
@@ -117,10 +119,6 @@ def run_check(check, root=None, fix=False):
     for cmd in commands:
         code, out = _run_one(cmd, root)
         if code != 0:
-            if name == "sign_verify" and sys.platform == "win32":
-                warn = ("WARN sign_verify (Windows CRLF checkout can false-fail this "
-                        "— CI on Linux is authoritative)")
-                return "SKIP", f"{warn}\n{out}"
             return "FAIL", f"command: {' '.join(cmd)}\n{out}\nfix hint: {hint}"
         if out:
             outputs.append(out)
@@ -156,7 +154,7 @@ def _ruff_fix(root):
     pyproject = root / "pyproject.toml"
     has_config = pyproject.exists() and "[tool.ruff]" in pyproject.read_text(encoding="utf-8", errors="ignore")
     if not shutil.which("ruff") or not has_config:
-        print("SKIP ruff_fix (ruff or [tool.ruff] config absent — tracked by PR #260)")
+        print("SKIP ruff_fix (ruff or [tool.ruff] config absent)")
         return
     files = _py_files(root)
     for cmd in (["ruff", "check", "--fix"] + files, ["ruff", "format"] + files):
@@ -173,7 +171,7 @@ def main(argv=None):
     parser.add_argument("--fix", action="store_true", help="run safe ruff autofixes (if configured), then checks")
     parser.add_argument("--install-hooks", action="store_true", help="git config core.hooksPath .githooks, then exit")
     parser.add_argument("--list", action="store_true", help="list checks and exit without running them")
-    parser.add_argument("--tests", action="store_true", help="server suite excluded by default (red baseline); pass --tests to run anyway")
+    parser.add_argument("--tests", action="store_true", help="include the opt-in pytest suite")
     args = parser.parse_args(argv)
 
     root = Path(__file__).resolve().parent.parent
@@ -187,7 +185,7 @@ def main(argv=None):
             print(f"{c['name']}\t{c['tier']}\t{tool}\t")
         if SHELLCHECK_ABSENT:
             print("shellcheck\tabsent\t-\t")
-        print("server suite excluded by default (red baseline); pass --tests to run anyway")
+        print("pytest suite is opt-in; pass --tests to run it")
         return 0
 
     if args.fix:

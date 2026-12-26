@@ -33,8 +33,7 @@ def _child_uncommitted(db: str, ready: str):
             "INSERT INTO rounds(round,state,started_at,duration_hours,last_aggregation_at,"
             "global_step,participating,updated_at) VALUES(9,'open',1,4,0,8,'{}',1)")
         Path(ready).write_text("mid-transaction")
-        time.sleep(60)
-    os.kill(os.getpid(), signal.SIGKILL)
+        os.kill(os.getpid(), signal.SIGKILL)
 
 
 def _child_half_upload(db: str, obj: str, ready: str):
