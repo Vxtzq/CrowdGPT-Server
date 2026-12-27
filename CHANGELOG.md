@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.37 - 2026-12-27
+
+### Changed
+- Crowd-v1.7 desktop PyTorch pools now preserve each member's native precision (`bf16`/`fp32`), DeltaNet kernel (`fla`/`torch`), and optimizer (`adamw8bit`/`adamw_fp32`) via `CROWDGPT_NATIVE_POOL_TARGETS=1` instead of forcing weakest-link downgrades when mixed peers pair via fallback (cross-arch BF16, FLA + Torch, BF16 + FP32, or AdamW8bit + AdamW32). Existing pool bucketing, fallback waits, and isolation for WebGPU, Burn, and `crowdgpt-rs` remain unchanged; set `CROWDGPT_NATIVE_POOL_TARGETS=0` (or `CROWDGPT_POOL_BF16=off`) to restore weakest-link downgrades.
+
 ## 3.36 - 2026-12-27
 
 ### Fixed

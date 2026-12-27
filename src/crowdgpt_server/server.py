@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.36"
+SERVER_VERSION = "3.37"
 
 import numpy as np
 import torch
@@ -2426,6 +2426,15 @@ N2_MIN_COS = _env_float("CROWDGPT_N2_MIN_COS", 0.5)
 # Power-solo pools are not cross-checked, so they keep the client's native precision in every mode.
 POOL_BF16 = (os.getenv("CROWDGPT_POOL_BF16", "arch") or "arch").strip().lower()
 if POOL_BF16 not in ("off", "arch", "strict", "on"): POOL_BF16 = "arch"
+# Preserve each desktop PyTorch peer's native precision (bf16/fp32), DeltaNet kernel
+# (fla/torch), and optimizer (adamw8bit/adamw_fp32) inside Crowd-v1.7 cross-checked pools
+# instead of forcing weakest-link downgrades when mixed peers pair (e.g. cross-arch BF16,
+# FLA + Torch, BF16 + FP32, or AdamW8bit + AdamW32). Existing pool bucketing and matchmaking
+# rules remain unchanged; set CROWDGPT_NATIVE_POOL_TARGETS=0 (or CROWDGPT_POOL_BF16=off) to
+# restore weakest-link downgrades.
+NATIVE_POOL_TARGETS = (
+    os.getenv("CROWDGPT_NATIVE_POOL_TARGETS", "1").strip().lower() in ("1", "true", "yes", "on")
+)
 # Allow post-fix WebGPU browsers (X-Client-Train-Recipe: desktop-v2, with FP32 control
 # tensors + deterministic BF16 stochastic rounding) to fall back into non-WebGPU fp32 pools
 # after FALLBACK_WAIT_S. Disabled by default until live cohort cross-check parity between
@@ -3163,18 +3172,45 @@ def _norm_opt(s) -> str:
     if s in ("adamw8", "adamw_8bit", "8bit", "adamw8bit"): return "adamw8bit"
     return s
 
-def _pool_target_optimizer(pool: dict) -> str:
-    """Pool-wide optimizer, decided by the WEAKEST LINK.
-    - All members report can_8bit → 'adamw8bit'
-    - Any member reports can_8bit=0 → 'adamw_fp32' (everyone downgrades)
-    - Solo power user → honor native
+_NATIVE_TARGET_BACKENDS = ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU")
 
-    The pool activates with one shared optimizer, so every member runs the
-    same algorithm and the cross-check sees the same numerical path.
+def _uses_native_targets(pool: dict) -> bool:
+    """True when a Crowd-v1.7 desktop PyTorch pool keeps each member's native precision,
+    DeltaNet kernel, and optimizer instead of forcing weakest-link cross-check downgrades.
+
+    Non-PyTorch / custom engines (WebGPU, Burn, crowdgpt-rs) and explicit POOL_BF16=off
+    pools are always excluded so their fixed targets remain unchanged.
+    """
+    if (not bool(globals().get("NATIVE_POOL_TARGETS", False))
+            or globals().get("MODEL_VERSION") != "v1.7"
+            or globals().get("POOL_BF16", "arch") == "off"):
+        return False
+    clients = pool.get("clients") or ()
+    if (pool.get("power") or pool.get("adaptive_solo")) and len(clients) == 1:
+        return False
+    sig = pool.get("hardware_sig") or ()
+    known = [client_hardware[c] for c in clients if c in client_hardware]
+    if not known and not sig:
+        return False
+    if sig and (sig[0] not in _NATIVE_TARGET_BACKENDS or (len(sig) > 10 and sig[10])):
+        return False
+    return all(
+        hw.get("backend") in _NATIVE_TARGET_BACKENDS and not hw.get("engine")
+        for hw in known
+    )
+
+def _pool_target_optimizer(pool: dict) -> str:
+    """Pool-wide optimizer, decided by the WEAKEST LINK unless native v1.7 targets are enabled.
+    - Native v1.7 desktop PyTorch pool → 'any' (each peer uses its native optimizer)
+    - Otherwise: all members report can_8bit → 'adamw8bit'; any member reports can_8bit=0 → 'adamw_fp32'
+    - Solo power / adaptive-solo user → honor native
     """
     if (pool.get("power") or pool.get("adaptive_solo")) and len(pool["clients"]) == 1:
         native = _norm_opt((client_hardware.get(pool["clients"][0]) or {}).get("optim"))
         return "adamw8bit" if native == "adamw8bit" else "adamw_fp32"
+    _nt_fn = globals().get("_uses_native_targets")
+    if callable(_nt_fn) and _nt_fn(pool):
+        return "any"
     for c in pool["clients"]:
         _can_fp32, can_8bit = _client_opt_caps(c)
         if not can_8bit:
@@ -4376,6 +4412,9 @@ def _pool_target_autocast(pool: dict) -> str:
         return native if native in ("bf16", "fp32") else "fp32"
 
     if POOL_BF16 == "off": return "fp32"
+    _nt_fn = globals().get("_uses_native_targets")
+    if callable(_nt_fn) and _nt_fn(pool):
+        return "any"
     # If any member is native fp32, force fp32 for the whole pool.
     for c in pool["clients"]:
         if str((client_hardware.get(c) or {}).get("autocast") or "").lower() == "fp32":
@@ -4416,6 +4455,9 @@ def _pool_target_deltanet_kernel(pool: dict, target_autocast: Optional[str] = No
                 ac = ""
     if ac == "fp32":
         return "torch"
+    _nt_fn = globals().get("_uses_native_targets")
+    if ac == "any" and callable(_nt_fn) and _nt_fn(pool):
+        return "auto"
     kernels = []
     hw_sig = pool.get("hardware_sig") or ()
     sig_kernel = str(hw_sig[9]).strip().lower() if len(hw_sig) >= 10 else ""
@@ -4435,6 +4477,9 @@ def _pool_target_deltanet_kernel(pool: dict, target_autocast: Optional[str] = No
 def _v17_match_cost(pool: dict, joiner: str) -> int:
     """Rank already eligible matches by the fast path they would give up."""
     trial = {**pool, "clients": [*pool["clients"], joiner]}
+    _nt_fn = globals().get("_uses_native_targets")
+    if callable(_nt_fn) and _nt_fn(trial):
+        return 0
     bf16 = [client_hardware[c] for c in trial["clients"]
             if (client_hardware.get(c) or {}).get("autocast") == "bf16"]
     if not bf16:
@@ -4455,8 +4500,8 @@ def _training_targets(pool_list) -> dict:
             continue
         ac = pool.get("target_autocast")
         kernel = pool.get("target_deltanet_kernel")
-        key = ac if ac in ("bf16", "fp32") else "unknown"
-        if kernel in ("fla", "torch"):
+        key = ac if ac in ("bf16", "fp32", "any") else "unknown"
+        if kernel in ("fla", "torch", "auto"):
             key += "-" + kernel
         counts[key] = counts.get(key, 0) + 1
     return counts
@@ -4494,6 +4539,10 @@ def _measured_tok_s(hw, precision: Optional[str] = None) -> Optional[float]:
         except Exception: return None
         return r if math.isfinite(r) and r > 0 else None
     prec = str(precision or "").strip().lower()
+    if prec == "any":
+        native_ac = str(hw.get("autocast") or "").strip().lower()
+        if native_ac in ("bf16", "fp32"):
+            prec = native_ac
     r_bf16 = _valid(hw.get("tok_s_bf16"))
     r_fp32 = _valid(hw.get("tok_s_fp32"))
     r_legacy = _valid(hw.get("tok_s"))
@@ -4723,7 +4772,7 @@ def _activate_pool(pool: dict):
     engines = _engine_counts([{"status": "training", "clients": pool["clients"]}])
     if engines:
         pace["engines"] = engines
-    if pool_dn_kernel in ("fla", "torch"):
+    if pool_dn_kernel in ("fla", "torch", "auto"):
         members = [client_hardware.get(c) or {} for c in pool["clients"]]
         pace.update(deltaNetKernel=pool_dn_kernel,
                     bf16Capable=sum(h.get("autocast") == "bf16" for h in members),
@@ -5366,10 +5415,11 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 pool_waited = max(0.0, now_mm - float(pool.get("created_at", now_mm)))
                 if fallback_s <= 0 or (client_waited < fallback_s and pool_waited < fallback_s):
                     continue
-                # Safe starvation fallback: only if both sides can run fp32-AdamW when
-                # downgrading optimizer, and _pool_target_autocast/_pool_target_optimizer
-                # will force a single shared precision + optimizer for all pool members.
-                if not my_can_fp32 or not all(_client_opt_caps(c)[0] for c in pool["clients"]):
+                # Safe starvation fallback: only require fp32-AdamW capability when
+                # pairing will force an optimizer downgrade (not needed under native targets).
+                _nt_fn = globals().get("_uses_native_targets")
+                _trial_native = callable(_nt_fn) and _nt_fn({**pool, "clients": [*pool["clients"], client_key]})
+                if not _trial_native and (not my_can_fp32 or not all(_client_opt_caps(c)[0] for c in pool["clients"])):
                     continue
                 if not _pools_compatible(hw_sig, pool["hardware_sig"], allow_fallback=True):
                     continue
@@ -5580,6 +5630,27 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
         _dn_kernel = _dn_fn(pool, _eff_ac) if callable(_dn_fn) else None
     elif _dn_kernel == "fla" and _eff_ac == "fp32":
         _dn_kernel = "torch"
+    # For native-target pools ("any" / "auto"), resolve each non-MPS desktop client's own
+    # advertised precision and DeltaNet kernel so:
+    # - MPS retains "any" (keeping allow_bf16_saved_acts=True in rounds.py).
+    # - Pascal/Turing and heterogeneous --gpus clients receive explicit "fp32" + "torch".
+    # - ROCm R9700 / CUDA FLA clients receive explicit "bf16" + "fla" so device profiles
+    #   keying on model.deltanet_kernel == "fla" remain active.
+    _cli_hw = (globals().get("client_hardware") or {}).get(client_key) or {}
+    _cli_backend = str(_cli_hw.get("backend") or "").upper()
+    _cli_ac = _eff_ac or CROSS_CHECK["TARGET_AUTOCAST"]
+    if _cli_ac == "any" and _cli_backend != "MPS":
+        _native_ac = str(_cli_hw.get("autocast") or "").strip().lower()
+        if _native_ac in ("bf16", "fp32"):
+            _cli_ac = _native_ac
+    _cli_dn = _dn_kernel
+    if _cli_dn == "auto":
+        if _cli_ac == "fp32":
+            _cli_dn = "torch"
+        elif _cli_backend != "MPS":
+            _native_dn = str(_cli_hw.get("deltanet_kernel") or "").strip().lower()
+            if _native_dn in ("fla", "torch"):
+                _cli_dn = _native_dn
     metadata = {
         "taskId": pool["task_id"], "globalStep": _reported_step,
         "currentRound": round_state["current_round"],
@@ -5601,11 +5672,11 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             "targetLocalSteps": pool.get("target_steps", CROSS_CHECK["TARGET_LOCAL_STEPS"]),
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
             "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
-            "targetAutocast": pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"],
+            "targetAutocast": _cli_ac,
             "targetOptimizer": pool.get("target_optimizer") or CROSS_CHECK["TARGET_OPTIMIZER"],
             "targetLr": pool.get("target_lr") if pool.get("target_lr") is not None else LEGACY_CLIENT_LR,
             "targetWarmupSteps": int(pool.get("target_warmup_steps")) if pool.get("target_warmup_steps") is not None else 0,
-            **({"targetDeltaNetKernel": _dn_kernel} if _dn_kernel is not None else {}),
+            **({"targetDeltaNetKernel": _cli_dn} if _cli_dn is not None else {}),
             # Seconds left until the coordinator stops waiting for this pool (relative, so the
             # client's clock does not matter).  A client that can't make it can hand the task
             # back with POST /fl/task/release.
@@ -6061,10 +6132,13 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
     # _stale_pool_scale damps the result for every step of that.
     base = pool.get("base_step")
     if base is None or global_step - int(base) > CROWDGPT_MAX_STALE_STEPS // 2: return False
-    # The task is already fixed: the joiner has to train it exactly as the members did.  An
-    # fp32 pool accepts any precision, and the optimizer is checked against the target below.
+    # The task is already fixed: the joiner has to train it compatibly with the members. An
+    # fp32 or native-target ('any') pool accepts fallback peers; a restored bf16 pool still
+    # requires a bf16 peer, and WebGPU never joins a native-target ('any') desktop pool.
+    if pool.get("target_autocast") == "any" and hw_sig and hw_sig[0] == "WEBGPU":
+        return False
     if not _pools_compatible(hw_sig, pool["hardware_sig"],
-                             allow_fallback=(pool.get("target_autocast") == "fp32")):
+                             allow_fallback=(pool.get("target_autocast") in ("fp32", "any"))):
         return False
     can_fp32, can_8bit = _client_opt_caps(client_key)
     target_opt = _norm_opt(pool.get("target_optimizer"))
@@ -6072,6 +6146,9 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
         return False
     if _pool_contains_same_actor(pool, client_key): return False
     hw = client_hardware.get(client_key) or {}
+    _hw_ac = str(hw.get("autocast") or "").strip().lower()
+    if pool.get("target_autocast") == "bf16" and _hw_ac and _hw_ac != "bf16":
+        return False
     if pool.get("target_deltanet_kernel") == "fla" and (hw.get("deltanet_kernel") or "").strip().lower() != "fla":
         return False
     # The pool's LR schedule was negotiated with its members (_pool_target_lr/_warmup_steps): an
