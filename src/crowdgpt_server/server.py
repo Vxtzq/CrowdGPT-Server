@@ -6178,7 +6178,7 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
     if base is None or global_step - int(base) > CROWDGPT_MAX_STALE_STEPS // 2: return False
     # The task is already fixed: the joiner has to train it exactly as the members did.  An
     # fp32 pool accepts any precision, and a restored bf16 pool still requires bf16.
-    if pool.get("target_autocast") == "any" and hw_sig[0] == "WEBGPU":
+    if pool.get("target_autocast") == "any" and hw_sig and hw_sig[0] == "WEBGPU":
         return False
     if not _pools_compatible(hw_sig, pool["hardware_sig"],
                              allow_fallback=(pool.get("target_autocast") in ("fp32", "any"))):
@@ -6189,7 +6189,8 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
         return False
     if _pool_contains_same_actor(pool, client_key): return False
     hw = client_hardware.get(client_key) or {}
-    if pool.get("target_autocast") == "bf16" and str(hw.get("autocast") or "").strip().lower() != "bf16":
+    _hw_ac = str(hw.get("autocast") or "").strip().lower()
+    if pool.get("target_autocast") == "bf16" and _hw_ac and _hw_ac != "bf16":
         return False
     if pool.get("target_deltanet_kernel") == "fla" and (hw.get("deltanet_kernel") or "").strip().lower() != "fla":
         return False
