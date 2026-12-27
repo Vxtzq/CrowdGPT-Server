@@ -86,6 +86,41 @@ class PoolTargetWarmupTests(unittest.TestCase):
             self.assertEqual(warmup_fn({"clients": ["c1"]}), 0)
             self.assertAlmostEqual(lr_fn({"clients": ["c1"]}), 1e-4)
 
+    def test_short_pools_scale_warmup_proportionally_with_floor_two(self):
+        warmup_fn, lr_fn, ns = _load_pool_lr_and_warmup()
+        ns["CROSS_CHECK"]["TARGET_LR"] = 4e-4
+        ns["CROSS_CHECK"]["TARGET_WARMUP_STEPS"] = 10
+        ns["CROSS_CHECK"]["TARGET_ACCUM_STEPS"] = 8
+        ns["client_hardware"]["c1"] = {"supports_target_lr": True, "supports_target_warmup": True}
+        ns["client_hardware"]["c2"] = {"supports_target_lr": True, "supports_target_warmup": True}
+        # Micro-steps -> opt_steps = steps // 8 -> min(10, max(2, opt_steps // 4))
+        expected = {
+            16: 2,    # 2 opt steps -> floor 2 (step 0 damped 0.5x, step 1 full 1.0x)
+            32: 2,    # 4 opt steps -> 2
+            64: 2,    # 8 opt steps -> 2
+            80: 2,    # 10 opt steps -> 2 (previously 100% warmup!)
+            96: 3,    # 12 opt steps -> 3
+            128: 4,   # 16 opt steps -> 4
+            184: 5,   # 23 opt steps -> 5
+            256: 8,   # 32 opt steps -> 8
+            320: 10,  # 40 opt steps -> full configured 10
+            500: 10,  # 62 opt steps -> full configured 10
+        }
+        for micro_steps, want in expected.items():
+            pool = {"clients": ["c1", "c2"], "target_steps": micro_steps}
+            self.assertEqual(warmup_fn(pool), want, f"micro_steps={micro_steps}")
+            self.assertEqual(warmup_fn({"clients": ["c1", "c2"]}, target_steps=micro_steps), want)
+            # Short pools still keep full target LR because warmup >= 2 > 0
+            self.assertAlmostEqual(lr_fn(pool), 4e-4)
+
+    def test_short_pool_cap_never_exceeds_configured_warmup(self):
+        warmup_fn, _lr_fn, ns = _load_pool_lr_and_warmup()
+        ns["CROSS_CHECK"]["TARGET_WARMUP_STEPS"] = 1
+        ns["CROSS_CHECK"]["TARGET_ACCUM_STEPS"] = 8
+        ns["client_hardware"]["c1"] = {"supports_target_lr": True, "supports_target_warmup": True}
+        self.assertEqual(warmup_fn({"clients": ["c1"], "target_steps": 16}), 1)
+        self.assertEqual(warmup_fn({"clients": ["c1"], "target_steps": 500}), 1)
+
 
 class TargetWarmupPersistenceTests(unittest.TestCase):
     def test_activate_pool_persists_target_warmup_steps(self):

@@ -531,6 +531,71 @@ class SafeMatchmakingFallbackTests(unittest.TestCase):
     def test_upload_concurrency_default_raised(self):
         self.assertIn('_env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 6)', SOURCE)
 
+    def test_speed_proximity_breaks_ties_among_non_starved_equal_pools(self):
+        ns = self._make_mm_ns(pool_bf16="arch", fallback_wait_s=90)
+        now = time.time()
+        ns["client_hardware"]["slow"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "optim_can_fp32": True, "optim_can_8bit": True, "gpu": "RTX 4060",
+            "compute_cap": "sm_89", "engram": True, "client_ip": "1.1.1.1", "tok_s_bf16": 300,
+        }
+        ns["client_hardware"]["fast1"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "optim_can_fp32": True, "optim_can_8bit": True, "gpu": "RTX 4090",
+            "compute_cap": "sm_89", "engram": True, "client_ip": "2.2.2.2", "tok_s_bf16": 3200,
+        }
+        ns["client_hardware"]["fast2"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "optim_can_fp32": True, "optim_can_8bit": True, "gpu": "RTX 4090",
+            "compute_cap": "sm_89", "engram": True, "client_ip": "3.3.3.3", "tok_s_bf16": 3600,
+        }
+        # Slow pool arrived slightly earlier (40s ago, not starved), fast1 arrived 10s ago.
+        ns["pools"]["p_slow"] = {
+            "pool_id": "p_slow", "clients": ["slow"], "hardware_sig": ns["_hw_signature"]("slow"),
+            "status": "forming", "created_at": now - 40, "last_activity": now,
+            "round": 1, "deltas": {},
+        }
+        ns["pools"]["p_fast"] = {
+            "pool_id": "p_fast", "clients": ["fast1"], "hardware_sig": ns["_hw_signature"]("fast1"),
+            "status": "forming", "created_at": now - 10, "last_activity": now,
+            "round": 1, "deltas": {},
+        }
+        picked = ns["_matchmake"]("fast2")
+        self.assertEqual(picked["pool_id"], "p_fast")
+
+    def test_starved_slow_pool_is_not_bypassed_by_speed_proximity(self):
+        ns = self._make_mm_ns(pool_bf16="arch", fallback_wait_s=90)
+        now = time.time()
+        ns["client_hardware"]["slow"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "optim_can_fp32": True, "optim_can_8bit": True, "gpu": "RTX 4060",
+            "compute_cap": "sm_89", "engram": True, "client_ip": "1.1.1.1", "tok_s_bf16": 300,
+        }
+        ns["client_hardware"]["fast1"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "optim_can_fp32": True, "optim_can_8bit": True, "gpu": "RTX 4090",
+            "compute_cap": "sm_89", "engram": True, "client_ip": "2.2.2.2", "tok_s_bf16": 3200,
+        }
+        ns["client_hardware"]["fast2"] = {
+            "backend": "CUDA", "bs": 2, "autocast": "bf16", "optim": "adamw8bit",
+            "optim_can_fp32": True, "optim_can_8bit": True, "gpu": "RTX 4090",
+            "compute_cap": "sm_89", "engram": True, "client_ip": "3.3.3.3", "tok_s_bf16": 3600,
+        }
+        # Slow pool has waited past STARVED_ADMIT_S -> must win by FIFO.
+        starved_age = ns["MATCHMAKING"]["STARVED_ADMIT_S"] + 60
+        ns["pools"]["p_slow"] = {
+            "pool_id": "p_slow", "clients": ["slow"], "hardware_sig": ns["_hw_signature"]("slow"),
+            "status": "forming", "created_at": now - starved_age, "last_activity": now,
+            "round": 1, "deltas": {},
+        }
+        ns["pools"]["p_fast"] = {
+            "pool_id": "p_fast", "clients": ["fast1"], "hardware_sig": ns["_hw_signature"]("fast1"),
+            "status": "forming", "created_at": now - 10, "last_activity": now,
+            "round": 1, "deltas": {},
+        }
+        picked = ns["_matchmake"]("fast2")
+        self.assertEqual(picked["pool_id"], "p_slow")
+
 
 if __name__ == "__main__":
     unittest.main()
