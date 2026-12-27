@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.33"
+SERVER_VERSION = "3.34"
 
 import numpy as np
 import torch
@@ -3176,11 +3176,15 @@ def _pool_target_optimizer(pool: dict) -> str:
             return "adamw_fp32"
     return "adamw8bit"
 
-def _pool_target_warmup_steps(pool: dict) -> int:
+def _pool_target_warmup_steps(pool: dict, target_steps=None) -> int:
     """Pool-wide cold-start linear LR warmup (in optimizer steps), negotiated by capability.
-    - Every member advertised `X-Client-Target-Warmup: 1` → use `CROSS_CHECK["TARGET_WARMUP_STEPS"]`.
+    - Every member advertised `X-Client-Target-Warmup: 1` → up to `CROSS_CHECK["TARGET_WARMUP_STEPS"]`.
     - Any member is an older client (<= 4.22, no warmup) → return `0` so mixed rolling-upgrade
       cohorts stay aligned for cross-check.
+    - Short pools (when `target_steps` or `pool["target_steps"]` is set) cap warmup to at most
+      25% of their optimizer steps (floor 2 when `configured >= 2`, or `configured` if 1) so
+      cold-start AdamW above `1e-4` still gets a damped first step (`0.5x` LR) without
+      spending half or all of a short task in warmup.
     """
     configured = int(CROSS_CHECK.get("TARGET_WARMUP_STEPS") or 0)
     if configured <= 0 or configured > MAX_TARGET_WARMUP_STEPS:
@@ -3191,6 +3195,19 @@ def _pool_target_warmup_steps(pool: dict) -> int:
     for c in clients:
         if not (client_hardware.get(c) or {}).get("supports_target_warmup"):
             return 0
+    raw_steps = target_steps if target_steps is not None else pool.get("target_steps")
+    if raw_steps is not None:
+        try:
+            steps_i = int(raw_steps)
+        except (TypeError, ValueError):
+            steps_i = 0
+        if steps_i > 0:
+            accum = max(1, int(CROSS_CHECK.get("TARGET_ACCUM_STEPS") or 1))
+            opt_steps = max(1, steps_i // accum)
+            # Floor 2 keeps step 0 at 0.5x LR for cold-start AdamW stability above 1e-4
+            # (warmup=1 gives scale(0)=min(1, 1/1)=1.0, i.e. no damping on step 0).
+            short_cap = max(2, opt_steps // 4)
+            configured = min(configured, short_cap)
     return configured
 
 def _pool_target_lr(pool: dict) -> float:
@@ -4630,6 +4647,7 @@ def _activate_pool(pool: dict):
         chunk_idx = data_position["currentChunkIdx"]
         _advance_chunk_pointer()
         save_dataset_state()
+    pool["target_steps"] = target_steps
     pool_optimizer = _pool_target_optimizer(pool)
     pool_warmup = _pool_target_warmup_steps(pool)
     pool_lr = _pool_target_lr(pool)
@@ -5377,6 +5395,22 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         best = None
         best_fallback = False
         if candidates:
+            def _peer_tok_s(key):
+                hw = client_hardware.get(key) or {}
+                ac = str(hw.get("autocast") or "").lower()
+                fields = ((f"tok_s_{ac}", "tok_s", "tok_s_bf16", "tok_s_fp32")
+                          if ac in ("bf16", "fp32") else ("tok_s", "tok_s_bf16", "tok_s_fp32"))
+                for field in fields:
+                    try:
+                        val = float(hw.get(field) or 0.0)
+                    except (TypeError, ValueError):
+                        val = 0.0
+                    if val > 0.0:
+                        return val
+                return 0.0
+
+            my_tok_s = _peer_tok_s(client_key)
+
             def _priority(item):
                 p, is_fb, cost = item
                 pccs = _pool_ccs(p)
@@ -5397,10 +5431,25 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                     # We can only do fp32; any pool we join becomes fp32 anyway.
                     opt_pref = 0
 
+                # Prefer a peer in a similar throughput tier so a fast GPU is not
+                # unnecessarily capped down to a slow peer's step budget when a comparable
+                # peer is waiting. Starved pools keep speed_gap=0 so slow peers never starve.
+                speed_gap = 0
+                pool_age = max(0.0, now_mm - float(p.get("created_at", now_mm)))
+                if my_tok_s > 0.0 and pool_age < MATCHMAKING["STARVED_ADMIT_S"]:
+                    peer_rates = [r for r in (_peer_tok_s(c) for c in p["clients"]) if r > 0.0]
+                    if peer_rates:
+                        pool_rate = min(peer_rates)
+                        ratio = max(my_tok_s, pool_rate) / min(my_tok_s, pool_rate)
+                        if ratio > 3.0:
+                            speed_gap = 2
+                        elif ratio > 1.5:
+                            speed_gap = 1
+
                 # Strict FP32 pools can admit BF16 peers. Prefer a legal match
                 # retaining their precision, then use the existing tie breakers.
                 return (cost, 1 if is_fb else 0, same_cc, opt_pref, _autocast_rank(p),
-                        -len(p["clients"]), float(p.get("created_at", 0.0)))
+                        -len(p["clients"]), speed_gap, float(p.get("created_at", 0.0)))
             best, best_fallback, _ = min(candidates, key=_priority)
             # A starved Torch pool has cost zero. If another *already
             # eligible* fallback keeps FLA, allow it to go first just once.
