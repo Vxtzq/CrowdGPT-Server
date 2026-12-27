@@ -30,11 +30,12 @@ An audit of live production pool logs (`public_log.json` and `/api/stats`, 204 p
 
 | Dimension | Legacy `v2.3` (`CROWDGPT_UNIFIED_POOL=0`) | Unified `v1.7` (`CROWDGPT_UNIFIED_POOL=1`, default) |
 |---|---|---|
-| Desktop PyTorch backends (`CUDA`, `ROCM`, `MPS`, `XPU`, `DIRECTML`, `CPU`) | Isolated per backend | **Single unified pool** |
-| GPU arch / compute cap / card model | Isolated; fallback forces `fp32` | **No isolation; no `fp32` downgrade** |
-| Precision (`bf16` / `fp32`) | Forced pool-wide `fp32` on mismatch | **`targetAutocast="any"`** (each client uses native precision) |
+| Desktop PyTorch backends (`CUDA`, `ROCM`, `MPS`, `XPU`, `DIRECTML`, `CPU`, no custom engine) | Isolated per backend | **Single unified pool (explicit whitelist)** |
+| `crowdgpt-burn` (`BURN-*`) backends | Isolated per Burn backend (`fp32`/`torch`) | **Isolated per Burn backend with legacy targets (unchanged)** |
+| GPU arch / compute cap / card model | Isolated; fallback forces `fp32`; `_force_fp32_arch` forces Hopper/Blackwell DC/unknown to `fp32` | **No isolation; `_force_fp32_arch` only guards pre-Ampere non-BF16 CUDA (`pascal`/`turing`/`volta`)** |
+| Precision (`bf16` / `fp32`) | Forced pool-wide `fp32` on mismatch | **Pool `targetAutocast="any"`, resolved per client in task payload (`bf16`/`fp32`, or `"any"` on MPS)** |
 | Optimizer (`adamw8bit` / `adamw_fp32`) | Forced pool-wide `adamw_fp32` on mismatch | **`targetOptimizer="any"`** (each client uses native optimizer) |
-| DeltaNet kernel (`fla` / `torch` / `metal`) | Forced pool-wide `torch` on mismatch | **`targetDeltaNetKernel="auto"`** (each client uses native kernel) |
+| DeltaNet kernel (`fla` / `torch` / `metal`) | Forced pool-wide `torch` on mismatch | **Pool `targetDeltaNetKernel="auto"`, resolved per client (`fla`/`torch`, or `"auto"` on MPS)** |
 | Compiled vs. eager (`X-Client-Compiled`) | Separated until fallback | **Unified immediately** |
 | Same-actor / same-IP anti-Sybil guard | Strictly enforced | **Strictly enforced (unchanged)** |
 | Engram presence (`X-Client-Engram`) | Must match | **Must match (unchanged)** |
@@ -45,19 +46,19 @@ An audit of live production pool logs (`public_log.json` and `/api/stats`, 204 p
 
 ### Zero client upgrade required
 
-Existing deployed Crowd-v1.7 Python clients already implement native handling for all three targets:
+Existing deployed Crowd-v1.7 clients work without modification because unified pooling applies strictly to whitelisted desktop PyTorch backends (never `BURN-*`, `crowdgpt-rs`, or `WEBGPU`) and `_build_task_payload` resolves each member's task payload to its own advertised native path:
 
-- `round_autocast.resolve(...)` treats `targetAutocast == "any"` as native autocast (`bf16` on Ampere+/Blackwell/RDNA3+/CDNA/Arc, `fp32` on Pascal/RDNA2/MPS/CPU), and `rounds.py` keeps `allow_bf16_saved_acts=True` on MPS whenever `targetAutocast != "fp32"`.
-- `task_meta._cohort_optimizer(...)` treats `targetOptimizer == "any"` as `None` (each device's native optimizer: `AdamW8bit`, `MpsAdamW8bit`, or FP32 `AdamW`).
-- `CrowdV17` treats `targetDeltaNetKernel == "auto"` as each device's fastest supported DeltaNet path (`fla-core` Triton where compatible with safe fallback, `deltanet_metal` on MPS, opt-in custom CUDA kernels, or pure PyTorch).
+- **Precision:** BF16-native CUDA/ROCm/XPU peers receive `targetAutocast="bf16"`; FP32-native or heterogeneous `--gpus` CUDA rigs (which advertise `X-Client-Autocast: fp32`) and pre-Ampere Pascal/Turing/Volta GPUs receive `targetAutocast="fp32"` (preventing GPU 1 or math-SDPA OOMs); Apple Silicon MPS receives `targetAutocast="any"` so `rounds.py` keeps `allow_bf16_saved_acts=True` (`ckpt=0/28`).
+- **Optimizer:** `task_meta._cohort_optimizer(...)` treats `targetOptimizer == "any"` as `None` (each device's native optimizer: `AdamW8bit`, `MpsAdamW8bit`, or FP32 `AdamW`).
+- **DeltaNet kernel:** CUDA/ROCm peers receive their own advertised `targetDeltaNetKernel` (`"fla"` or `"torch"`, or `"torch"` when `fp32`), keeping deployed R9700 opt-in fast profiles (`r9700.py`, which checks `model.deltanet_kernel == "fla"`) and client `[COHORT] DeltaNet` logs intact; MPS receives `"auto"` (preserving `deltanet_metal`).
 
 ### Throughput pacing & speed-affinity pairing
 
-- **Per-member native throughput pacing:** `_measured_tok_s(hw, "any")` resolves each member's own native `autocast` (`tok_s_bf16` for BF16-native GPUs, `tok_s_fp32` for FP32-native devices) so BF16 cards are not artificially paced by stale FP32 measurements from older downgraded pools.
+- **Per-member native throughput pacing:** `_measured_tok_s(hw, "any")` resolves each member's own native `autocast` (`tok_s_bf16` for BF16-native GPUs, `tok_s_fp32` for FP32-native devices), and `_force_fp32_arch` no longer overwrites native-BF16 datacenter/MI350X GPUs to `"fp32"` under unified mode so their `tok_s_bf16` measurements are used for pacing, speed matching, and rescue seats.
 - **Speed-affinity matching (zero starvation):**
-  - Peers within `<= 2×` native throughput are ranked in **Tier 0** (pure FIFO order).
-  - Peers within `2×–4×` (`CROWDGPT_SPEED_MATCH_MAX_RATIO`, default `4.0`) pair **immediately** when no Tier 0 peer is waiting (**Tier 1**).
-  - Extreme speed mismatches (`> 4×`, e.g., a datacenter GPU and a CPU) hold for up to `CROWDGPT_MATCH_FALLBACK_S` (`90 s`) to give a closer-speed peer a chance, then pair cleanly anyway. Unmeasured GPUs are never held against measured GPUs, holds turn off near round end, and any pool waiting past `STARVED_ADMIT_S` (`600 s`) jumps to Tier 0 so slow nodes never starve.
+  - Peers within `<= 2×` measured native throughput are ranked in **Tier 0** (pure FIFO order).
+  - Measured peers within `2×–4×` (`CROWDGPT_SPEED_MATCH_MAX_RATIO`, default `4.0`) and unmeasured non-CPU GPUs are ranked in **Tier 1** (pair immediately when no Tier 0 peer is waiting, without holding brand-new unmeasured GPUs against measured GPUs).
+  - Extreme speed mismatches (`> 4×`) and GPU/CPU mismatches (**Tier 2**) hold for up to `CROWDGPT_MATCH_FALLBACK_S` (`90 s`) to give closer-speed peers a chance, then pair cleanly anyway. The speed hold turns off near round end, and any pool waiting past `STARVED_ADMIT_S` (`600 s`) jumps to Tier 0 so slow nodes never starve.
 
 ---
 
