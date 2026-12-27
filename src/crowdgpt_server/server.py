@@ -2433,7 +2433,7 @@ if POOL_BF16 not in ("off", "arch", "strict", "on"): POOL_BF16 = "arch"
 # rules remain unchanged; set CROWDGPT_NATIVE_POOL_TARGETS=0 (or CROWDGPT_POOL_BF16=off) to
 # restore weakest-link downgrades.
 NATIVE_POOL_TARGETS = (
-    os.getenv("CROWDGPT_NATIVE_POOL_TARGETS", "1").strip().lower() in ("1", "true", "yes", "on")
+    (os.getenv("CROWDGPT_NATIVE_POOL_TARGETS") or "1").strip().lower() in ("1", "true", "yes", "on")
 )
 # Allow post-fix WebGPU browsers (X-Client-Train-Recipe: desktop-v2, with FP32 control
 # tensors + deterministic BF16 stochastic rounding) to fall back into non-WebGPU fp32 pools
@@ -3188,14 +3188,19 @@ def _uses_native_targets(pool: dict) -> bool:
     clients = pool.get("clients") or ()
     if (pool.get("power") or pool.get("adaptive_solo")) and len(clients) == 1:
         return False
+    backends = globals().get("_NATIVE_TARGET_BACKENDS", ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU"))
     sig = pool.get("hardware_sig") or ()
     known = [client_hardware[c] for c in clients if c in client_hardware]
     if not known and not sig:
         return False
-    if sig and (sig[0] not in _NATIVE_TARGET_BACKENDS or (len(sig) > 10 and sig[10])):
+    # Fail closed when any member has not re-polled (e.g. restored forming pool after
+    # restart) so a WebGPU or custom-engine member cannot be omitted from the check.
+    if clients and len(known) < len(clients):
+        return False
+    if sig and (sig[0] not in backends or (len(sig) > 10 and sig[10])):
         return False
     return all(
-        hw.get("backend") in _NATIVE_TARGET_BACKENDS and not hw.get("engine")
+        hw.get("backend") in backends and not hw.get("engine")
         for hw in known
     )
 
@@ -4375,7 +4380,21 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: boo
 
     pool_ac   = str((pool_sig[2]   if len(pool_sig)   > 2 else "any") or "any").lower()
     client_ac = str((client_sig[2] if len(client_sig) > 2 else "any") or "any").lower()
-    if pool_ac == "fp32": return True
+    if pool_ac == "fp32":
+        # Under native v1.7 targets, keep bf16 vs fp32 matching symmetric: a bf16 desktop
+        # PyTorch peer must wait FALLBACK_WAIT_S before joining an fp32 pool (just as fp32
+        # already waits to join bf16), instead of being pulled into an fp32 pool at t=0s.
+        _nt_backends = globals().get("_NATIVE_TARGET_BACKENDS", ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU"))
+        if (not allow_fallback
+                and client_ac == "bf16"
+                and bool(globals().get("NATIVE_POOL_TARGETS", False))
+                and globals().get("MODEL_VERSION") == "v1.7"
+                and POOL_BF16 != "off"
+                and not (c_engine or p_engine)
+                and client_sig[0] in _nt_backends
+                and pool_sig[0] in _nt_backends):
+            return False
+        return True
     if pool_ac == "bf16":
         if client_ac == "fp32" and allow_fallback:
             return True
@@ -5409,6 +5428,17 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                                       overflow_max=MATCHMAKING["POOL_OVERFLOW_MAX"],
                                       starved_s=MATCHMAKING["STARVED_ADMIT_S"]):
                 continue
+            # Keep WebGPU browsers and non-fp32 desktop peers strictly separated in both join
+            # directions even when CROWDGPT_WEBGPU_DESKTOP_FALLBACK=1 and POOL_SIZE >= 3.
+            _pool_be = (pool.get("hardware_sig") or ("",))[0]
+            if hw_sig[0] == "WEBGPU" and _pool_be != "WEBGPU":
+                if any(str((client_hardware.get(c) or {}).get("autocast") or "").lower() != "fp32"
+                       for c in pool["clients"]):
+                    continue
+            elif hw_sig[0] != "WEBGPU" and str(hw_sig[2]).lower() != "fp32":
+                if any((client_hardware.get(c) or {}).get("backend") == "WEBGPU"
+                       for c in pool["clients"]):
+                    continue
             strict_ok = _pools_compatible(hw_sig, pool["hardware_sig"])
             used_fallback = False
             if not strict_ok:
@@ -5502,6 +5532,26 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                             speed_gap = 2
                         elif ratio > 1.5:
                             speed_gap = 1
+
+                # Under native v1.7 targets, prefer peers matching our own precision and
+                # DeltaNet kernel over legacy FP32-first _autocast_rank — otherwise a BF16
+                # peer on fallback (or ROCm gfx_unknown) picks a slower FP32 pool ahead of
+                # a BF16 peer.
+                _nt_backends = globals().get("_NATIVE_TARGET_BACKENDS", ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU"))
+                if (bool(globals().get("NATIVE_POOL_TARGETS", False))
+                        and globals().get("MODEL_VERSION") == "v1.7"
+                        and POOL_BF16 != "off"
+                        and hw_sig[0] in _nt_backends
+                        and not (len(hw_sig) > 10 and hw_sig[10])):
+                    _my_ac = str((hw_sig[2] if len(hw_sig) > 2 else "any") or "any").lower()
+                    _p_sig = p.get("hardware_sig") or ()
+                    _p_ac = str((_p_sig[2] if len(_p_sig) > 2 else "any") or "any").lower()
+                    ac_pref = 0 if _p_ac == _my_ac else 1
+                    _my_dn = str((hw_sig[9] if len(hw_sig) > 9 else "") or "").lower()
+                    _p_dn = str((_p_sig[9] if len(_p_sig) > 9 else "") or "").lower()
+                    dn_pref = 0 if (not _my_dn or _p_dn == _my_dn) else 1
+                    return (cost, 1 if is_fb else 0, ac_pref, dn_pref, same_cc, opt_pref,
+                            -len(p["clients"]), speed_gap, float(p.get("created_at", 0.0)))
 
                 # Strict FP32 pools can admit BF16 peers. Prefer a legal match
                 # retaining their precision, then use the existing tie breakers.
@@ -5649,7 +5699,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             _cli_dn = "torch"
         elif _cli_backend != "MPS":
             _native_dn = str(_cli_hw.get("deltanet_kernel") or "").strip().lower()
-            if _native_dn in ("fla", "torch"):
+            if _native_dn == "torch" or (_native_dn == "fla" and _cli_ac == "bf16"):
                 _cli_dn = _native_dn
     metadata = {
         "taskId": pool["task_id"], "globalStep": _reported_step,
@@ -10925,6 +10975,11 @@ def _reconcile_training_assignment(client_key: str, reported_kernel: str) -> boo
         elif target_opt == "adamw_fp32" and not can_fp32:
             reasons.append("pool requires fp32 AdamW, client cannot run it")
         hw = client_hardware.get(client_key) or {}
+        if target_ac == "any":
+            _be = str(hw.get("backend") or "").upper()
+            _nt_backends = globals().get("_NATIVE_TARGET_BACKENDS", ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU"))
+            if _be not in _nt_backends or hw.get("engine"):
+                reasons.append("native-target pool requires desktop PyTorch backend")
         if target_ac == "bf16" and str(hw.get("autocast") or "").strip().lower() != "bf16":
             reasons.append(f"pool requires bf16, client reports {hw.get('autocast') or 'unknown'}")
         if not reasons:
