@@ -48,8 +48,8 @@ class _Pub:
 
 
 def _vram_steps(vram_gb, base=500):
-    """The count _activate_pool gave before throughput existed (origin/main)."""
-    return max(max(1, base // 5), min(base * 5, int(base * max(0.25, vram_gb / 8.0))))
+    """The VRAM-sized count _activate_pool gives before throughput capping (100-1000 at base=500)."""
+    return max(max(1, base // 5), min(base * 2, int(base * max(0.25, vram_gb / 8.0))))
 
 
 def _load(fraction=FRACTION, unmeasured=UNMEASURED, unmeasured_cpu=UNMEASURED_CPU):
@@ -372,15 +372,15 @@ class PerPrecisionThroughputTest(_Base):
         return pool.get("target_steps"), ns
 
     def test_bf16_pool_uses_bf16_rate_and_fp32_pool_uses_fp32_rate(self):
-        # W7800-like GPU: 43.4 GB VRAM (vram_steps=2500), bf16=5100 tok/s, fp32=2120 tok/s.
-        hw = {"vram_gb": 43.4, "tok_s": 2120.0, "tok_s_bf16": 5100.0, "tok_s_fp32": 2120.0}
+        # W7800-like GPU: 43.4 GB VRAM (vram_steps=1000), bf16=5100 tok/s, fp32=1200 tok/s.
+        hw = {"vram_gb": 43.4, "tok_s": 1200.0, "tok_s_bf16": 5100.0, "tok_s_fp32": 1200.0}
         bf16_steps, bf16_ns = self._activate_hw([hw, hw], autocast="bf16")
         fp32_steps, fp32_ns = self._activate_hw([hw, hw], autocast="fp32")
         self.assertEqual(bf16_steps, _vram_steps(43.4))
-        self.assertEqual(fp32_steps, _assumed_fit(2120.0))
+        self.assertEqual(fp32_steps, _assumed_fit(1200.0))
         self.assertGreater(bf16_steps, fp32_steps)
         self.assertEqual(bf16_ns["PUB"].events[-1][1]["tok_s"], 5100)
-        self.assertEqual(fp32_ns["PUB"].events[-1][1]["tok_s"], 2120)
+        self.assertEqual(fp32_ns["PUB"].events[-1][1]["tok_s"], 1200)
 
     def test_fp32_pool_does_not_project_bf16_only_rate_onto_unmeasured_fp32(self):
         # Radeon 890M-like GPU measured only bf16=900 so far; fp32 is unmeasured (~450).
@@ -392,17 +392,17 @@ class PerPrecisionThroughputTest(_Base):
         self.assertIs(fp32_ns["PUB"].events[-1][1]["tok_s_assumed"], True)
 
     def test_bf16_pool_falls_back_to_fp32_or_legacy_when_bf16_unmeasured(self):
-        hw = {"vram_gb": 43.4, "tok_s": 2120.0, "tok_s_bf16": None, "tok_s_fp32": 2120.0}
+        hw = {"vram_gb": 43.4, "tok_s": 1200.0, "tok_s_bf16": None, "tok_s_fp32": 1200.0}
         bf16_steps, bf16_ns = self._activate_hw([hw, hw], autocast="bf16")
-        self.assertEqual(bf16_steps, _assumed_fit(2120.0))
+        self.assertEqual(bf16_steps, _assumed_fit(1200.0))
         self.assertNotIn("tok_s_assumed", bf16_ns["PUB"].events[-1][1])
 
     def test_legacy_client_without_per_precision_headers_uses_tok_s_for_both(self):
-        hw = {"vram_gb": 43.4, "tok_s": 2120.0, "tok_s_bf16": None, "tok_s_fp32": None}
+        hw = {"vram_gb": 43.4, "tok_s": 1200.0, "tok_s_bf16": None, "tok_s_fp32": None}
         bf16_steps, _ = self._activate_hw([hw, hw], autocast="bf16")
         fp32_steps, _ = self._activate_hw([hw, hw], autocast="fp32")
-        self.assertEqual(bf16_steps, _assumed_fit(2120.0))
-        self.assertEqual(fp32_steps, _assumed_fit(2120.0))
+        self.assertEqual(bf16_steps, _assumed_fit(1200.0))
+        self.assertEqual(fp32_steps, _assumed_fit(1200.0))
 
     def test_emulated_bf16_gpu_in_fp32_pool_ignores_stale_bf16_rate(self):
         # gfx10xx after #338: stale emulated bf16=325, legacy omitted, fp32 unmeasured yet.
@@ -410,19 +410,19 @@ class PerPrecisionThroughputTest(_Base):
         steps_cold, ns_cold = self._activate_hw([hw_cold, hw_cold], autocast="fp32")
         self.assertEqual(steps_cold, _assumed_fit(UNMEASURED))
         self.assertIs(ns_cold["PUB"].events[-1][1]["tok_s_assumed"], True)
-        # Once fp32 is measured at 1685, fp32 pool uses 1685 rather than 325.
-        hw_warm = {"vram_gb": 21.9, "tok_s": 1685.0, "tok_s_bf16": 325.0, "tok_s_fp32": 1685.0}
+        # Once fp32 is measured at 1200, fp32 pool uses 1200 rather than 325.
+        hw_warm = {"vram_gb": 21.9, "tok_s": 1200.0, "tok_s_bf16": 325.0, "tok_s_fp32": 1200.0}
         steps_warm, ns_warm = self._activate_hw([hw_warm, hw_warm], autocast="fp32")
-        self.assertEqual(steps_warm, _assumed_fit(1685.0))
-        self.assertEqual(ns_warm["PUB"].events[-1][1]["tok_s"], 1685)
+        self.assertEqual(steps_warm, _assumed_fit(1200.0))
+        self.assertEqual(ns_warm["PUB"].events[-1][1]["tok_s"], 1200)
 
     def test_round_boundary_cap_uses_pool_precision_rate(self):
         # 1800 s left -> 1500 s usable after 300 s margin, scaled by 0.75 speed headroom.
-        hw = {"vram_gb": 43.4, "tok_s": 2120.0, "tok_s_bf16": 5100.0, "tok_s_fp32": 2120.0}
+        hw = {"vram_gb": 43.4, "tok_s": 1200.0, "tok_s_bf16": 3000.0, "tok_s_fp32": 1200.0}
         bf16_steps, _ = self._activate_hw([hw, hw], autocast="bf16", left_s=1800.0)
         fp32_steps, _ = self._activate_hw([hw, hw], autocast="fp32", left_s=1800.0)
-        expected_bf16 = int(1500 * 0.75 * 5100.0 // (BS * SEQ)) // ACCUM * ACCUM
-        expected_fp32 = int(1500 * 0.75 * 2120.0 // (BS * SEQ)) // ACCUM * ACCUM
+        expected_bf16 = min(_vram_steps(43.4), int(1500 * 0.75 * 3000.0 // (BS * SEQ)) // ACCUM * ACCUM)
+        expected_fp32 = min(_vram_steps(43.4), int(1500 * 0.75 * 1200.0 // (BS * SEQ)) // ACCUM * ACCUM)
         self.assertEqual(bf16_steps, expected_bf16)
         self.assertEqual(fp32_steps, expected_fp32)
         self.assertGreater(bf16_steps, fp32_steps)
