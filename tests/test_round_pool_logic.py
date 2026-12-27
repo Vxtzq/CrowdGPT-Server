@@ -27,7 +27,7 @@ class PoolStepsTest(unittest.TestCase):
         text = self._activation_source()
         line = next(ln.strip() for ln in text.splitlines() if ln.strip().startswith("target_steps ="))
         ns = {}
-        for base, vram, expected in ((500, 8.0, 500), (500, 1.0, 125), (500, 100.0, 2500), (4, 12.0, 6), (4, 1.0, 1)):
+        for base, vram, expected in ((500, 8.0, 500), (500, 1.0, 125), (500, 100.0, 1000), (4, 12.0, 6), (4, 100.0, 8), (4, 1.0, 1)):
             ns.update(BASE_STEPS=base, scaled_steps=int(base * max(0.25, vram / 8.0)))
             exec(line, {}, ns)
             self.assertEqual(ns["target_steps"], expected, (base, vram))
