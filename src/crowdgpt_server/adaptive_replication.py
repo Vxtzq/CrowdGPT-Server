@@ -4,7 +4,7 @@ Every volunteer starts at 100% paired cross-checking. Once an authenticated
 account builds a clean streak of verified paired passes (seeded on upgrade from
 its already-verified ``contributions`` when ``byzantine_flags == 0``), its
 pairing probability decays smoothly toward a tunable spot-check floor
-(default 100% so operators can lower it gradually via
+(default 25%, adjustable via
 ``POST /api/admin/adaptive_replication`` or ``CROWDGPT_ADAPTIVE_MIN_RATE``):
 
     P_pair(k) = 1.0                                      if k < threshold
@@ -48,6 +48,7 @@ REF_STATS_VERSION = 2
 DEFAULT_REF_LR = 1e-4
 MIN_RATE_LO = 0.01
 MIN_RATE_HI = 1.0
+DEFAULT_MIN_RATE = 0.25
 MIN_STREAK_LO = 1
 MIN_STREAK_HI = 10_000
 SOLO_WEIGHT_LO = 0.05
@@ -86,7 +87,7 @@ def _parse_float(raw, default: float, *, lo: float, hi: float) -> float:
 class AdaptiveConfig:
     enabled: bool = True
     min_streak: int = 5
-    min_rate: float = 1.0
+    min_rate: float = DEFAULT_MIN_RATE
     solo_weight: float = 1.0
     max_norm_ratio: float = 4.0
     min_profile_cos: float = 0.70
@@ -114,10 +115,15 @@ class AdaptiveConfig:
 
 def config_from_env(env: Optional[dict] = None) -> AdaptiveConfig:
     src = os.environ if env is None else env
+    rate = src.get("CROWDGPT_ADAPTIVE_MIN_RATE")
+    # Keep full pairing on an unparseable or non-finite value. An omitted or
+    # blank value selects the rollout default.
+    floor = DEFAULT_MIN_RATE if rate is None or not str(rate).strip() else _parse_float(
+        rate, 1.0, lo=MIN_RATE_LO, hi=MIN_RATE_HI)
     return AdaptiveConfig(
         enabled=_parse_bool(src.get("CROWDGPT_ADAPTIVE_REPLICATION"), True),
         min_streak=_parse_int(src.get("CROWDGPT_ADAPTIVE_MIN_STREAK"), 5, lo=MIN_STREAK_LO, hi=MIN_STREAK_HI),
-        min_rate=_parse_float(src.get("CROWDGPT_ADAPTIVE_MIN_RATE"), 1.0, lo=MIN_RATE_LO, hi=MIN_RATE_HI),
+        min_rate=floor,
         solo_weight=_parse_float(src.get("CROWDGPT_ADAPTIVE_SOLO_WEIGHT"), 1.0, lo=SOLO_WEIGHT_LO, hi=SOLO_WEIGHT_HI),
         max_norm_ratio=_parse_float(src.get("CROWDGPT_ADAPTIVE_MAX_NORM_RATIO"), 4.0, lo=1.1, hi=100.0),
         min_profile_cos=_parse_float(src.get("CROWDGPT_ADAPTIVE_MIN_PROFILE_COS"), 0.70, lo=0.0, hi=0.99),
@@ -267,7 +273,7 @@ def effective_min_streak(byzantine_flags: int, *, min_streak: int) -> int:
     return base * (1 + flags)
 
 
-def pairing_rate(streak: int, *, min_streak: int = 5, min_rate: float = 0.10,
+def pairing_rate(streak: int, *, min_streak: int = 5, min_rate: float = DEFAULT_MIN_RATE,
                  byzantine_flags: int = 0) -> float:
     """BOINC-style pairing probability in ``[min_rate, 1.0]``."""
     s = max(0, int(streak))

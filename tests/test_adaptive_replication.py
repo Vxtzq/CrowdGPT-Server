@@ -69,12 +69,12 @@ class AdaptiveReplicationPolicyTests(unittest.TestCase):
         # Existing veteran in users.json (no consecutive_valid key yet) gets immediate credit.
         veteran = {"contributions": 20, "totalTokens": 500_000_000, "byzantine_flags": 0}
         self.assertEqual(AR.effective_streak(veteran), 20)
-        self.assertAlmostEqual(AR.pairing_rate(AR.effective_streak(veteran)), 5.0 / 21.0)
+        self.assertAlmostEqual(AR.pairing_rate(AR.effective_streak(veteran), min_rate=0.10), 5.0 / 21.0)
 
         # Heavy veteran immediately reaches the 10% spot-check floor.
         heavy = {"contributions": 60, "byzantine_flags": 0}
         self.assertEqual(AR.effective_streak(heavy), 60)
-        self.assertAlmostEqual(AR.pairing_rate(AR.effective_streak(heavy)), 0.10)
+        self.assertAlmostEqual(AR.pairing_rate(AR.effective_streak(heavy), min_rate=0.10), 0.10)
 
         # Verified orchestrator submissions can also seed when users.json has fewer.
         self.assertEqual(AR.effective_streak({"contributions": 2, "byzantine_flags": 0},
@@ -500,9 +500,27 @@ class ServerAdaptiveIntegrationTests(unittest.TestCase):
                 self.assertEqual(fake_users["users"]["vet"]["stats"]["consecutive_valid"], 0)
                 self.assertTrue(fake_users["users"]["vet"]["stats"]["adaptive_must_pair"])
 
-    def test_default_floor_starts_at_100_percent_and_stepwise_lowering_works(self):
-        # Default env config starts at 100% pairing so operators can lower gradually.
-        default_cfg = AR.config_from_env({})
+    def test_default_rollout_floor_respects_streak_and_explicit_configuration(self):
+        cfg = AR.config_from_env({})
+        self.assertEqual(cfg.min_rate, 0.25)
+        self.assertEqual(AR.AdaptiveConfig().min_rate, cfg.min_rate)
+        self.assertEqual(AR.pairing_rate(4), 1.0)
+        self.assertAlmostEqual(AR.pairing_rate(5), 5 / 6)
+        self.assertAlmostEqual(AR.pairing_rate(9), 0.5)
+        self.assertEqual(AR.pairing_rate(19), 0.25)
+        self.assertEqual(AR.pairing_rate(50), 0.25)
+        for value, expected in ((" ", 0.25), ("0.4", 0.4), ("1", 1.0), ("bad", 1.0), ("nan", 1.0)):
+            self.assertEqual(AR.config_from_env({"CROWDGPT_ADAPTIVE_MIN_RATE": value}).min_rate, expected)
+        for draw, expected in ((0.249, "pair"), (0.251, "solo")):
+            user = {"consecutive_valid": 50, "byzantine_flags": 0}
+            mode, info = AR.decide_assignment(user, cfg, rand=lambda: draw)
+            self.assertEqual((mode, info["pairingRate"]), (expected, 0.25))
+        for stats in ({}, {"consecutive_valid": 4}, {"consecutive_valid": 9, "byzantine_flags": 1},
+                      {"consecutive_valid": 50, "adaptive_must_pair": True}):
+            self.assertEqual(AR.decide_assignment(stats, cfg, rand=lambda: 0.99)[0], "pair")
+
+    def test_explicit_full_pairing_and_stepwise_lowering_work(self):
+        default_cfg = AR.config_from_env({"CROWDGPT_ADAPTIVE_MIN_RATE": "1.0"})
         self.assertTrue(default_cfg.enabled)
         self.assertEqual(default_cfg.min_rate, 1.0)
 
@@ -565,7 +583,7 @@ class ServerAdaptiveIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "adaptive_config.json"
             cfg0, ov0 = AR.load_config(cfg_path, env={})
-            self.assertEqual(cfg0.min_rate, 1.0)
+            self.assertEqual(cfg0.min_rate, 0.25)
             self.assertEqual(ov0, {})
 
             AR.save_overrides(cfg_path, {"min_rate": 0.5, "min_streak": 8})
@@ -573,6 +591,8 @@ class ServerAdaptiveIntegrationTests(unittest.TestCase):
             self.assertEqual(cfg1.min_rate, 0.5)
             self.assertEqual(cfg1.min_streak, 8)
             self.assertEqual(ov1, {"min_rate": 0.5, "min_streak": 8})
+            AR.save_overrides(cfg_path, {"min_rate": 1.0})
+            self.assertEqual(AR.load_config(cfg_path, env={})[0].min_rate, 1.0)
 
             # Clearing overrides removes the file and restores env defaults.
             AR.save_overrides(cfg_path, {})
