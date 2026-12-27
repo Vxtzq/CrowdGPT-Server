@@ -3191,17 +3191,15 @@ def _pool_target_optimizer(pool: dict) -> str:
         return "adamw8bit" if native == "adamw8bit" else "adamw_fp32"
     _ub = ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU")
     _sig = pool.get("hardware_sig") or ()
-    _is_unified_pool = (
-        bool(globals().get("UNIFIED_POOL", False))
-        and globals().get("POOL_BF16", "arch") != "off"
-        and ((_sig[0] in _ub and not (len(_sig) > 10 and _sig[10]))
-             if _sig else bool(pool.get("clients")) and all(
-                 (client_hardware.get(c) or {}).get("backend") in _ub
-                 and not (client_hardware.get(c) or {}).get("engine")
-                 for c in pool["clients"]
-             ))
+    _clients = pool.get("clients") or []
+    _known = [client_hardware[c] for c in _clients if c in client_hardware]
+    _sig_ok = (not _sig) or (_sig[0] in _ub and not (len(_sig) > 10 and _sig[10]))
+    _members_ok = (bool(_known) or bool(_sig)) and all(
+        hw.get("backend") in _ub and not hw.get("engine") for hw in _known
     )
-    if _is_unified_pool:
+    if (bool(globals().get("UNIFIED_POOL", False))
+            and globals().get("POOL_BF16", "arch") != "off"
+            and _sig_ok and _members_ok):
         return "any"
     for c in pool["clients"]:
         _can_fp32, can_8bit = _client_opt_caps(c)
@@ -4410,16 +4408,13 @@ def _pool_target_autocast(pool: dict) -> str:
     if POOL_BF16 == "off": return "fp32"
     _ub = ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU")
     _sig = pool.get("hardware_sig") or ()
-    _is_unified_pool = (
-        bool(globals().get("UNIFIED_POOL", False))
-        and ((_sig[0] in _ub and not (len(_sig) > 10 and _sig[10]))
-             if _sig else bool(pool.get("clients")) and all(
-                 (client_hardware.get(c) or {}).get("backend") in _ub
-                 and not (client_hardware.get(c) or {}).get("engine")
-                 for c in pool["clients"]
-             ))
+    _clients = pool.get("clients") or []
+    _known = [client_hardware[c] for c in _clients if c in client_hardware]
+    _sig_ok = (not _sig) or (_sig[0] in _ub and not (len(_sig) > 10 and _sig[10]))
+    _members_ok = (bool(_known) or bool(_sig)) and all(
+        hw.get("backend") in _ub and not hw.get("engine") for hw in _known
     )
-    if _is_unified_pool:
+    if bool(globals().get("UNIFIED_POOL", False)) and _sig_ok and _members_ok:
         return "any"
     # If any member is native fp32, force fp32 for the whole pool.
     for c in pool["clients"]:
@@ -4463,17 +4458,15 @@ def _pool_target_deltanet_kernel(pool: dict, target_autocast: Optional[str] = No
         return "torch"
     _ub = ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU")
     _sig = pool.get("hardware_sig") or ()
-    _is_unified_pool = (
-        bool(globals().get("UNIFIED_POOL", False))
-        and globals().get("POOL_BF16", "arch") != "off"
-        and ((_sig[0] in _ub and not (len(_sig) > 10 and _sig[10]))
-             if _sig else bool(pool.get("clients")) and all(
-                 (client_hardware.get(c) or {}).get("backend") in _ub
-                 and not (client_hardware.get(c) or {}).get("engine")
-                 for c in pool.get("clients", [])
-             ))
+    _clients = pool.get("clients") or []
+    _known = [client_hardware[c] for c in _clients if c in client_hardware]
+    _sig_ok = (not _sig) or (_sig[0] in _ub and not (len(_sig) > 10 and _sig[10]))
+    _members_ok = (bool(_known) or bool(_sig)) and all(
+        hw.get("backend") in _ub and not hw.get("engine") for hw in _known
     )
-    if _is_unified_pool:
+    if (bool(globals().get("UNIFIED_POOL", False))
+            and globals().get("POOL_BF16", "arch") != "off"
+            and _sig_ok and _members_ok):
         return "auto"
     kernels = []
     hw_sig = pool.get("hardware_sig") or ()
@@ -5446,10 +5439,15 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                                       overflow_max=MATCHMAKING["POOL_OVERFLOW_MAX"],
                                       starved_s=MATCHMAKING["STARVED_ADMIT_S"]):
                 continue
-            # Never let a WebGPU browser fall back into a forming pool that already contains
-            # a non-fp32 member (e.g. a unified pool created by an fp32 peer and joined by a bf16 GPU).
-            if hw_sig[0] == "WEBGPU" and pool["hardware_sig"][0] != "WEBGPU":
+            # Keep WebGPU browsers and non-fp32 desktop peers strictly separated in both join
+            # directions even when CROWDGPT_WEBGPU_DESKTOP_FALLBACK=1 and POOL_SIZE >= 3.
+            _pool_be = (pool.get("hardware_sig") or ("",))[0]
+            if hw_sig[0] == "WEBGPU" and _pool_be != "WEBGPU":
                 if any(str((client_hardware.get(c) or {}).get("autocast") or "").lower() != "fp32"
+                       for c in pool["clients"]):
+                    continue
+            elif hw_sig[0] != "WEBGPU" and str(hw_sig[2]).lower() != "fp32":
+                if any((client_hardware.get(c) or {}).get("backend") == "WEBGPU"
                        for c in pool["clients"]):
                     continue
             strict_ok = _pools_compatible(hw_sig, pool["hardware_sig"])

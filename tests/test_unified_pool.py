@@ -162,6 +162,21 @@ class UnifiedPoolConfigTests(unittest.TestCase):
         self.assertIn('os.getenv("CROWDGPT_UNIFIED_POOL")', SOURCE)
         self.assertIn('UNIFIED_POOL = (MODEL_VERSION == "v1.7")', SOURCE)
         self.assertIn('CROWDGPT_SPEED_MATCH_MAX_RATIO', SOURCE)
+        # Execute the actual top-level env-parsing block from server.py across all combinations
+        lines = SOURCE.splitlines()
+        i0 = next(i for i, ln in enumerate(lines) if ln.startswith("_unified_raw ="))
+        block = "\n".join(lines[i0 : i0 + 7])
+        for mv, env_val, expected in (
+            ("v1.7", "", True),
+            ("v1.6", "", False),
+            ("v1.7", "0", False),
+            ("v1.7", "false", False),
+            ("v1.6", "1", True),
+            ("v1.6", "on", True),
+        ):
+            env_ns = {"MODEL_VERSION": mv, "os": SimpleNamespace(getenv=lambda _k, v=env_val: v)}
+            exec(block, env_ns)
+            self.assertIs(env_ns["UNIFIED_POOL"], expected, (mv, env_val))
 
     def test_pool_bf16_off_disables_unified_pool_and_forces_fp32_torch(self):
         ns = _make_ns(unified=True, pool_bf16="off")
@@ -271,10 +286,70 @@ class UnifiedPoolMatchingTests(unittest.TestCase):
         self.assertEqual((p_w2["target_autocast"], p_w2["target_optimizer"], p_w2["target_deltanet_kernel"]),
                          ("fp32", "adamw_fp32", "torch"))
 
+        # crowdgpt-rs+crowdgpt-rs stays isolated and keeps exact legacy targets!
+        ns["client_hardware"]["rs2"] = _hw(backend="CUDA", engine="crowdgpt-rs/0.2.0", ip="3.3.3.5")
+        p_r1 = ns["_matchmake"]("rs")
+        p_r2 = ns["_matchmake"]("rs2")
+        self.assertEqual(p_r2["pool_id"], p_r1["pool_id"])
+        self.assertEqual((p_r2["target_autocast"], p_r2["target_optimizer"], p_r2["target_deltanet_kernel"]),
+                         ("bf16", "adamw8bit", "fla"))
+
         # Same-actor guard still blocks cross-backend pairing from one IP
         p_py = ns["_matchmake"]("py")
         p_same = ns["_matchmake"]("same_ip")
         self.assertNotEqual(p_py["pool_id"], p_same["pool_id"])
+
+    def test_webgpu_desktop_fallback_never_gets_unified_targets_or_mixes_with_bf16_peers(self):
+        # 1. WebGPU joining a desktop fp32 pool keeps strict ("fp32", "adamw_fp32", "torch") targets
+        ns = _make_ns(unified=True, webgpu_fallback=True, fallback_wait_s=60)
+        now = time.time()
+        ns["client_hardware"]["mps"] = _hw(
+            backend="MPS", gpu="Apple M1 Max", cc="", autocast="fp32",
+            optim="adamw8bit", can_8bit=True, dn="torch", compiled=False, ip="10.1.0.1",
+        )
+        ns["client_hardware"]["web"] = _hw(
+            backend="WEBGPU", autocast="fp32", optim="adamw_fp32", can_8bit=False,
+            dn="torch", compiled=False, recipe="desktop-v2", ip="10.1.0.2",
+        )
+        p_mps = ns["_matchmake"]("mps")
+        p_mps["created_at"] = now - 120
+        joined = ns["_matchmake"]("web")
+        self.assertEqual(joined["pool_id"], p_mps["pool_id"])
+        self.assertEqual((joined["target_autocast"], joined["target_optimizer"], joined["target_deltanet_kernel"]),
+                         ("fp32", "adamw_fp32", "torch"))
+
+        # 2. With POOL_SIZE=3, a BF16 GPU cannot join a CPU+WebGPU pool, nor can WebGPU join CPU+BF16
+        ns3 = _make_ns(unified=True, webgpu_fallback=True, fallback_wait_s=10)
+        ns3["MATCHMAKING"]["POOL_SIZE"] = 3
+        ns3["client_hardware"]["cpu"] = _hw(
+            backend="CPU", gpu="", cc="", autocast="fp32", optim="adamw_fp32", can_8bit=False,
+            dn="torch", compiled=False, tok_s_fp32=150.0, ip="10.2.0.1",
+        )
+        ns3["client_hardware"]["web"] = _hw(
+            backend="WEBGPU", autocast="fp32", optim="adamw_fp32", can_8bit=False,
+            dn="torch", compiled=False, recipe="desktop-v2", tok_s_fp32=150.0, ip="10.2.0.2",
+        )
+        ns3["client_hardware"]["r4090"] = _hw(
+            backend="CUDA", gpu="RTX 4090", cc="sm_89", autocast="bf16",
+            tok_s_bf16=9600.0, ip="10.2.0.3",
+        )
+        # Pool A: CPU + WebGPU forming (2/3) -> BF16 4090 must NOT join it
+        ns3["pools"]["p_cw"] = {
+            "pool_id": "p_cw", "clients": ["cpu", "web"],
+            "hardware_sig": ns3["_hw_signature"]("cpu"),
+            "status": "forming", "created_at": now - 120, "last_activity": now, "round": 1, "deltas": {},
+        }
+        p_4090 = ns3["_matchmake"]("r4090")
+        self.assertNotEqual(p_4090["pool_id"], "p_cw")
+        # Pool B: CPU + 4090 forming (2/3) -> WebGPU must NOT join it
+        ns3["pools"]["p_c4"] = {
+            "pool_id": "p_c4", "clients": ["cpu", "r4090"],
+            "hardware_sig": ns3["_hw_signature"]("cpu"),
+            "status": "forming", "created_at": now - 120, "last_activity": now, "round": 1, "deltas": {},
+        }
+        ns3["pools"].pop("p_cw")
+        p_web = ns3["_matchmake"]("web")
+        self.assertNotEqual(p_web["pool_id"], "p_c4")
 
     def test_force_fp32_arch_preserves_bf16_for_datacenter_and_mi350x_under_unified_pool(self):
         ns_u = _make_ns(unified=True)
