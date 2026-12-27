@@ -413,6 +413,64 @@ class MatchmakeHookTests(unittest.TestCase):
         self.assertNotEqual(got["pool_id"], "p1")
 
 
+class AdaptiveSoloRescueTests(unittest.TestCase):
+    def _ns(self, with_helper=True):
+        import secrets
+        ns = MatchmakeHookTests("test_matchmake_hands_out_the_seat")._ns(with_helper=with_helper)
+        ns["secrets"] = secrets
+        ns["activated"] = []
+
+        def _activate(pool):
+            pool["status"] = "training"
+            pool["task_id"] = f"t_{pool['pool_id']}"
+            ns["db"]["tasks"][pool["task_id"]] = {"round": pool["round"]}
+            ns["activated"].append(pool["pool_id"])
+            return True
+
+        ns["_activate_pool"] = _activate
+        _load(("_adaptive_solo_start",), ns)
+        return ns
+
+    def test_adaptive_solo_takes_open_rescue_seat_and_preserves_solo_grant(self):
+        ns = self._ns()
+        got = ns["_adaptive_solo_start"](C)
+        self.assertEqual(got["pool_id"], "p1")
+        self.assertEqual(ns["pools"]["p1"]["clients"], [A, C])
+        self.assertFalse(got.get("adaptive_solo"))
+        self.assertIs(ns["pools"]["p1"]["rescue"]["open"], False)
+        self.assertEqual(ns["pools"]["p1"]["rescue"]["by"], C)
+        self.assertEqual(ns["activated"], [])
+
+    def test_adaptive_solo_rescue_releases_existing_forming_pool(self):
+        ns = self._ns()
+        forming = {"pool_id": "p_form", "status": "forming", "round": 7, "clients": [C], "deltas": {}}
+        ns["pools"]["p_form"] = forming
+        ns["client_pool_map"][C] = "p_form"
+        got = ns["_adaptive_solo_start"](C)
+        self.assertEqual(got["pool_id"], "p1")
+        self.assertNotIn("p_form", ns["pools"])
+        self.assertEqual(ns["client_pool_map"][C], "p1")
+        self.assertFalse(got.get("adaptive_solo"))
+
+    def test_adaptive_solo_starts_solo_when_no_rescue_seat_fits(self):
+        ns = self._ns()
+        ns["pools"]["p1"]["rescue"]["deadline"] = time.time() + 600   # C needs ~25 min
+        got = ns["_adaptive_solo_start"](C)
+        self.assertNotEqual(got["pool_id"], "p1")
+        self.assertTrue(got.get("adaptive_solo"))
+        self.assertEqual(got["status"], "training")
+        self.assertEqual(got["clients"], [C])
+        self.assertEqual(ns["pools"]["p1"]["clients"], [A])
+        self.assertIs(ns["pools"]["p1"]["rescue"]["open"], True)
+
+    def test_adaptive_solo_without_rescue_helper_unchanged(self):
+        ns = self._ns(with_helper=False)
+        got = ns["_adaptive_solo_start"](C)
+        self.assertNotEqual(got["pool_id"], "p1")
+        self.assertTrue(got.get("adaptive_solo"))
+        self.assertEqual(ns["pools"]["p1"]["clients"], [A])
+
+
 
 class CleanupTickTests(unittest.TestCase):
     def setUp(self):
