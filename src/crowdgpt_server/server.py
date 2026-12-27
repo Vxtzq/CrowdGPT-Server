@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.36"
+SERVER_VERSION = "3.37"
 
 import numpy as np
 import torch
@@ -395,11 +395,11 @@ CROWDGPT_WEIGHT_EMA_DECAY = 0.95
 CROWDGPT_WEIGHT_EMA_MIN_DT = 0.5
 
 # Fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online mode
-# (default 100M tokens = ~200 true DiLoCo outer steps per 20B tokens, using server-assigned
-# pool token bounds). Keeps outer-step lag bounded under high solo throughput (~400M+ tok/h)
-# and triggers a clean outer-momentum reset when upgraded from 50M. Set
+# (default 75M tokens = ~267 true DiLoCo outer steps per 20B tokens, using server-assigned
+# pool token bounds). Balances fast learning pace with bounded outer-step lag under 2x
+# capped pools and triggers a clean outer-momentum reset when upgraded from 100M. Set
 # CROWDGPT_ONLINE_STEP_TOKENS=0 to fall back to the legacy adaptive round-EMA denominator.
-ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "100000000") or 0)
+ONLINE_STEP_TOKENS = int(os.getenv("CROWDGPT_ONLINE_STEP_TOKENS", "75000000") or 0)
 
 # Denominator for the legacy adaptive online per-pool scale (when ONLINE_STEP_TOKENS == 0).
 TARGET_TOKENS_PER_ROUND = 200_000_000
@@ -2262,13 +2262,13 @@ def _env_float(name, default):
 ONLINE_AGG_MAX_BATCH = max(1, _env_int("CROWDGPT_ONLINE_AGG_MAX_BATCH", 8))
 OUTER_MEMMAP_EVICT_BELOW_GB = _env_float("CROWDGPT_OUTER_EVICT_BELOW_GB", 3.5)
 # Smooth async staleness damping for online pools:
-#   scale = 1 / (1 + max(lag_steps / half_steps, outer_lag / half_outer)).
-# At half_steps=32 and half_outer=1.0, fresh pools keep 80-100% weight while deltas trained
-# against weights several full DiLoCo outer steps behind are damped proportionally to true
-# model movement (even when high solo throughput pushes 32 updates to 3-5 outer steps).
-# Set either half-life to 0 to disable that component.
+# When true outer-step movement (`outer_lag`) is known and STALE_DAMP_HALF_OUTER > 0,
+#   scale = 1 / (1 + outer_lag / half_outer)
+# so smaller bounded pools are not double-penalized by raw update count. Falls back to
+# update-count damping `1 / (1 + lag_steps / half_steps)` when `outer_lag` is unavailable
+# (e.g. immediately after a restart) or when STALE_DAMP_HALF_OUTER <= 0.
 STALE_DAMP_HALF_STEPS = _env_float("CROWDGPT_STALE_DAMP_HALF_STEPS", 32.0)
-STALE_DAMP_HALF_OUTER = _env_float("CROWDGPT_STALE_DAMP_HALF_OUTER", 1.0)
+STALE_DAMP_HALF_OUTER = _env_float("CROWDGPT_STALE_DAMP_HALF_OUTER", 1.5)
 # FL_CONFIG is built before _env_float exists; apply the env overrides here.
 FL_CONFIG["MAX_DELTA_APPLY_NORM"] = _env_float("CROWDGPT_MAX_DELTA_APPLY_NORM",
                                                FL_CONFIG["MAX_DELTA_APPLY_NORM"])
@@ -4924,6 +4924,10 @@ def _client_locked_in_pool(client_key: str) -> bool:
 def _adaptive_solo_start(client_key: str) -> dict:
     """Create or reuse a single-client forming pool and activate it as adaptive-solo.
 
+    Checks compatible open rescue seats first so a half-done paired pool does not lose
+    its partner's delivered delta; returning a rescued paired pool leaves
+    ``adaptive_solo`` unset so the caller preserves the client's pending solo grant.
+
     Caller holds ``pool_lock``.
     """
     hw_sig = _hw_signature(client_key)
@@ -4944,6 +4948,13 @@ def _adaptive_solo_start(client_key: str) -> dict:
             pass
         else:
             pool = None
+    # A half-done paired pool's open rescue seat takes priority over starting a solo pool:
+    # its partner's work is already paid for, and returning it preserves this client's solo grant.
+    _rescue = globals().get("_take_rescue_seat")
+    if callable(_rescue):
+        rescued = _rescue(client_key, hw_sig, pool)
+        if rescued is not None:
+            return rescued
     created = False
     if pool is None:
         pool_id = f"p{int(time.time()*1000)}_{secrets.token_hex(3)}"
@@ -10025,32 +10036,31 @@ def _stale_pool_scale(weight_step: Optional[int], cur_step: int,
                       outer_lag: Optional[float] = None) -> float:
     """Smoothly damp online deltas trained from stale base weights.
 
-    Computes ``1 / (1 + max(lag_updates / half_steps, outer_lag / half_outer))`` so
-    staleness tracks true DiLoCo outer-step movement whenever ``outer_lag`` is known
-    while preserving update-count damping across restarts (when ``outer_lag`` is None).
+    When ``outer_lag`` (accumulated DiLoCo outer-step movement since ``weight_step``)
+    is known and ``STALE_DAMP_HALF_OUTER > 0``, damps purely by
+    ``1 / (1 + outer_lag / half_outer)`` so bounded small pools are not
+    double-penalized by raw update count.  Falls back to update-count damping
+    ``1 / (1 + lag_updates / half_steps)`` when ``outer_lag`` is unavailable
+    (e.g. across restarts) or when ``STALE_DAMP_HALF_OUTER <= 0``.
     """
     half_steps = float(globals().get("STALE_DAMP_HALF_STEPS", 32.0))
-    half_outer = float(globals().get("STALE_DAMP_HALF_OUTER", 1.0))
-    lag_term = 0.0
-    if half_steps > 0.0 and weight_step is not None:
-        try:
-            lag = max(0, int(cur_step) - int(weight_step))
-        except (TypeError, ValueError):
-            lag = 0
-        if lag > 0:
-            lag_term = lag / half_steps
-    outer_term = 0.0
+    half_outer = float(globals().get("STALE_DAMP_HALF_OUTER", 1.5))
     if half_outer > 0.0 and outer_lag is not None:
         try:
             ol = float(outer_lag)
-            if ol == ol and ol != float("inf") and ol > 0.0:
-                outer_term = ol / half_outer
+            if ol == ol and ol != float("inf") and ol != float("-inf"):
+                return 1.0 if ol <= 0.0 else 1.0 / (1.0 + ol / half_outer)
         except (TypeError, ValueError):
             pass
-    penalty = max(lag_term, outer_term)
-    if penalty <= 0.0:
+    if half_steps <= 0.0 or weight_step is None:
         return 1.0
-    return 1.0 / (1.0 + penalty)
+    try:
+        lag = max(0, int(cur_step) - int(weight_step))
+    except (TypeError, ValueError):
+        return 1.0
+    if lag <= 0:
+        return 1.0
+    return 1.0 / (1.0 + lag / half_steps)
 
 
 def apply_round_aggregation(ready_pool_list: List[dict]):

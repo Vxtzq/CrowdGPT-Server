@@ -625,30 +625,38 @@ class OnlineThroughputAndStalenessTests(unittest.TestCase):
         ns["STALE_DAMP_HALF_STEPS"] = 0.0
         self.assertAlmostEqual(fn(3000, 3100), 1.0)
 
-    def test_stale_pool_scale_damps_by_outer_lag_when_exceeding_update_lag(self):
+    def test_stale_pool_scale_prefers_outer_lag_and_falls_back_to_update_lag(self):
         ns = _load_server_funcs(("_stale_pool_scale",), {
             "Optional": Optional,
             "STALE_DAMP_HALF_STEPS": 32.0,
-            "STALE_DAMP_HALF_OUTER": 1.0,
+            "STALE_DAMP_HALF_OUTER": 1.5,
         })
         fn = ns["_stale_pool_scale"]
-        # 16 updates lag (term 0.5) vs 3.0 outer steps lag (term 3.0) -> outer lag dominates.
-        self.assertAlmostEqual(fn(3084, 3100, 3.0), 0.25, places=6)
-        # 32 updates lag (term 1.0) vs 0.2 outer steps lag (term 0.2) -> update lag dominates.
-        self.assertAlmostEqual(fn(3068, 3100, 0.2), 0.5, places=6)
-        # None / NaN / inf outer lag safely falls back to update-count damping.
+        # 16 updates lag vs 3.0 outer steps lag -> damped purely by outer_lag (half_outer=1.5).
+        self.assertAlmostEqual(fn(3084, 3100, 3.0), 1.0 / 3.0, places=6)
+        # 32 updates lag (would be 0.5 by update count) vs 0.2 outer steps lag -> outer_lag
+        # avoids double-damping bounded small pools.
+        self.assertAlmostEqual(fn(3068, 3100, 0.2), 1.0 / (1.0 + 0.2 / 1.5), places=6)
+        # Zero outer_lag returns 1.0 without falling back to update count.
+        self.assertAlmostEqual(fn(3068, 3100, 0.0), 1.0, places=6)
+        # None / NaN / +/-inf outer lag safely falls back to update-count damping.
         self.assertAlmostEqual(fn(3068, 3100, None), 0.5, places=6)
         self.assertAlmostEqual(fn(3068, 3100, float("nan")), 0.5, places=6)
         self.assertAlmostEqual(fn(3068, 3100, float("inf")), 0.5, places=6)
-        # Setting STALE_DAMP_HALF_OUTER=0 disables outer-lag damping only.
+        self.assertAlmostEqual(fn(3068, 3100, float("-inf")), 0.5, places=6)
+        # Disabling update-count damping still damps by outer_lag when known.
+        ns["STALE_DAMP_HALF_STEPS"] = 0.0
+        self.assertAlmostEqual(fn(3084, 3100, 3.0), 1.0 / 3.0, places=6)
+        # Setting STALE_DAMP_HALF_OUTER=0 disables outer-lag damping and falls back to updates.
+        ns["STALE_DAMP_HALF_STEPS"] = 32.0
         ns["STALE_DAMP_HALF_OUTER"] = 0.0
         self.assertAlmostEqual(fn(3084, 3100, 4.0), 1.0 / 1.5, places=6)
         # Setting both half-lives to 0 disables staleness damping completely.
         ns["STALE_DAMP_HALF_STEPS"] = 0.0
         self.assertAlmostEqual(fn(3084, 3100, 4.0), 1.0, places=6)
-        # Verify apply_round_aggregation wires _pool_lag outer_lag into _stale_pool_scale.
+        # Verify default half-life and apply_round_aggregation wiring in server.py.
         src = SERVER_PY.read_text(encoding="utf-8")
-        self.assertIn("STALE_DAMP_HALF_OUTER = _env_float(", src)
+        self.assertIn('STALE_DAMP_HALF_OUTER = _env_float("CROWDGPT_STALE_DAMP_HALF_OUTER", 1.5)', src)
         self.assertIn("_, _ol = _lfn(_ws, step_before)", src)
         self.assertIn("_sfn(_ws, step_before, _ol)", src)
 
