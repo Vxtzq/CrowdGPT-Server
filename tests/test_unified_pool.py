@@ -1,0 +1,387 @@
+"""Tests for unified Crowd-v1.7 pool matchmaking, native targets, speed affinity, and telemetry."""
+
+import ast
+import logging
+import math
+import re
+import secrets
+import threading
+import time
+import unittest
+from typing import Dict, List, Optional, Tuple
+
+from crowdgpt_server import pool_policy as POOL_POLICY
+from server_source import SERVER_PY as SERVER
+
+SOURCE = SERVER.read_text(encoding="utf-8")
+TREE = ast.parse(SOURCE, filename=str(SERVER))
+
+
+def _load(names, ns):
+    body = []
+    for node in TREE.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+            cloned = ast.copy_location(node, node)
+            cloned.decorator_list = []
+            body.append(cloned)
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(SERVER), "exec"), ns)
+    return ns
+
+
+def _make_ns(unified=True, pool_bf16="arch", model_version="v1.7", fallback_wait_s=90,
+             speed_max_ratio=4.0, round_left=7200.0, webgpu_fallback=False):
+    log = logging.getLogger("test_unified_pool")
+    log.addHandler(logging.NullHandler())
+    activated = []
+    ns = {
+        "Optional": Optional, "Dict": Dict, "List": List, "Tuple": Tuple,
+        "math": math, "re": re, "time": time, "secrets": secrets, "log": log,
+        "MODEL_VERSION": model_version,
+        "POOL_BF16": pool_bf16,
+        "UNIFIED_POOL": unified,
+        "WEBGPU_DESKTOP_FALLBACK": webgpu_fallback,
+        "POOL_POLICY": POOL_POLICY,
+        "ORCH": None,
+        "pool_lock": threading.Lock(),
+        "pools": {},
+        "client_pool_map": {},
+        "client_hardware": {},
+        "round_state": {"current_round": 1},
+        "db": {"tasks": {}},
+        "_WAITERS": {},
+        "ROUND_END_MARGIN_S": 300,
+        "ROUND_END_MIN_TRAIN_S": 600,
+        "_round_time_left_s": lambda: round_left,
+        "CROSS_CHECK": {
+            "TARGET_LOCAL_STEPS": 500,
+            "TARGET_BATCH_SIZE": 2,
+            "TARGET_ACCUM_STEPS": 8,
+            "TARGET_AUTOCAST": "any",
+            "TARGET_OPTIMIZER": "any",
+        },
+        "MODEL_CONFIG": {"maxSeqLen": 4096},
+        "MATCHMAKING": {
+            "POOL_SIZE": 2,
+            "POOL_OVERFLOW_MAX": 0,
+            "STARVED_ADMIT_S": 600,
+            "FORMING_TIMEOUT_S": 1800,
+            "FALLBACK_WAIT_S": fallback_wait_s,
+            "V17_FAST_WAIT_S": 180,
+            "V17_PEER_GRACE_S": 90,
+            "SPEED_MATCH_MAX_RATIO": speed_max_ratio,
+            "POOL_COMPLETE_S": 75 * 60,
+            "STEP_BUDGET_FRACTION": 0.6,
+            "ROUND_BUDGET_FRACTION": 0.75,
+            "RESCUE_BUDGET_FRACTION": 0.75,
+            "RESCUE_DL_MARGIN_S": 300,
+            "RESCUE_ENABLED": True,
+            "UNMEASURED_TOK_S": 450.0,
+            "UNMEASURED_CPU_TOK_S": 150.0,
+        },
+        "POWER": {"JOIN_ANY_POOL": False},
+        "CROWDGPT_MAX_STALE_STEPS": 64,
+        "LEGACY_CLIENT_LR": 1e-4,
+        "HF_ENABLED": True,
+        "HF_REPO_ID": "CrowdGPT/Crowd-v1.7",
+        "global_step": 100,
+        "_persist_pool_created": lambda p: None,
+        "_persist_pool_join": lambda p, c: None,
+        "_persist_pool_removed": lambda pid: None,
+        "_starved_peer_waiting": lambda p: False,
+        "_activated": activated,
+    }
+    _load((
+        "_gpu_arch_class", "_gpu_card_class", "_gpu_display_class", "_pool_hardware_breakdown",
+        "_compute_cap_for", "_pool_ccs", "_pool_archs", "_pool_cards",
+        "_client_opt_caps", "_norm_opt", "_pool_target_optimizer",
+        "_hw_signature", "_pools_compatible", "_autocast_rank",
+        "_pool_target_autocast", "_pool_target_deltanet_kernel", "_v17_match_cost",
+        "_training_targets", "_measured_tok_s", "_effective_tok_s", "_throughput_step_cap",
+        "_mark_waiting", "_clear_waiting", "_waited_s",
+        "_matchmake", "_rescue_seat_fits",
+    ), ns)
+
+    def same_actor(pool, ck):
+        my_ip = (ns["client_hardware"].get(ck) or {}).get("client_ip")
+        for c in pool["clients"]:
+            if c == ck:
+                return True
+            if my_ip and (ns["client_hardware"].get(c) or {}).get("client_ip") == my_ip:
+                return True
+        return False
+
+    def activate(pool):
+        pool["status"] = "training"
+        pool["target_autocast"] = ns["_pool_target_autocast"](pool)
+        pool["target_optimizer"] = ns["_pool_target_optimizer"](pool)
+        pool["target_deltanet_kernel"] = ns["_pool_target_deltanet_kernel"](pool, pool["target_autocast"])
+        pool["task_id"] = f"t_{pool['pool_id']}"
+        ns["db"]["tasks"][pool["task_id"]] = {"round": 1}
+        activated.append(pool)
+
+    ns["_pool_contains_same_actor"] = same_actor
+    ns["_activate_pool"] = activate
+    return ns
+
+
+def _hw(backend="CUDA", gpu="NVIDIA GeForce RTX 4090", cc="sm_89", autocast="bf16",
+        optim="adamw8bit", can_8bit=True, dn="fla", compiled=True, ip="1.1.1.1",
+        tok_s=None, tok_s_bf16=None, tok_s_fp32=None, engram=True, engine="", recipe=""):
+    d = {
+        "backend": backend, "bs": 2, "bs_declared": 2, "vram_gb": 24.0,
+        "gpu": gpu, "compute_cap": cc, "autocast": autocast, "optim": optim,
+        "optim_can_fp32": True, "optim_can_8bit": can_8bit,
+        "deltanet_kernel": dn, "compiled": compiled, "engram": engram,
+        "client_ip": ip, "engine": engine,
+        "tok_s": tok_s, "tok_s_bf16": tok_s_bf16, "tok_s_fp32": tok_s_fp32,
+        "supports_target_lr": True, "supports_target_warmup": True,
+    }
+    if recipe:
+        d["train_recipe"] = recipe
+    return d
+
+
+class UnifiedPoolConfigTests(unittest.TestCase):
+    def test_server_defaults_unified_pool_on_for_v17_and_off_for_v16(self):
+        self.assertIn('os.getenv("CROWDGPT_UNIFIED_POOL")', SOURCE)
+        self.assertIn('UNIFIED_POOL = (MODEL_VERSION == "v1.7")', SOURCE)
+        self.assertIn('CROWDGPT_SPEED_MATCH_MAX_RATIO', SOURCE)
+
+    def test_pool_bf16_off_disables_unified_pool_and_forces_fp32_torch(self):
+        ns = _make_ns(unified=True, pool_bf16="off")
+        ns["client_hardware"]["a"] = _hw(backend="CUDA", ip="1.0.0.1")
+        ns["client_hardware"]["b"] = _hw(backend="ROCM", gpu="AMD Radeon AI PRO R9700", cc="gfx_unknown", ip="1.0.0.2")
+        self.assertFalse(ns["_pools_compatible"](ns["_hw_signature"]("a"), ns["_hw_signature"]("b")))
+        pool = {"clients": ["a", "b"], "hardware_sig": ns["_hw_signature"]("a")}
+        self.assertEqual(ns["_pool_target_autocast"](pool), "fp32")
+        self.assertEqual(ns["_pool_target_deltanet_kernel"](pool, "fp32"), "torch")
+
+
+class UnifiedPoolMatchingTests(unittest.TestCase):
+    def test_cross_vendor_cross_gen_cross_prec_cross_opt_pair_immediately_with_native_targets(self):
+        ns = _make_ns(unified=True)
+        ns["client_hardware"]["u_cuda"] = _hw(
+            backend="CUDA", gpu="NVIDIA GeForce RTX 5090", cc="sm_120",
+            autocast="bf16", optim="adamw8bit", can_8bit=True, dn="fla", compiled=True,
+            tok_s_bf16=12800.0, ip="10.0.0.1",
+        )
+        ns["client_hardware"]["u_rocm"] = _hw(
+            backend="ROCM", gpu="AMD Radeon AI PRO R9700", cc="gfx_unknown",
+            autocast="bf16", optim="adamw_fp32", can_8bit=False, dn="torch", compiled=False,
+            tok_s_bf16=3700.0, ip="10.0.0.2",
+        )
+        p1 = ns["_matchmake"]("u_cuda")
+        self.assertEqual(p1["status"], "forming")
+        p2 = ns["_matchmake"]("u_rocm")
+        self.assertEqual(p2["pool_id"], p1["pool_id"])
+        self.assertEqual(p2["status"], "training")
+        # Neither side is downgraded!
+        self.assertEqual(p2["target_autocast"], "any")
+        self.assertEqual(p2["target_optimizer"], "any")
+        self.assertEqual(p2["target_deltanet_kernel"], "auto")
+        self.assertEqual(ns["_v17_match_cost"](p1, "u_rocm"), 0)
+
+    def test_bf16_cuda_and_fp32_mps_pair_with_native_paths(self):
+        ns = _make_ns(unified=True)
+        ns["client_hardware"]["u_3060"] = _hw(
+            backend="CUDA", gpu="NVIDIA GeForce RTX 3060", cc="sm_86",
+            autocast="bf16", optim="adamw8bit", dn="fla", tok_s_bf16=2280.0, ip="10.0.1.1",
+        )
+        ns["client_hardware"]["u_mps"] = _hw(
+            backend="MPS", gpu="Apple M1 Max", cc="",
+            autocast="fp32", optim="adamw8bit", dn="torch", compiled=False,
+            tok_s_fp32=760.0, ip="10.0.1.2",
+        )
+        p1 = ns["_matchmake"]("u_3060")
+        p2 = ns["_matchmake"]("u_mps")
+        self.assertEqual(p2["pool_id"], p1["pool_id"])
+        self.assertEqual(p2["status"], "training")
+        self.assertEqual((p2["target_autocast"], p2["target_optimizer"], p2["target_deltanet_kernel"]),
+                         ("any", "any", "auto"))
+
+    def test_hard_boundaries_still_enforced_under_unified_pool(self):
+        ns = _make_ns(unified=True, webgpu_fallback=False)
+        ns["client_hardware"]["py"] = _hw(backend="CUDA", ip="1.1.1.1")
+        ns["client_hardware"]["same_ip"] = _hw(backend="ROCM", gpu="RX 9070 XT", ip="1.1.1.1")
+        ns["client_hardware"]["no_engram"] = _hw(backend="CUDA", engram=False, ip="2.2.2.2")
+        ns["client_hardware"]["rs"] = _hw(backend="CUDA", engine="crowdgpt-rs/0.2.0", ip="3.3.3.3")
+        ns["client_hardware"]["web_v2"] = _hw(
+            backend="WEBGPU", autocast="fp32", optim="adamw_fp32", can_8bit=False,
+            dn="torch", compiled=False, recipe="desktop-v2", ip="4.4.4.4",
+        )
+        ns["client_hardware"]["web_old"] = _hw(
+            backend="WEBGPU", autocast="fp32", optim="adamw_fp32", can_8bit=False,
+            dn="torch", compiled=False, recipe="desktop", ip="5.5.5.5",
+        )
+        s_py = ns["_hw_signature"]("py")
+        self.assertFalse(ns["_pools_compatible"](ns["_hw_signature"]("no_engram"), s_py, allow_fallback=True))
+        self.assertFalse(ns["_pools_compatible"](ns["_hw_signature"]("rs"), s_py, allow_fallback=True))
+        self.assertFalse(ns["_pools_compatible"](ns["_hw_signature"]("web_v2"), s_py, allow_fallback=True))
+        self.assertFalse(ns["_pools_compatible"](ns["_hw_signature"]("web_old"), s_py, allow_fallback=True))
+
+        # Same-actor guard still blocks cross-backend pairing from one IP
+        p_py = ns["_matchmake"]("py")
+        p_same = ns["_matchmake"]("same_ip")
+        self.assertNotEqual(p_py["pool_id"], p_same["pool_id"])
+
+    def test_speed_affinity_prefers_similar_throughput_and_holds_extreme_mismatch_briefly(self):
+        ns = _make_ns(unified=True, fallback_wait_s=90, speed_max_ratio=4.0)
+        now = time.time()
+        ns["client_hardware"]["cpu"] = _hw(
+            backend="CPU", gpu="", cc="", autocast="fp32", optim="adamw_fp32", can_8bit=False,
+            dn="torch", compiled=False, tok_s_fp32=150.0, ip="10.0.2.1",
+        )
+        ns["client_hardware"]["r5090"] = _hw(
+            backend="CUDA", gpu="NVIDIA GeForce RTX 5090", cc="sm_120",
+            autocast="bf16", tok_s_bf16=12800.0, ip="10.0.2.2",
+        )
+        # Fresh CPU + fresh 5090 (85x speed gap) holds up to FALLBACK_WAIT_S
+        p_cpu = ns["_matchmake"]("cpu")
+        p_5090 = ns["_matchmake"]("r5090")
+        self.assertNotEqual(p_cpu["pool_id"], p_5090["pool_id"])
+        self.assertEqual(p_5090["status"], "forming")
+
+        # When a closer-speed peer arrives (R9700 at 3700 tok/s, 3.46x <= 4.0x), it joins the 5090 immediately!
+        ns["client_hardware"]["r9700"] = _hw(
+            backend="ROCM", gpu="AMD Radeon AI PRO R9700", cc="gfx_unknown",
+            autocast="bf16", optim="adamw_fp32", can_8bit=False, dn="fla",
+            tok_s_bf16=3700.0, ip="10.0.2.3",
+        )
+        joined = ns["_matchmake"]("r9700")
+        self.assertEqual(joined["pool_id"], p_5090["pool_id"])
+        self.assertEqual(joined["status"], "training")
+
+        # After FALLBACK_WAIT_S (90s), even an extreme mismatch pairs so the CPU never starves
+        p_cpu["created_at"] = now - 100
+        ns["client_hardware"]["r4090"] = _hw(
+            backend="CUDA", gpu="NVIDIA GeForce RTX 4090", cc="sm_89",
+            autocast="bf16", tok_s_bf16=9600.0, ip="10.0.2.4",
+        )
+        paired_cpu = ns["_matchmake"]("r4090")
+        self.assertEqual(paired_cpu["pool_id"], p_cpu["pool_id"])
+        self.assertEqual(paired_cpu["status"], "training")
+
+    def test_unmeasured_gpu_pairs_immediately_with_measured_gpu(self):
+        ns = _make_ns(unified=True, fallback_wait_s=90, speed_max_ratio=4.0)
+        ns["client_hardware"]["measured"] = _hw(
+            backend="CUDA", gpu="RTX 5090", cc="sm_120", tok_s_bf16=12800.0, ip="10.0.3.1",
+        )
+        ns["client_hardware"]["fresh_gpu"] = _hw(
+            backend="ROCM", gpu="RX 9070 XT", cc="gfx_unknown", ip="10.0.3.2",
+        )
+        p1 = ns["_matchmake"]("measured")
+        p2 = ns["_matchmake"]("fresh_gpu")
+        self.assertEqual(p2["pool_id"], p1["pool_id"])
+        self.assertEqual(p2["status"], "training")
+
+    def test_starved_slow_pool_is_prioritized_over_newer_fast_pool(self):
+        ns = _make_ns(unified=True, fallback_wait_s=90, speed_max_ratio=4.0)
+        now = time.time()
+        ns["client_hardware"]["old_cpu"] = _hw(
+            backend="CPU", gpu="", cc="", autocast="fp32", optim="adamw_fp32", can_8bit=False,
+            dn="torch", compiled=False, tok_s_fp32=150.0, ip="10.0.4.1",
+        )
+        ns["client_hardware"]["new_4090"] = _hw(
+            backend="CUDA", gpu="RTX 4090", cc="sm_89", tok_s_bf16=9600.0, ip="10.0.4.2",
+        )
+        ns["client_hardware"]["joiner"] = _hw(
+            backend="CUDA", gpu="RTX 5090", cc="sm_120", tok_s_bf16=12800.0, ip="10.0.4.3",
+        )
+        ns["pools"]["p_cpu"] = {
+            "pool_id": "p_cpu", "clients": ["old_cpu"], "hardware_sig": ns["_hw_signature"]("old_cpu"),
+            "status": "forming", "created_at": now - 700, "last_activity": now, "round": 1, "deltas": {},
+        }
+        ns["pools"]["p_4090"] = {
+            "pool_id": "p_4090", "clients": ["new_4090"], "hardware_sig": ns["_hw_signature"]("new_4090"),
+            "status": "forming", "created_at": now - 10, "last_activity": now, "round": 1, "deltas": {},
+        }
+        joined = ns["_matchmake"]("joiner")
+        self.assertEqual(joined["pool_id"], "p_cpu")
+        self.assertEqual(joined["status"], "training")
+
+    def test_tier0_within_2x_speed_uses_fifo_and_beats_slower_tier1(self):
+        ns = _make_ns(unified=True, fallback_wait_s=90, speed_max_ratio=4.0)
+        now = time.time()
+        ns["client_hardware"]["mid"] = _hw(
+            backend="ROCM", gpu="R9700", cc="gfx_unknown", tok_s_bf16=3500.0, ip="10.0.5.1",
+        )
+        ns["client_hardware"]["fast_old"] = _hw(
+            backend="CUDA", gpu="RTX 4090", cc="sm_89", tok_s_bf16=9600.0, ip="10.0.5.2",
+        )
+        ns["client_hardware"]["fast_new"] = _hw(
+            backend="CUDA", gpu="RTX 5090", cc="sm_120", tok_s_bf16=12800.0, ip="10.0.5.3",
+        )
+        ns["client_hardware"]["joiner"] = _hw(
+            backend="CUDA", gpu="RTX 5090", cc="sm_120", tok_s_bf16=12500.0, ip="10.0.5.4",
+        )
+        for pid, ck, age in (("p_mid", "mid", 500), ("p_old", "fast_old", 100), ("p_new", "fast_new", 5)):
+            ns["pools"][pid] = {
+                "pool_id": pid, "clients": [ck], "hardware_sig": ns["_hw_signature"](ck),
+                "status": "forming", "created_at": now - age, "last_activity": now, "round": 1, "deltas": {},
+            }
+        # 5090 (12.5k) prefers tier-0 (<=2x: 4090 at 9.6k & 5090 at 12.8k) over older tier-1 (3.5k),
+        # and picks the older tier-0 pool (4090) via FIFO!
+        joined = ns["_matchmake"]("joiner")
+        self.assertEqual(joined["pool_id"], "p_old")
+
+
+class UnifiedPoolPacingRescueAndStatsTests(unittest.TestCase):
+    def test_measured_tok_s_any_uses_each_members_native_precision(self):
+        ns = _make_ns(unified=True)
+        bf16_hw = _hw(autocast="bf16", tok_s_bf16=9600.0, tok_s_fp32=2700.0, tok_s=2700.0)
+        fp32_hw = _hw(backend="MPS", autocast="fp32", tok_s_fp32=760.0)
+        self.assertEqual(ns["_measured_tok_s"](bf16_hw, "any"), 9600.0)
+        self.assertEqual(ns["_measured_tok_s"](fp32_hw, "any"), 760.0)
+
+        # Two BF16 cards in a targetAutocast="any" pool pace at their BF16 speed (9600), not stale FP32 (2700)
+        ns["client_hardware"]["a"] = bf16_hw
+        ns["client_hardware"]["b"] = dict(bf16_hw, tok_s_bf16=8000.0, tok_s_fp32=2200.0, ip="2.2.2.2")
+        steps, rate, assumed, _ = ns["_throughput_step_cap"]("p1", ["a", "b"], 1000, precision="any")
+        self.assertEqual(rate, 8000.0)
+        self.assertFalse(assumed)
+        self.assertEqual(steps, 1000)
+
+    def test_cross_backend_gpu_can_rescue_unified_pool(self):
+        ns = _make_ns(unified=True)
+        now = time.time()
+        ns["client_hardware"]["mps_a"] = _hw(
+            backend="MPS", gpu="Apple M1 Max", cc="", autocast="fp32",
+            optim="adamw8bit", dn="torch", compiled=False, tok_s_fp32=760.0, ip="10.0.6.1",
+        )
+        ns["client_hardware"]["cuda_r"] = _hw(
+            backend="CUDA", gpu="NVIDIA GeForce RTX 4090", cc="sm_89", autocast="bf16",
+            optim="adamw8bit", dn="fla", compiled=True, tok_s_bf16=9600.0, tok_s_fp32=2700.0, ip="10.0.6.2",
+        )
+        pool = {
+            "pool_id": "p_rescue", "status": "training", "base_step": 100, "round": 1,
+            "clients": ["mps_a"], "deltas": {"mps_a": "/tmp/d"},
+            "hardware_sig": ns["_hw_signature"]("mps_a"),
+            "target_autocast": "any", "target_optimizer": "any", "target_deltanet_kernel": "auto",
+            "target_steps": 600, "target_lr": 4e-4, "target_warmup_steps": 10,
+            "recovery_known": True, "pinned_hf": {"repo": "CrowdGPT/Crowd-v1.7", "revision": "abc"},
+            "rescue": {"open": True, "opened_at": now - 10, "deadline": now + 1800, "reason": "silent"},
+        }
+        # Even with 1800s left, 4090 needs ~600*8192/(9600*0.75)+300 = 983s <= 1800s -> fits!
+        self.assertTrue(ns["_rescue_seat_fits"](pool, "cuda_r", ns["_hw_signature"]("cuda_r"), now))
+
+    def test_training_targets_and_hardware_breakdown_for_unified_cross_backend_pool(self):
+        ns = _make_ns(unified=True)
+        ns["client_hardware"]["c_cuda"] = _hw(backend="CUDA", gpu="NVIDIA GeForce RTX 4090", autocast="bf16")
+        ns["client_hardware"]["c_rocm"] = _hw(backend="ROCM", gpu="AMD Radeon RX 9070 XT", autocast="bf16")
+        ns["client_hardware"]["c_mps"] = _hw(backend="MPS", gpu="Apple M1 Max", autocast="fp32")
+        pool = {
+            "status": "training",
+            "hardware_sig": ns["_hw_signature"]("c_cuda"),
+            "clients": ["c_cuda", "c_rocm", "c_mps"],
+            "target_autocast": "any",
+            "target_deltanet_kernel": "auto",
+        }
+        self.assertEqual(ns["_training_targets"]([pool]), {"any-auto": 1})
+        bd = ns["_pool_hardware_breakdown"]([pool])
+        self.assertEqual(bd["CUDA-bf16-ada"], {"forming": 0, "training": 1, "idle": 0, "completing": 0, "clients": 1})
+        self.assertEqual(bd["ROCM-bf16-rdna4"], {"forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 1})
+        self.assertEqual(bd["MPS-fp32-unknown"], {"forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()

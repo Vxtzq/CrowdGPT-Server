@@ -4,6 +4,12 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.34 - 2026-12-26
+
+### Changed
+- Crowd-v1.7 now uses a single unified cross-check pool across desktop PyTorch backends (CUDA, ROCm, MPS, XPU, DirectML, CPU), allowing every participant to keep its own native precision, optimizer, and DeltaNet kernel (`targetAutocast="any"`, `targetOptimizer="any"`, `targetDeltaNetKernel="auto"`) without forcing BF16→FP32, FLA→Torch, or 8-bit→FP32 downgrades. Extreme throughput mismatches (`CROWDGPT_SPEED_MATCH_MAX_RATIO`, default `4.0`) wait up to `CROWDGPT_MATCH_FALLBACK_S` for a closer-speed peer before pairing anyway so slow nodes never starve. Same-actor, Engram, engine (`crowdgpt-rs`), and WebGPU boundaries are unchanged. Set `CROWDGPT_UNIFIED_POOL=0` to restore legacy per-backend/per-arch/per-kernel/per-optimizer pools.
+- Per-member throughput pacing (`_measured_tok_s`) and `/api/stats` hardware breakdowns now resolve each client's own native precision and hardware family inside unified pools.
+
 ## 3.33 - 2026-12-26
 
 ### Fixed
