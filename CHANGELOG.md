@@ -8,6 +8,7 @@ server.py and adds its entry here, and the running server shows its version in `
 
 ### New
 - Operators can test asynchronous SPK3 peer verification for a limited group of volunteers on Crowd-v1.7. The feature starts disabled. Shadow mode runs the checks without applying updates or awarding points.
+- Before starting an async block the coordinator estimates when a compatible verifier can join and sizes the block for both devices. Uploaded work takes priority over new blocks.
 
 ## 3.37 - 2026-12-27
 

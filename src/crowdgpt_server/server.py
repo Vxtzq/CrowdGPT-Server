@@ -4651,6 +4651,11 @@ def _activate_pool(pool: dict):
     target_steps, round_note = _round_step_cap(pool_id, pool["clients"], target_steps, precision=pool_autocast)
     step_note += round_note
     accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
+    if pool.get("_peer_step_cap") is not None:
+        target_steps = min(target_steps, pool["_peer_step_cap"]) // accum * accum
+        if target_steps < 2 * accum:
+            return False
+        step_note += f", verifier budget {pool['_peer_step_cap']} steps"
     if target_steps <= 0 or (target_steps < pre_round_steps and target_steps < 2 * accum):
         log.info(f"⏳ Pool {pool_id} leaves {_round_time_left_s() / 60:.0f} min in round "
                  f"{round_state['current_round']}: not activating, clients stay waiting")
@@ -6148,6 +6153,7 @@ def _take_rescue_seat(client_key: str, hw_sig: tuple, existing_solo: Optional[di
     pool["last_activity"] = now
     client_pool_map[client_key] = pool["pool_id"]
     pool["rescue"] = claim
+    pool.setdefault("_peer_joined", {})[client_key] = now
     _clear_waiting(client_key)
     PUB.event("pool_rescue", pool=pool["pool_id"], state="taken", reason=pool["rescue"]["reason"])
     log.info(f"🛟 {client_key}: takes the rescue seat in pool {pool['pool_id']} "
@@ -11006,6 +11012,9 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "last_seen": time.time(),
     }
     hw = client_hardware[client_key]
+    if (globals().get("ASYNC_PEERS", ("off",))[0] != "off" and skip_weights
+            and request.headers.get(peer_tasks.protocol.HEADER) == peer_tasks.protocol.PROTOCOL):
+        hw["peer_opt_in_round"] = round_state["current_round"]
     # ── Force fp32 for legacy/divergent archs and WebGPU ──
     # DirectML always (its reported name is display-only and must not un-force fp32; see _hw_signature).
     # WebGPU has no bf16 type in WGSL, so browser pools are always fp32 and AdamW fp32.

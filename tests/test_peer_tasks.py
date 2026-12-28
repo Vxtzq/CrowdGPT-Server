@@ -61,6 +61,78 @@ class PeerTasksTest(unittest.TestCase):
         self.p["deltas"][k] = str(f)
         return str(f)
 
+    def planning_case(self):
+        s = self.s
+        s._pool_target_autocast = lambda p: "bf16"
+        s._pool_target_optimizer = lambda p: "adamw8bit"
+        s._pool_target_deltanet_kernel = lambda p, ac: "fla"
+        s._measured_tok_s = lambda hw, ac: hw.get("tok_s_" + ac)
+        s.MATCHMAKING = {"POOL_COMPLETE_S": 4500, "RESCUE_DL_MARGIN_S": 300}
+        s.CROSS_CHECK.update(TARGET_LOCAL_STEPS=500, TARGET_ACCUM_STEPS=8)
+        s.MODEL_CONFIG = {"maxSeqLen": 4096}
+        s.ROUND_END_MARGIN_S, s.ROUND_END_MIN_TRAIN_S = 300, 600
+        s._round_time_left_s = lambda: 7200
+        s.client_hardware = {k: dict(peer_opt_in_round=9, last_seen=1000, tok_s_bf16=rate)
+                             for k, rate in [("c", 6000), ("d", 1000)]}
+        s.client_pool_map = {"d": "wait"}
+        s.pools["wait"] = dict(status="forming", clients=["d"], round=9, pool_id="wait")
+        probe = dict(self.p, clients=["c"], hardware_sig=s._hw_signature("c"))
+        return lambda: peers._plan(s, probe, 1000, self.p["pinned_hf"])
+
+    @patch.object(peers, "_eligible", return_value=True)
+    def test_budget_tracks_slowest_participant_and_time_until_available(self, eligible):
+        plan = self.planning_case()
+        self.assertEqual(plan(), ("d", 376))
+        s = self.s
+        s.pools["wait"].update(status="training", activated_at=1000-71, target_steps=16,
+                               target_autocast="bf16", deltas={})
+        self.assertEqual(plan(), ("d", 360))
+        s.pools["wait"]["target_steps"] = 500
+        self.assertIsNone(plan())
+        s.pools["wait"]["status"] = "forming"
+        s.client_hardware["c"]["tok_s_bf16"] = 500
+        self.assertEqual(plan(), ("d", 184))
+        s._round_time_left_s = lambda: 900
+        self.assertIsNone(plan())
+
+    @patch.object(peers, "_eligible", return_value=True)
+    def test_no_optimistic_ticket_for_missing_busy_or_incompatible_peer(self, eligible):
+        plan = self.planning_case()
+        s = self.s
+        for change in (dict(last_seen=900), dict(peer_opt_in_round=8), dict(tok_s_bf16=None),
+                       dict(tok_s_bf16=10)):
+            with self.subTest(change=change), patch.dict(s.client_hardware["d"], change):
+                self.assertIsNone(plan())
+        with patch.dict(self.p, _peer_hint="d"):
+            self.assertIsNone(plan())
+        with patch.object(s, "_client_ip_for", return_value="same-network"):
+            self.assertIsNone(plan())
+        s._rescue_seat_fits.return_value = False
+        self.assertIsNone(plan())
+        s._persist_pool_created = Mock()
+        self.assertIsNone(peers._start(s, "c", 1000, self.p["pinned_hf"]))
+        s._persist_pool_created.assert_not_called()
+
+    @patch.object(peers, "_allowed", return_value=True)
+    @patch.object(peers, "_join")
+    def test_waiting_member_finishes_uploaded_task_before_other_work(self, join, allowed):
+        self.planning_case()
+        s = self.s
+        self.p.update(created_at=1, clients=["a"], network_tags=["net-a"])
+        uploaded = dict(self.p, pool_id="done", created_at=2, deltas={"a": "path"})
+        s.pools["done"] = uploaded
+        s._take_rescue_seat = Mock()
+        join.side_effect = ValueError("persistence failure")
+        with self.assertRaises(ValueError):
+            peers.select(s, "d", {}, True)
+        self.assertIn("wait", s.pools)
+        join.side_effect = None
+        self.assertIs(peers.select(s, "d", {}, True), join.return_value)
+        self.assertIs(join.call_args.args[1], uploaded)
+        self.assertNotIn("wait", s.pools)
+        s._persist_pool_removed.assert_called_once_with("wait")
+        s._take_rescue_seat.assert_not_called()
+
     def test_explicit_closed_group_only(self):
         self.assertEqual(peers.settings({})[0], "off")
         env = dict(CROWDGPT_ASYNC_PEER_MODE="apply", CROWDGPT_ASYNC_PEER_USERS="a,b")

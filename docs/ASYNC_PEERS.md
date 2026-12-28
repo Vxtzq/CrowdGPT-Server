@@ -41,8 +41,21 @@ There is no partial audit or speculative application.
 ## Eligibility and expiry
 
 - Only an authenticated, allowlisted client advertising
-  `X-Client-Async-Peer: spk3-peer-v1` is eligible. Normal solo grants and eligible
-  rescue work retain priority. Older clients follow the ordinary scheduler.
+  `X-Client-Async-Peer: spk3-peer-v1` is eligible. Solo grants are preserved.
+  Otherwise check disputes and already uploaded work first, followed by ordinary
+  rescue seats, parallel verification and finally new work. Older clients follow
+  the ordinary scheduler.
+- Before allocating a chunk, look for a compatible volunteer seen in the last
+  90 seconds who opted in this round. A waiting client can join on its next poll.
+  A busy client counts only if it is estimated to finish within five minutes,
+  based on its measured speed, task size and a two-minute transfer/setup allowance.
+  Each open seat can claim a different candidate for planning. This is a hint,
+  never a reservation. Recheck all admission rules when a verifier actually joins.
+- Limit the block by both devices' rates, estimated availability, the pool and
+  round deadlines, the rescue download margin, 20 seconds for polling and the
+  rescue budget fraction. Round down to whole accumulation windows. With less
+  than two optimizer steps or no credible candidate, keep ordinary matchmaking.
+  A slow device, failed transfer or stale checkpoint can still prevent a match.
 - This path requires the online orchestrator, two-member pools, fixed target batch,
   strict v1.7 SPK3 with sparse base and Q4 engram, and a published Hugging Face BF16
   checkpoint with an immutable revision, file sizes and both SHA-256 digests.

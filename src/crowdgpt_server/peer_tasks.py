@@ -12,6 +12,9 @@ import time
 from crowdgpt_server import peer_protocol as protocol
 
 PREFIX = "p_async1_"
+RECENT_S = 90
+LOOKAHEAD_S = 300
+POLL_MARGIN_S = 20
 
 
 def settings(environ):
@@ -27,10 +30,14 @@ def settings(environ):
 
 
 def _allowed(s, key, headers, metadata_only):
+    return (metadata_only and headers.get(protocol.HEADER) == protocol.PROTOCOL
+            and _eligible(s, key))
+
+
+def _eligible(s, key):
     mode, users, _ = s.ASYNC_PEERS
     hw = s.client_hardware.get(key) or {}
-    return (mode != "off" and metadata_only and headers.get(protocol.HEADER) == protocol.PROTOCOL
-            and s._user_id_from_key(key) in users and s._client_ip_for(key)
+    return (mode != "off" and s._user_id_from_key(key) in users and s._client_ip_for(key)
             and s.MODEL_VERSION == "v1.7" and s.USE_SPK3 and s.CLIENT_CODEC == "sparse"
             and s.CLIENT_ENGRAM_CODEC == "q4" and s.CLIENT_SPARSE_FRAC == 0.0625
             and s.HF_ENABLED and s.ORCH is not None and s.CROWDGPT_AGG_MODE == "online"
@@ -130,6 +137,8 @@ def _join(s, pool, key, now):
     if verify["recipe"] != pool["async_peer"]["recipe"] or not s._persist_rescue(candidate):
         raise ValueError("cannot persist async peer assignment")
     pool.update(candidate)
+    pool.pop("_peer_hint", None)
+    pool.setdefault("_peer_joined", {})[key] = now
     pool["last_activity"] = now
     s.db["tasks"][pool["task_id"]]["poolClients"] = list(pool["clients"])
     s.client_pool_map[key] = pool["pool_id"]
@@ -137,11 +146,94 @@ def _join(s, pool, key, now):
     return pool
 
 
+def _available_in(s, key, current, now):
+    """Approximate time to the next task request. No client-supplied ETA."""
+    if current.get("round") != s.round_state["current_round"]:
+        return None
+    if current["status"] == "forming" and current["clients"] == [key]:
+        return 0
+    if (current["status"] != "training" or key not in current["clients"]
+            or key in current["deltas"] or current.get("restored")):
+        return None
+    rate = s._measured_tok_s(s.client_hardware.get(key) or {}, current["target_autocast"])
+    if not rate or not current.get("activated_at"):
+        return None
+    tokens = current["target_steps"] * s.CROSS_CHECK["TARGET_BATCH_SIZE"] * s.MODEL_CONFIG["maxSeqLen"]
+    # Late joiners start after activation. Allow for download, setup and upload.
+    start = current.get("_peer_joined", {}).get(key, current["activated_at"])
+    remaining = start + tokens / rate + 120 - now
+    if remaining < -RECENT_S or remaining > LOOKAHEAD_S:
+        return None
+    return max(0, remaining)
+
+
+def _plan(s, p, now, pin):
+    """Find a recent independent verifier before consuming a chunk or issuing a ticket.
+
+    The hint is local to this process. It cannot grant membership or bypass the
+    regular join checks. Only count a machine towards one open seat at a time.
+    """
+    trainer = p["clients"][0]
+    ac = s._pool_target_autocast(p)
+    owner_rate = s._measured_tok_s(s.client_hardware.get(trainer) or {}, ac)
+    if not owner_rate or ac != p["hardware_sig"][2]:
+        return None
+    accum = max(1, s.CROSS_CHECK["TARGET_ACCUM_STEPS"])
+    unit = s.CROSS_CHECK["TARGET_BATCH_SIZE"] * s.MODEL_CONFIG["maxSeqLen"]
+    mm = s.MATCHMAKING
+    fraction = mm.get("RESCUE_BUDGET_FRACTION", .75)
+    if type(fraction) not in (int, float) or not 0 < fraction <= 1:
+        fraction = .75
+    left = s._round_time_left_s() - s.ROUND_END_MARGIN_S
+    budget = min(left, mm["POOL_COMPLETE_S"]) - mm["RESCUE_DL_MARGIN_S"] - POLL_MARGIN_S
+    if budget <= 0:
+        return None
+    # Use the same immutable recipe, identity, network and capability gates as a real join.
+    probe = dict(p, status="training", activated_at=now, pinned_hf=pin, target_steps=2*accum,
+                 target_autocast=ac, target_optimizer=s._pool_target_optimizer(p),
+                 target_deltanet_kernel=s._pool_target_deltanet_kernel(p, ac),
+                 network_tags=[s._pool_network_tag(p["pool_id"], s._client_ip_for(trainer))],
+                 async_peer=dict(mode=s.ASYNC_PEERS[0], required=2))
+    claimed = {q["_peer_hint"] for q in s.pools.values()
+               if q.get("_peer_hint") and q["status"] == "training"}
+    best = None
+    for key, pid in s.client_pool_map.items():
+        if key == trainer or key in claimed:
+            continue
+        hw = s.client_hardware.get(key) or {}
+        current = s.pools.get(pid)
+        if (not current or hw.get("peer_opt_in_round") != p["round"]
+                or now - hw.get("last_seen", 0) > RECENT_S or not _eligible(s, key)):
+            continue
+        delay = _available_in(s, key, current, now)
+        if (delay is None or delay >= budget or delay + POLL_MARGIN_S >= left - s.ROUND_END_MIN_TRAIN_S
+                or not _fits(s, probe, key, now)):
+            continue
+        rate = s._measured_tok_s(hw, ac)
+        if not rate:
+            continue
+        # Bound both training times, including a busy verifier's current work.
+        # Round down before activation, never change the recipe after either join.
+        ceiling = 2 * s.CROSS_CHECK["TARGET_LOCAL_STEPS"]
+        cap = int(min(ceiling, min(owner_rate * budget, rate * (budget - delay)) * fraction / unit))
+        steps = cap // accum * accum
+        if steps < 2 * accum:
+            continue
+        score = (steps, -delay, rate)
+        if best is None or score > best[0]:
+            best = score, key, steps
+    return best[1:] if best else None
+
+
 def _start(s, key, now, pin):
     pid = PREFIX + secrets.token_hex(10)
     p = dict(pool_id=pid, clients=[key], hardware_sig=s._hw_signature(key), status="peer_starting",
              created_at=now, last_activity=now, round=s.round_state["current_round"],
              chunk_idx=None, task_id=None, target_seed=None, target_autocast=None, deltas={})
+    plan = _plan(s, p, now, pin)
+    if plan is None:
+        return None
+    p["_peer_hint"], p["_peer_step_cap"] = plan
     s._persist_pool_created(p)
     try:
         if not s._activate_pool(p):
@@ -172,11 +264,12 @@ def _start(s, key, now, pin):
 def select(s, key, headers, metadata_only):
     """Called under pool_lock. None leaves the entire legacy path intact."""
     current = s.pools.get(s.client_pool_map.get(key))
-    if current and "async_peer" not in current:
+    waiting = current if current and current["status"] == "forming" and current["clients"] == [key] else None
+    if current and not waiting and "async_peer" not in current:
         return None
     now = time.time()
     allowed = _allowed(s, key, headers, metadata_only)
-    if current:
+    if current and not waiting:
         if not allowed or not _valid(s, current, now):
             _, closing = s._release_task(current["task_id"], key, now)
             if closing:
@@ -185,15 +278,26 @@ def select(s, key, headers, metadata_only):
         return current
     if not allowed:
         return None
-    # The legacy scheduler also gives an existing half-finished pair first refusal.
-    rescue = s._take_rescue_seat(key, s._hw_signature(key), None)
-    if rescue is not None:
-        return rescue
     pending = [p for p in s.pools.values() if "async_peer" in p]
-    # Prioritise disputes, then completed uploads, then overlapping verification.
-    for pool in sorted(pending, key=lambda p: (-len(p["deltas"]), p["created_at"])):
-        if pool["status"] == "training" and _fits(s, pool, key, now):
-            return _join(s, pool, key, now)
+    # Finish disputes and uploaded work first, including on a waiting client's next
+    # poll. Among otherwise equal jobs, serve the tighter deadline first.
+    candidates = sorted((p for p in pending if p["status"] == "training"),
+                        key=lambda p: (-len(p["deltas"]), s._pool_deadline(p, now), p["created_at"]))
+    for uploaded in (True, False):
+        for pool in candidates:
+            if bool(pool["deltas"]) != uploaded or not _fits(s, pool, key, now):
+                continue
+            joined = _join(s, pool, key, now)
+            if waiting:
+                s.pools.pop(waiting["pool_id"], None)
+                s._persist_pool_removed(waiting["pool_id"])
+            return joined
+        if uploaded:
+            rescue = s._take_rescue_seat(key, s._hw_signature(key), waiting)
+            if rescue is not None:
+                return rescue
+    if waiting:
+        return None
     uid = s._user_id_from_key(key)
     if len(pending) >= s.ASYNC_PEERS[2] or any(
             s._user_id_from_key(p["async_peer"]["trainer"]) == uid for p in pending):
