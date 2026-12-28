@@ -4,6 +4,12 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.40 - 2026-12-28
+
+### New
+- Operators can test asynchronous SPK3 peer verification for a limited group of volunteers on Crowd-v1.7. The feature starts disabled. Shadow mode runs the checks without applying updates or awarding points.
+- Before starting an async block the coordinator estimates when a compatible verifier can join and sizes the block for both devices. Uploaded work takes priority over new blocks.
+
 ## 3.39 - 2026-12-28
 
 ### Fixed

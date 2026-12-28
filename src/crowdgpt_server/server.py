@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.39"
+SERVER_VERSION = "3.40"
 
 import numpy as np
 import torch
@@ -99,7 +99,9 @@ def read_exact(file_obj, num_bytes):
         data.extend(chunk)
     return bytes(data)
 
-from crowdgpt_server import checkpoint_diff, spk3
+from crowdgpt_server import checkpoint_diff, spk3, peer_tasks
+
+ASYNC_PEERS = peer_tasks.settings(os.environ)
 from crowdgpt_server.krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
                           read_engram_tail, open_delta, streaming_pairwise_sq_l2,
                           _parse_sparse as _parse_sparse_block)
@@ -1894,7 +1896,7 @@ def _persist_rescue(pool: dict) -> bool:
     """Save both membership and the single-use seat under pool_lock."""
     if ORCH is None: return True
     if pool.get("restored") and not pool.get("recovery_known"): return False
-    state = {k: pool[k] for k in ("rescue", "left", "left_why", "network_tags") if k in pool}
+    state = {k: pool[k] for k in ("rescue", "left", "left_why", "network_tags", "async_peer", "complete_s") if k in pool}
     try:
         ORCH.scheduling.save_recovery(pool["pool_id"], pool["clients"], {"version": 1, **state})
         return True
@@ -2122,9 +2124,10 @@ def _persist_submission(pool: dict, client_key: str, delta_path: str, meta: dict
             key = hashlib.sha256(f"path:{pool['pool_id']}:{client_key}:{delta_path}".encode()).hexdigest()
         ticket = ORCH.admission.get(client_key)
         loss = meta.get("loss")
-        ORCH.submission.record_submission(
+        return ORCH.submission.record_submission(
             client_key=client_key, round_no=round_state["current_round"],
             content_sha256=key, ticket_id=(ticket.ticket_id if ticket else None),
+            status="peer_pending" if "async_peer" in pool else "accepted",
             pool_id=pool["pool_id"], delta_path=delta_path,
             tokens=int(meta.get("tokensProcessed", 0) or 0),
             steps=int(meta.get("localSteps", 0) or 0),
@@ -2150,7 +2153,7 @@ def _restore_orchestrator_state() -> bool:
                      f"savedStep={rnd.global_step}, globalStep={global_step})")
             return False
         pools_view = ORCH.scheduling.load_pools(round_no=rnd.round,
-                                                statuses=("forming", "training"))
+                                                statuses=("forming", "training", "peer_training"))
         tickets = ORCH.admission.load_all(rnd.round)
         submissions = ORCH.submission.load_submissions(round_no=rnd.round)
         by_pool = {}
@@ -2183,10 +2186,18 @@ def _restore_orchestrator_state() -> bool:
                 recovery = pv.recovery or {}
                 if recovery.get("version") == 1:
                     p["recovery_known"] = True
-                    for k in ("left", "left_why", "network_tags", "rescue"):
+                    for k in ("left", "left_why", "network_tags", "rescue", "async_peer", "complete_s"):
                         if k in recovery: p[k] = recovery[k]
                     if pv.pinned_hf and pv.pinned_hf.get("step") == pv.weight_step:
                         p["pinned_hf"] = pv.pinned_hf
+                if pv.status == "peer_training" or pv.pool_id.startswith("p_async1_"):
+                    # A crash during activation must not resurrect a solo or unpinned task.
+                    if ("async_peer" not in p or not p.get("pinned_hf") or not p.get("network_tags")
+                            or pv.status != "peer_training" or pv.power or p["adaptive_solo"]
+                            or not peer_tasks.restore_ok(sys.modules[__name__], p, rnd.round)):
+                        _persist_pool_removed(pv.pool_id)
+                        continue
+                    p["status"] = "training"
                 pools[pv.pool_id] = p
                 for c in pv.clients:
                     # Nobody could poll while the server was down. Count the silence from now, or
@@ -2197,7 +2208,8 @@ def _restore_orchestrator_state() -> bool:
                     db["tasks"][pv.task_id] = {
                         "poolId": pv.pool_id, "shardId": pv.pool_id,
                         "chunkIdx": pv.chunk_idx, "round": pv.round,
-                        "createdAt": int((pv.activated_at or pv.created_at) * 1000), "poolClients": list(pv.clients),
+                        "createdAt": (p.get("async_peer") or {}).get("createdAt", int((pv.activated_at or pv.created_at) * 1000)),
+                        "poolClients": list(pv.clients),
                         "targetSeed": pv.target_seed,
                         "targetLocalSteps": pv.target_steps or CROSS_CHECK["TARGET_LOCAL_STEPS"],
                         "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
@@ -4645,6 +4657,11 @@ def _activate_pool(pool: dict):
     target_steps, round_note = _round_step_cap(pool_id, pool["clients"], target_steps, precision=pool_autocast)
     step_note += round_note
     accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
+    if pool.get("_peer_step_cap") is not None:
+        target_steps = min(target_steps, pool["_peer_step_cap"]) // accum * accum
+        if target_steps < 2 * accum:
+            return False
+        step_note += f", verifier budget {pool['_peer_step_cap']} steps"
     if target_steps <= 0 or (target_steps < pre_round_steps and target_steps < 2 * accum):
         log.info(f"⏳ Pool {pool_id} leaves {_round_time_left_s() / 60:.0f} min in round "
                  f"{round_state['current_round']}: not activating, clients stay waiting")
@@ -5664,6 +5681,8 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     ticket = _ticket_info(client_key, pool["task_id"])
     if ticket: metadata["ticket"] = ticket
     metadata["weights"] = hf or {"source": "coordinator", "reason": "hf_unavailable_or_step_mismatch"}
+    if "async_peer" in pool:
+        return peer_tasks.payload(sys.modules[__name__], pool, client_key, metadata)
     return metadata
 
 def _snapshot_unlink(snap: Optional[dict]) -> None:
@@ -5964,6 +5983,8 @@ def _stream_task_weights(metadata: dict, fmt: str = "bf16", client_key: Optional
     return gen()
 
 def _maybe_complete_pool(pool: dict) -> bool:
+    if "async_peer" in pool:
+        return peer_tasks.ready(sys.modules[__name__], pool)
     if pool["status"] != "training": return False
     n = len(pool["deltas"])
     rescue = pool.get("rescue")
@@ -6007,6 +6028,8 @@ def _rescue_deadline(pool: dict, now: float) -> Optional[float]:
 
 def _open_rescue_seat(pool: dict, reason: str, now: float) -> bool:
     """Offer the pool's empty seat, with the same task, to another client (once per pool)."""
+    if "async_peer" in pool:
+        return False
     deadline = _rescue_deadline(pool, now)
     if deadline is None: return False
     pool["rescue"] = {"reason": reason, "opened_at": now, "deadline": deadline,
@@ -6022,6 +6045,12 @@ def _open_rescue_seat(pool: dict, reason: str, now: float) -> bool:
 def _after_member_left(pool: dict, reason: str, now: float) -> bool:
     """A training pool just lost members (they are already out of pool["clients"]).
     Opens the rescue seat when it can; True when the pool should be completed right away."""
+    if "async_peer" in pool:
+        if not _persist_rescue(pool):
+            pool["closed_by"] = "peer_persistence"
+            pool["status"] = "completing"
+            return True
+        return _maybe_complete_pool(pool)
     if (pool["clients"] and len(pool["clients"]) < MATCHMAKING["POOL_SIZE"]
             and _open_rescue_seat(pool, reason, now)):
         return False
@@ -6220,6 +6249,7 @@ def _take_rescue_seat(client_key: str, hw_sig: tuple, existing_solo: Optional[di
     pool["last_activity"] = now
     client_pool_map[client_key] = pool["pool_id"]
     pool["rescue"] = claim
+    pool.setdefault("_peer_joined", {})[client_key] = now
     _clear_waiting(client_key)
     PUB.event("pool_rescue", pool=pool["pool_id"], state="taken", reason=pool["rescue"]["reason"])
     log.info(f"🛟 {client_key}: takes the rescue seat in pool {pool['pool_id']} "
@@ -6380,7 +6410,8 @@ def _persist_pool_verdicts(pool: dict, survivors) -> None:
 def _pub_pool_result(pool: dict, survivors) -> None:
     """Called right after the cross-check, BEFORE the early merge (merged files lose per-client loss)."""
     try:
-        _persist_pool_verdicts(pool, survivors)
+        if "async_peer" not in pool:  # peer verdicts commit with the queue handoff
+            _persist_pool_verdicts(pool, survivors)
         pid = pool["pool_id"]; n_cl = len(pool["clients"]); n_sub = len(pool.get("deltas", {}))
         if not survivors:
             PUB.event("pool_discarded", pool=pid, clients=n_cl, submitted=n_sub, power_solo=bool(pool.get("power")),
@@ -6669,6 +6700,8 @@ def _drain_restored_agg_queue() -> None:
     except Exception as e: log.exception(f"❌ Aggregation of restored pools failed: {e}")
 
 def _complete_pool_sync(pool: dict):
+    if "async_peer" in pool:
+        return peer_tasks.finish(sys.modules[__name__], pool)
     pool_id = pool["pool_id"]
     out_entry = None
     pool["completing_at"] = time.time()
@@ -6773,6 +6806,8 @@ def _complete_pool_sync(pool: dict):
 
 def _complete_pool_async(pool: dict):
     _complete_pool_sync(pool)
+    if "async_peer" in pool:
+        return
     _note_pool_end(pool, pool.get("outcome") or "failed")
 def _spawn_pool_completion(pool: dict):
     threading.Thread(target=_complete_pool_async, args=(pool,), daemon=True).start()
@@ -6851,6 +6886,9 @@ def _pool_cleanup_tick():
                     _persist_pool_removed(pid)
 
             elif pool["status"] == "training":
+                if "async_peer" in pool and _maybe_complete_pool(pool):
+                    to_spawn.append(pool)
+                    continue
                 # Both submissions can be durable before the completion worker starts.
                 if (pool.get("restored") and len(pool["deltas"]) >= MATCHMAKING["POOL_SIZE"]
                         and _maybe_complete_pool(pool)):
@@ -8425,6 +8463,20 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             payload_bytes = dec_f.read(payload_len)
             if len(payload_bytes) < payload_len: raise HTTPException(status_code=400, detail="Incomplete JSON")
             body = json.loads(payload_bytes.decode('utf-8'))
+            if not isinstance(body, dict):
+                raise HTTPException(400, "Invalid submission metadata")
+            if "asyncPeer" in body:
+                # Reject stale or unsolicited peer metadata before unpacking the large SPK3 block.
+                with pool_lock:
+                    tid = body.get("taskId")
+                    task = db["tasks"].get(tid) if isinstance(tid, str) else None
+                    assigned = pools.get((task or {}).get("poolId"))
+                    if not assigned or "async_peer" not in assigned or assigned["status"] != "training":
+                        raise HTTPException(409, "Unknown async peer assignment")
+                    try:
+                        peer_tasks.validate_upload(sys.modules[__name__], assigned, client_key, body, client_ip)
+                    except ValueError as exc:
+                        raise HTTPException(409, str(exc)) from exc
             if init_meta:
                 for k in ("taskId", "weightFormat", "hasEngram", "engramSparseCount"):
                     if k in init_meta and body.get(k) != init_meta.get(k):
@@ -8880,11 +8932,24 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 if client_key in pool["deltas"]:
                     log.warning(f"🚫 {client_key}: already submitted to {pool_id}")
                     return _duplicate_response("already_submitted", client_key)
+                is_peer = "async_peer" in pool
+                if is_peer:
+                    try:
+                        peer_tasks.validate_upload(sys.modules[__name__], pool, client_key, body, client_ip)
+                    except ValueError as exc:
+                        raise HTTPException(409, str(exc)) from exc
+                    saved = _persist_submission(pool, client_key, final_delta_path, delta_metadata,
+                                                user_uuid=_user_id_from_key(client_key))
+                    if saved is None or not saved[1]:
+                        raise HTTPException(409, "Async submission could not be recorded")
+                elif "asyncPeer" in body:
+                    raise HTTPException(409, "Unexpected async peer receipt")
                 _count_submission(client_key, client_ip, task_id)
                 pool["deltas"][client_key] = final_delta_path
                 pool.setdefault("submitted_at", {})[client_key] = time.time()
-                _persist_submission(pool, client_key, final_delta_path, delta_metadata,
-                                    user_uuid=((get_current_user(request) or {}).get("uuid")))
+                if not is_peer:
+                    _persist_submission(pool, client_key, final_delta_path, delta_metadata,
+                                        user_uuid=((get_current_user(request) or {}).get("uuid")))
                 submitted_path = final_delta_path
                 final_delta_path = None
                 client_pool_map.pop(client_key, None)
@@ -8894,7 +8959,8 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                         "joined": time.time(), "submitted": True, "ultimatum_sent": False, "poolId": pool_id}
                 else:
                     entry["submitted"] = True; entry["ultimatum_sent"] = False; entry["poolId"] = pool_id
-                n_sub = len(pool["deltas"]); n_need = len(pool["clients"])
+                n_sub = len(pool["deltas"])
+                n_need = pool["async_peer"]["required"] if is_peer else len(pool["clients"])
                 log.info(f"📥 {client_key} → pool {pool_id} ({n_sub}/{n_need}, chunk={pool['chunk_idx']}, "
                          f"norm={delta_norm:.2f}, cc={cc_used}, "
                          f"tgt_opt={_norm_opt(task_meta.get('targetOptimizer'))}, "
@@ -8904,6 +8970,10 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 if _maybe_complete_pool(pool): pool_for_completion = pool
                 client_last_submit[client_key] = time.time()
             if pool_for_completion is not None: _spawn_pool_completion(pool_for_completion)
+            if is_peer:
+                # Acknowledging durable receipt does not earn points or change the loss chart.
+                return {"status": "success", "globalStep": global_step, "round": round_state["current_round"],
+                        "verification": "pending", "savedPath": submitted_path, "loss": loss_float}
             with stats_lock:
                 global_stats["totalTokens"] += delta_metadata["tokensProcessed"]
                 global_stats["totalSteps"] += local_steps
@@ -11041,6 +11111,9 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "last_seen": time.time(),
     }
     hw = client_hardware[client_key]
+    if (globals().get("ASYNC_PEERS", ("off",))[0] != "off" and skip_weights
+            and request.headers.get(peer_tasks.protocol.HEADER) == peer_tasks.protocol.PROTOCOL):
+        hw["peer_opt_in_round"] = round_state["current_round"]
     # ── Force fp32 for legacy/divergent archs and WebGPU ──
     # DirectML always (its reported name is display-only and must not un-force fp32; see _hw_signature).
     # WebGPU has no bf16 type in WGSL, so browser pools are always fp32 and AdamW fp32.
@@ -11106,7 +11179,17 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             if _asolo_activated:
                 _adaptive_consume_solo_grant(client_key)
         else:
-            pool = _matchmake(client_key)
+            # Respect existing solo grants. Only replace ordinary paired assignments.
+            pool = None
+            if globals().get("ASYNC_PEERS", ("off",))[0] != "off":
+                with pool_lock:
+                    try:
+                        pool = peer_tasks.select(sys.modules[__name__], client_key, request.headers, skip_weights)
+                    except ValueError as exc:
+                        log.warning("Async peer assignment unavailable: %s", exc)
+                        raise HTTPException(503, "Async assignment unavailable") from exc
+            if pool is None:
+                pool = _matchmake(client_key)
     with pool_lock:
         if pool["status"] == "forming":
             _fill = len(pool["clients"])
@@ -11126,7 +11209,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
                 headers={"X-Status": "wait"})
         task_id = pool["task_id"]
         pool_id = pool["pool_id"]
-        pool_size = len(pool["clients"])
+        pool_size = 2 if "async_peer" in pool else len(pool["clients"])
         pool_base_step = pool.get("base_step")
         # A restored pool may pin a patch-only commit even after periodic mode is disabled.
         if not supports_patches and ((pool.get("pinned_hf") or {}).get("checkpointDiff") or {}).get("patchOnly"):
