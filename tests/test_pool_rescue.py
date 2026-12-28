@@ -470,6 +470,150 @@ class AdaptiveSoloRescueTests(unittest.TestCase):
         self.assertTrue(got.get("adaptive_solo"))
         self.assertEqual(ns["pools"]["p1"]["clients"], [A])
 
+    def test_adaptive_solo_refuses_fp32_rescue_downgrade_for_bf16_client(self):
+        ns = self._ns()
+        ns["client_hardware"][C].update(
+            autocast="bf16", gpu="RTX 4090", compute_cap="sm_89",
+            tok_s=15000.0, tok_s_bf16=15000.0, tok_s_fp32=3000.0, deltanet_kernel="fla",
+        )
+        got = ns["_adaptive_solo_start"](C)
+        # Must NOT downgrade a BF16 solo veteran into an FP32 rescue seat.
+        self.assertNotEqual(got["pool_id"], "p1")
+        self.assertTrue(got.get("adaptive_solo"))
+        self.assertEqual(ns["pools"]["p1"]["clients"], [A])
+        self.assertIs(ns["pools"]["p1"]["rescue"]["open"], True)
+
+    def test_adaptive_solo_refuses_torch_rescue_downgrade_for_bf16_fla_client(self):
+        ns = self._ns()
+        ns["MODEL_VERSION"] = "v1.7"
+        ns["client_hardware"][A].update(
+            autocast="bf16", gpu="RTX 4090", compute_cap="sm_89",
+            tok_s=15000.0, tok_s_bf16=15000.0, deltanet_kernel="torch",
+        )
+        ns["client_hardware"][C].update(
+            autocast="bf16", gpu="RTX 4090", compute_cap="sm_89",
+            tok_s=15000.0, tok_s_bf16=15000.0, deltanet_kernel="fla",
+        )
+        ns["pools"]["p1"]["hardware_sig"] = ns["_hw_signature"](A)
+        ns["pools"]["p1"]["target_autocast"] = "bf16"
+        ns["pools"]["p1"]["target_deltanet_kernel"] = "torch"
+        # FLA veteran skips a BF16-torch rescue seat and runs solo instead.
+        got = ns["_adaptive_solo_start"](C)
+        self.assertNotEqual(got["pool_id"], "p1")
+        self.assertTrue(got.get("adaptive_solo"))
+        self.assertIs(ns["pools"]["p1"]["rescue"]["open"], True)
+        # When the open BF16 seat is also FLA, the FLA veteran rescues it cleanly.
+        ns["client_hardware"][A]["deltanet_kernel"] = "fla"
+        ns["pools"]["p1"]["hardware_sig"] = ns["_hw_signature"](A)
+        ns["pools"]["p1"]["target_deltanet_kernel"] = "fla"
+        ns["client_pool_map"].pop(C, None)
+        got2 = ns["_adaptive_solo_start"](C)
+        self.assertEqual(got2["pool_id"], "p1")
+        self.assertFalse(got2.get("adaptive_solo"))
+        self.assertIs(ns["pools"]["p1"]["rescue"]["open"], False)
+
+
+class Fp32ReleaseCooldownTests(unittest.TestCase):
+    def _ns(self):
+        ns = MatchmakeHookTests("test_matchmake_hands_out_the_seat")._ns(with_helper=True)
+        ns["Tuple"] = Tuple
+        ns["MODEL_VERSION"] = "v1.7"
+        ns["_FP32_RELEASE_COOLDOWN"] = {}
+        ns["MATCHMAKING"].update(
+            POOL_COMPLETE_S=4500, FALLBACK_WAIT_S=0, V17_FAST_WAIT_S=0, V17_PEER_GRACE_S=0,
+            FP32_RELEASE_COOLDOWN_S=1800, FP32_RELEASE_FAST_S=300,
+        )
+        ns["ORCH"] = None
+        ns["_note_pool_end"] = lambda pool, outcome, now=None: None
+        _load((
+            "_fp32_fallback_blocked", "_note_fp32_release", "_release_task",
+            "_after_member_left", "_maybe_complete_pool", "_rescue_deadline",
+            "_open_rescue_seat", "_pool_deadline",
+        ), ns)
+        return ns
+
+    def test_fast_fp32_release_blocks_fp32_rescue_and_both_matchmake_directions(self):
+        ns = self._ns()
+        now = time.time()
+        # A = native FP32 (e.g. Blackwell DC), C = BF16 client that fails/releases FP32 fast.
+        ns["client_hardware"][A] = _hw("1.1.1.1", tok_s=2900.0)
+        ns["client_hardware"][C] = _hw("3.3.3.3", tok_s=600.0)
+        ns["client_hardware"][C].update(
+            autocast="bf16", gpu="RTX 4060", compute_cap="sm_89",
+            tok_s_bf16=2000.0, tok_s_fp32=600.0,
+        )
+        # Active FP32 pool p_rel where C releases 7s after activation.
+        p_rel = {
+            "pool_id": "p_rel", "status": "training", "round": 7, "base_step": 100,
+            "hardware_sig": ns["_hw_signature"](A), "target_autocast": "fp32",
+            "target_optimizer": "adamw8bit", "target_steps": 192, "clients": [A, C],
+            "deltas": {}, "task_id": "t_rel", "activated_at": now - 7,
+        }
+        ns["pools"]["p_rel"] = p_rel
+        ns["db"]["tasks"]["t_rel"] = {"round": 7, "poolId": "p_rel"}
+        ns["client_pool_map"][C] = "p_rel"
+        status, _ = ns["_release_task"]("t_rel", C, now)
+        self.assertEqual(status, "released")
+        self.assertTrue(ns["_fp32_fallback_blocked"](C, now + 1))
+
+        # 1) C cannot take an FP32 rescue seat (even via normal _matchmake).
+        sig_c = ns["_hw_signature"](C)
+        self.assertIsNone(ns["_take_rescue_seat"](C, sig_c, None))
+
+        # 2) C cannot join a forming FP32 pool via _matchmake.
+        ns["pools"].clear()
+        ns["client_pool_map"].clear()
+        fp32_forming = {
+            "pool_id": "p_fp32", "status": "forming", "round": 7,
+            "hardware_sig": ns["_hw_signature"](A), "clients": [A],
+            "created_at": now - 600, "last_activity": now - 10, "deltas": {},
+        }
+        ns["pools"]["p_fp32"] = fp32_forming
+        ns["client_pool_map"][A] = "p_fp32"
+        got_c = ns["_matchmake"](C)
+        self.assertNotEqual(got_c["pool_id"], "p_fp32")
+        self.assertEqual(got_c["status"], "forming")
+        self.assertEqual(got_c["clients"], [C])
+
+        # 3) Reverse direction: FP32 peer A cannot pull cooled-down BF16 client C into FP32.
+        ns["pools"].pop("p_fp32", None)
+        ns["client_pool_map"].pop(A, None)
+        got_c["created_at"] = now - 600
+        got_a = ns["_matchmake"](A)
+        self.assertNotEqual(got_a["pool_id"], got_c["pool_id"])
+        self.assertEqual(got_c["clients"], [C])
+
+        # 4) Same-gen BF16 peer D CAN pair immediately with C in BF16.
+        D = "user:ddd:dev:w"
+        ns["client_hardware"][D] = dict(ns["client_hardware"][C], client_ip="4.4.4.4")
+        got_d = ns["_matchmake"](D)
+        self.assertEqual(got_d["pool_id"], got_c["pool_id"])
+        self.assertEqual(got_d["clients"], [C, D])
+
+        # 5) Cooldown expires cleanly after FP32_RELEASE_COOLDOWN_S.
+        self.assertFalse(ns["_fp32_fallback_blocked"](C, now + 1801))
+        self.assertNotIn(C, ns["_FP32_RELEASE_COOLDOWN"])
+
+    def test_late_or_native_fp32_release_does_not_trigger_cooldown(self):
+        ns = self._ns()
+        now = time.time()
+        ns["client_hardware"][C].update(
+            autocast="bf16", gpu="RTX 4060", compute_cap="sm_89",
+            tok_s_bf16=2000.0, tok_s_fp32=600.0,
+        )
+        # Release after 600s (> 300s fast window) does not trigger cooldown.
+        p_late = {"pool_id": "p_late", "target_autocast": "fp32", "activated_at": now - 600}
+        self.assertFalse(ns["_note_fp32_release"](p_late, C, now))
+        self.assertFalse(ns["_fp32_fallback_blocked"](C, now))
+        # Release by native FP32 client at 7s does not trigger cooldown.
+        p_fast = {"pool_id": "p_fast", "target_autocast": "fp32", "activated_at": now - 7}
+        self.assertFalse(ns["_note_fp32_release"](p_fast, A, now))
+        self.assertFalse(ns["_fp32_fallback_blocked"](A, now))
+        # When POOL_BF16 is globally off, cooldown never blocks clients.
+        ns["POOL_BF16"] = "off"
+        self.assertFalse(ns["_note_fp32_release"](p_fast, C, now))
+        self.assertFalse(ns["_fp32_fallback_blocked"](C, now))
+
 
 
 class CleanupTickTests(unittest.TestCase):
