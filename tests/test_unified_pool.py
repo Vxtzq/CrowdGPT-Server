@@ -779,6 +779,97 @@ class UnifiedPoolExternalEngineTests(unittest.TestCase):
         self.assertFalse(ns["_rescue_seat_fits"](torch_pool, "pt_vet", ns["_hw_signature"]("pt_vet"),
                                                  now, no_downgrade=True))
 
+    def test_starved_slow_cpu_cannot_deadlock_fast_gpus_near_round_end(self):
+        # Exact live Round-53 deadlock reproduction: ~50 min left in the round,
+        # a starved 20 tok/s CPU-fp32 pool cannot fit 2 optimizer steps (16 micro-steps
+        # at B=2, T=4096 = 131,072 tokens -> ~109 min > 50 min * 0.75).
+        # Fast GPUs must skip the un-activatable CPU pool, form a GPU pool, and activate.
+        ns = _make_ns(unified=True, round_left=50 * 60)
+        now = time.time()
+        ns["client_hardware"]["cpu_slow"] = _hw(
+            backend="CPU", gpu="CPU", cc="", autocast="fp32", optim="adamw_fp32",
+            can_8bit=False, dn="torch", compiled=False, tok_s_fp32=20.0, ip="20.9.0.1",
+        )
+        ns["client_hardware"]["gpu_a"] = _hw(
+            backend="CUDA", gpu="NVIDIA GeForce RTX 5080", cc="sm_120", autocast="bf16",
+            optim="adamw8bit", can_8bit=True, dn="fla", compiled=True, tok_s_bf16=10500.0,
+            ip="20.9.0.2",
+        )
+        ns["client_hardware"]["gpu_b"] = _hw(
+            backend="ROCM", gpu="AMD Radeon AI PRO R9700", cc="", autocast="bf16",
+            optim="adamw_fp32", can_8bit=False, dn="torch", compiled=False,
+            engine="crowdgpt-v2/0.1.2", tok_s_bf16=5200.0, ip="20.9.0.3",
+        )
+        cpu_pool = {
+            "pool_id": "p_cpu_starved", "clients": ["cpu_slow"],
+            "hardware_sig": ns["_hw_signature"]("cpu_slow"),
+            "status": "forming", "created_at": now - 1200, "last_activity": now,
+            "round": 53, "deltas": {},
+        }
+        ns["pools"]["p_cpu_starved"] = cpu_pool
+        ns["client_pool_map"]["cpu_slow"] = "p_cpu_starved"
+        ns["_WAITERS"]["cpu_slow"] = {"since": now - 1200, "hw": cpu_pool["hardware_sig"]}
+        ns["round_state"]["current_round"] = 53
+
+        # 1st fast GPU must NOT collide with p_cpu_starved (no 0/2 ghost wait); it creates its own 1/2 pool.
+        res_a = ns["_matchmake"]("gpu_a")
+        self.assertEqual(res_a["status"], "forming")
+        self.assertEqual(res_a["clients"], ["gpu_a"])
+        self.assertNotEqual(res_a["pool_id"], "p_cpu_starved")
+        self.assertEqual(cpu_pool["clients"], ["cpu_slow"])
+
+        # 2nd fast GPU skips p_cpu_starved and immediately pairs + activates with gpu_a!
+        res_b = ns["_matchmake"]("gpu_b")
+        self.assertEqual(res_b["status"], "training")
+        self.assertEqual(res_b["pool_id"], res_a["pool_id"])
+        self.assertEqual(set(res_b["clients"]), {"gpu_a", "gpu_b"})
+        self.assertEqual(cpu_pool["clients"], ["cpu_slow"])
+
+    def test_matchmake_falls_through_sorted_candidates_when_activate_pool_declines(self):
+        # Belt-and-suspenders: even if _activate_pool dynamically returns False on candidate #1,
+        # _matchmake rolls back candidate #1 and activates candidate #2 instead of returning 0/2.
+        ns = _make_ns(unified=True)
+        now = time.time()
+        for k, ip in (("peer_bad", "20.10.0.1"), ("peer_good", "20.10.0.2"), ("joiner", "20.10.0.3")):
+            ns["client_hardware"][k] = _hw(
+                backend="CUDA", gpu="NVIDIA GeForce RTX 4090", cc="sm_89", autocast="bf16",
+                optim="adamw8bit", can_8bit=True, dn="fla", compiled=True, tok_s_bf16=9000.0, ip=ip,
+            )
+        p_bad = {
+            "pool_id": "p_bad", "clients": ["peer_bad"],
+            "hardware_sig": ns["_hw_signature"]("peer_bad"),
+            "status": "forming", "created_at": now - 900, "last_activity": now,
+            "round": 1, "deltas": {},
+        }
+        p_good = {
+            "pool_id": "p_good", "clients": ["peer_good"],
+            "hardware_sig": ns["_hw_signature"]("peer_good"),
+            "status": "forming", "created_at": now - 10, "last_activity": now,
+            "round": 1, "deltas": {},
+        }
+        ns["pools"]["p_bad"] = p_bad
+        ns["pools"]["p_good"] = p_good
+        ns["client_pool_map"]["peer_bad"] = "p_bad"
+        ns["client_pool_map"]["peer_good"] = "p_good"
+
+        attempts = []
+        def _selective_activate(pool):
+            attempts.append(pool["pool_id"])
+            if pool["pool_id"] == "p_bad":
+                return False
+            pool["status"] = "training"
+            pool["task_id"] = f"t_{pool['pool_id']}"
+            return True
+
+        ns["_activate_pool"] = _selective_activate
+        res = ns["_matchmake"]("joiner")
+        self.assertEqual(attempts, ["p_bad", "p_good"])
+        self.assertEqual(p_bad["clients"], ["peer_bad"])
+        self.assertEqual(p_bad["status"], "forming")
+        self.assertEqual(res["pool_id"], "p_good")
+        self.assertEqual(res["status"], "training")
+        self.assertEqual(set(res["clients"]), {"peer_good", "joiner"})
+
 
 if __name__ == "__main__":
     unittest.main()
