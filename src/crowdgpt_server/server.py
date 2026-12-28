@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.39"
+SERVER_VERSION = "3.40"
 
 import numpy as np
 import torch
@@ -2426,6 +2426,61 @@ N2_MIN_COS = _env_float("CROWDGPT_N2_MIN_COS", 0.5)
 # Power-solo pools are not cross-checked, so they keep the client's native precision in every mode.
 POOL_BF16 = (os.getenv("CROWDGPT_POOL_BF16", "arch") or "arch").strip().lower()
 if POOL_BF16 not in ("off", "arch", "strict", "on"): POOL_BF16 = "arch"
+# Unified Crowd-v1.7 cross-check pool (default on for v1.7, off for v1.6).
+# Empirical SPK3 cross-checks across NVIDIA Ampere/Ada/Blackwell, AMD RDNA4/CDNA4, Apple MPS,
+# BF16 vs strict IEEE FP32, FLA vs Torch, AdamW8bit vs FP32 AdamW, compiled vs eager, and
+# Windows vs Linux all pass the n=2 gate (cos >= 0.50) at cos 0.85-0.96. In unified mode,
+# desktop PyTorch backends share one pool, keep their own native precision/optimizer/DeltaNet
+# kernel (targetAutocast="any", targetOptimizer="any", targetDeltaNetKernel="auto"), and prefer
+# speed-similar peers without forcing slower paths. Set CROWDGPT_UNIFIED_POOL=0 to restore
+# legacy per-backend/per-arch/per-kernel/per-optimizer silos.
+_unified_raw = (os.getenv("CROWDGPT_UNIFIED_POOL") or "").strip().lower()
+if _unified_raw in ("1", "true", "yes", "on"):
+    UNIFIED_POOL = True
+elif _unified_raw in ("0", "false", "no", "off"):
+    UNIFIED_POOL = False
+else:
+    UNIFIED_POOL = (MODEL_VERSION == "v1.7")
+# Backends eligible for the unified Crowd-v1.7 pool:
+# - Default desktop PyTorch client (no X-Client-Engine): CUDA, ROCM, MPS, XPU, DIRECTML, CPU.
+# - Allowlisted external engines (X-Client-Engine base name in UNIFIED_ENGINES, default
+#   "crowdgpt-v2" on v1.7): native desktop backends CUDA, ROCM, VULKAN, METAL, CPU.
+# Unlisted external engines (e.g. crowdgpt-rs), Burn (BURN-*), and WebGPU stay strictly isolated.
+# Set CROWDGPT_UNIFIED_ENGINES=none to restrict unified pooling to PyTorch clients only.
+_UNIFIED_PYTORCH_BACKENDS = ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU")
+_UNIFIED_ENGINE_BACKENDS = ("CUDA", "ROCM", "VULKAN", "METAL", "CPU")
+
+def _parse_unified_engines(raw: Optional[str], model_version: str = MODEL_VERSION) -> frozenset:
+    if raw is None or not str(raw).strip():
+        return frozenset({"crowdgpt-v2"}) if model_version == "v1.7" else frozenset()
+    s = str(raw).strip().lower()
+    if s in ("0", "false", "no", "off", "none"):
+        return frozenset()
+    return frozenset(p.strip().split("/", 1)[0] for p in s.split(",") if p.strip())
+
+UNIFIED_ENGINES = _parse_unified_engines(os.getenv("CROWDGPT_UNIFIED_ENGINES"), MODEL_VERSION)
+
+def _unified_member_ok(backend: str, engine: Optional[str]) -> bool:
+    be = str(backend or "").strip().upper()
+    eng = str(engine or "").strip().lower().split("/", 1)[0]
+    if not eng:
+        return be in globals().get("_UNIFIED_PYTORCH_BACKENDS", ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU"))
+    engines = globals().get("UNIFIED_ENGINES")
+    if engines is None:
+        engines = frozenset({"crowdgpt-v2"}) if globals().get("MODEL_VERSION") == "v1.7" else frozenset()
+    return eng in engines and be in globals().get("_UNIFIED_ENGINE_BACKENDS", ("CUDA", "ROCM", "VULKAN", "METAL", "CPU"))
+
+def _pool_unified_ok(pool: dict) -> bool:
+    sig = pool.get("hardware_sig") or ()
+    clients = pool.get("clients") or []
+    known = [client_hardware[c] for c in clients if c in client_hardware]
+    if not known and not sig:
+        return False
+    if sig:
+        sig_eng = sig[10] if len(sig) > 10 else ""
+        if not _unified_member_ok(sig[0], sig_eng):
+            return False
+    return all(_unified_member_ok(hw.get("backend"), hw.get("engine")) for hw in known)
 # Allow post-fix WebGPU browsers (X-Client-Train-Recipe: desktop-v2, with FP32 control
 # tensors + deterministic BF16 stochastic rounding) to fall back into non-WebGPU fp32 pools
 # after FALLBACK_WAIT_S. Disabled by default until live cohort cross-check parity between
@@ -2552,6 +2607,10 @@ MATCHMAKING = {
     # Give a newly arrived BF16 or FLA peer its own short opportunity to match.
     # This overlaps the existing wait. Either side reaching starvation ends it.
     "V17_PEER_GRACE_S": max(0, _env_int("CROWDGPT_V17_PEER_GRACE_S", 90)),
+    # Under UNIFIED_POOL, peers within this native throughput ratio pair immediately.
+    # Extreme speed gaps (e.g. a high-end GPU vs a CPU) hold up to FALLBACK_WAIT_S for a
+    # closer-speed peer before pairing anyway so slow nodes never starve. 0 disables the hold.
+    "SPEED_MATCH_MAX_RATIO": max(0.0, _env_float("CROWDGPT_SPEED_MATCH_MAX_RATIO", 4.0)),
     # When a duo is left with one useful member (the other went silent, handed its task back,
     # or is too slow for POOL_COMPLETE_S), the empty seat is offered with the SAME task to
     # another client instead of discarding the delta already delivered.  Unlike the old
@@ -3181,6 +3240,22 @@ def _pool_target_optimizer(pool: dict) -> str:
     if (pool.get("power") or pool.get("adaptive_solo")) and len(pool["clients"]) == 1:
         native = _norm_opt((client_hardware.get(pool["clients"][0]) or {}).get("optim"))
         return "adamw8bit" if native == "adamw8bit" else "adamw_fp32"
+    if (bool(globals().get("UNIFIED_POOL", False))
+            and globals().get("POOL_BF16", "arch") != "off"):
+        _u_pool = globals().get("_pool_unified_ok")
+        if callable(_u_pool):
+            _pool_ok = _u_pool(pool)
+        else:
+            _ub = ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU")
+            _sig = pool.get("hardware_sig") or ()
+            _clients = pool.get("clients") or []
+            _known = [client_hardware[c] for c in _clients if c in client_hardware]
+            _sig_ok = (not _sig) or (_sig[0] in _ub and not (len(_sig) > 10 and _sig[10]))
+            _pool_ok = (bool(_known) or bool(_sig)) and _sig_ok and all(
+                hw.get("backend") in _ub and not hw.get("engine") for hw in _known
+            )
+        if _pool_ok:
+            return "any"
     for c in pool["clients"]:
         _can_fp32, can_8bit = _client_opt_caps(c)
         if not can_8bit:
@@ -4102,7 +4177,7 @@ def _gpu_arch_class(gpu_name: str) -> str:
     if any(x in g for x in ("1080","1070","1060","1050","titan x","titan v")): return "pascal"
     if "v100" in g: return "volta"
     if "arc" in g: return "intel_arc"
-    if any(x in g for x in ("radeon","mi250","mi300","mi210","mi100")): return "rocm"
+    if any(x in g for x in ("radeon","mi250","mi300","mi325","mi350","mi210","mi100")): return "rocm"
     return "unknown"
 
 def _gpu_card_class(gpu_name: str) -> str:
@@ -4192,8 +4267,16 @@ def _pool_hardware_breakdown(pool_list) -> dict:
         clients = pool.get("clients", [])
         keys = []
         for c in clients:
-            gpu = (hardware.get(c) or {}).get("gpu") or ""
-            key = f"{sig[0]}-{sig[2]}-{_gpu_display_class(gpu) or sig[4]}"
+            hw = hardware.get(c) or {}
+            gpu = hw.get("gpu") or ""
+            has_backend = bool(hw.get("backend"))
+            backend = str(hw.get("backend")).upper() if has_backend else sig[0]
+            ac = str(hw.get("autocast")).lower() if hw.get("autocast") else sig[2]
+            if backend == "DIRECTML":
+                family = _gpu_display_class(gpu) or ("unknown" if has_backend else sig[4])
+            else:
+                family = _gpu_display_class(gpu) or (_gpu_arch_class(gpu) if (gpu and has_backend) else "") or ("unknown" if has_backend else sig[4])
+            key = f"{backend}-{ac}-{family}"
             keys.append(key)
             breakdown.setdefault(key, {
                 "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
@@ -4210,6 +4293,8 @@ def _pool_hardware_breakdown(pool_list) -> dict:
 
 def _force_fp32_arch(gpu_name: str) -> bool:
     a = _gpu_arch_class(gpu_name)
+    if bool(globals().get("UNIFIED_POOL", False)) and globals().get("POOL_BF16", "arch") != "off":
+        return a in ("pascal", "turing", "volta")
     return a in ("pascal", "turing", "volta", "hopper", "blackwell_dc", "unknown")
 
 def _backend_forces_fp32(backend: str) -> bool:
@@ -4281,6 +4366,16 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: boo
 
     Arch is intentionally ignored (cross-arch tolerated at 5× threshold)."""
     if len(client_sig) < 4 or len(pool_sig) < 4: return False
+    _unified_on = bool(globals().get("UNIFIED_POOL", False)) and globals().get("POOL_BF16", "arch") != "off"
+    c_engine = client_sig[10] if len(client_sig) > 10 else None
+    p_engine = pool_sig[10] if len(pool_sig) > 10 else None
+    if _unified_on:
+        _u_ok = globals().get("_unified_member_ok")
+        if not callable(_u_ok):
+            _u_ok = lambda be, eng: (not eng) and be in ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU")
+        _both_unified = _u_ok(client_sig[0], c_engine) and _u_ok(pool_sig[0], p_engine)
+    else:
+        _both_unified = False
     # Browser builds declare their v1.7 training recipe at index 11 ("desktop-v2" for fixed
     # FP32-control + stochastic-rounding tabs, "desktop" for legacy pre-fix BF16-RNE tabs, or
     # None for older builds). Different browser recipes never mix with each other.
@@ -4290,23 +4385,32 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: boo
         if _webgpu_recipe(client_sig) != _webgpu_recipe(pool_sig):
             return False
     elif client_sig[0] != pool_sig[0]:
-        # Backend exact, except that a post-fix browser on "desktop-v2" may pair with an fp32
-        # pool of another backend once the fallback wait is over AND
-        # CROWDGPT_WEBGPU_DESKTOP_FALLBACK=1 is explicitly enabled. Legacy pre-fix "desktop"
-        # tabs never cross-pair with desktop FP32 pools, and a bf16 pool is never pulled down
-        # to fp32 for a browser.
         web_sig = client_sig if client_sig[0] == "WEBGPU" else (pool_sig if pool_sig[0] == "WEBGPU" else None)
-        if not (web_sig is not None
-                and allow_fallback
-                and bool(globals().get("WEBGPU_DESKTOP_FALLBACK", False))
-                and _webgpu_recipe(web_sig) == "desktop-v2"
-                and str(client_sig[2]).lower() == "fp32"
-                and str(pool_sig[2]).lower() == "fp32"):
+        if web_sig is not None:
+            # Browser cross-backend fallback stays gated behind desktop-v2 + explicit opt-in
+            # + fp32 desktop peers (never pulling a bf16 pool down to fp32).
+            if not (allow_fallback
+                    and bool(globals().get("WEBGPU_DESKTOP_FALLBACK", False))
+                    and _webgpu_recipe(web_sig) == "desktop-v2"
+                    and str(client_sig[2]).lower() == "fp32"
+                    and str(pool_sig[2]).lower() == "fp32"):
+                return False
+        elif not _both_unified:
             return False
     # Pools saved before the Engram flag have 7-entry signatures; treat them as Engram pools.
     c_engram = client_sig[7] if len(client_sig) > 7 else True
     p_engram = pool_sig[7] if len(pool_sig) > 7 else True
     if c_engram != p_engram: return False  # an Engram-less delta has no Engram tail to merge
+
+    # Unified-eligible members (desktop PyTorch backends and engines explicitly allowlisted
+    # in UNIFIED_ENGINES, such as crowdgpt-v2) may share a single Crowd-v1.7 pool.
+    if _both_unified:
+        return True
+
+    # A different engine never pools outside the unified allowlist (UNIFIED_ENGINES):
+    # unlisted engines such as crowdgpt-rs stay strictly isolated even under fallback.
+    if (c_engine or None) != (p_engine or None):
+        return False
 
     # Separate compiled vs eager peers under strict matching when both report X-Client-Compiled
     # (legacy 8-entry signatures have None and stay compatible; starvation fallback still pairs).
@@ -4321,13 +4425,6 @@ def _pools_compatible(client_sig: tuple, pool_sig: tuple, *, allow_fallback: boo
     c_dn = client_sig[9] if len(client_sig) > 9 else None
     p_dn = pool_sig[9] if len(pool_sig) > 9 else None
     if not allow_fallback and c_dn is not None and p_dn is not None and c_dn != p_dn:
-        return False
-
-    # A different engine never pools, not even under fallback: nothing aligns two programs'
-    # kernels the way the pool targets align precision, optimizer and DeltaNet kernel.
-    c_engine = client_sig[10] if len(client_sig) > 10 else None
-    p_engine = pool_sig[10] if len(pool_sig) > 10 else None
-    if (c_engine or None) != (p_engine or None):
         return False
 
     def _norm_opt(s):
@@ -4382,6 +4479,21 @@ def _pool_target_autocast(pool: dict) -> str:
         return native if native in ("bf16", "fp32") else "fp32"
 
     if POOL_BF16 == "off": return "fp32"
+    if bool(globals().get("UNIFIED_POOL", False)):
+        _u_pool = globals().get("_pool_unified_ok")
+        if callable(_u_pool):
+            _pool_ok = _u_pool(pool)
+        else:
+            _ub = ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU")
+            _sig = pool.get("hardware_sig") or ()
+            _clients = pool.get("clients") or []
+            _known = [client_hardware[c] for c in _clients if c in client_hardware]
+            _sig_ok = (not _sig) or (_sig[0] in _ub and not (len(_sig) > 10 and _sig[10]))
+            _pool_ok = (bool(_known) or bool(_sig)) and _sig_ok and all(
+                hw.get("backend") in _ub and not hw.get("engine") for hw in _known
+            )
+        if _pool_ok:
+            return "any"
     # If any member is native fp32, force fp32 for the whole pool.
     for c in pool["clients"]:
         if str((client_hardware.get(c) or {}).get("autocast") or "").lower() == "fp32":
@@ -4422,6 +4534,22 @@ def _pool_target_deltanet_kernel(pool: dict, target_autocast: Optional[str] = No
                 ac = ""
     if ac == "fp32":
         return "torch"
+    if (bool(globals().get("UNIFIED_POOL", False))
+            and globals().get("POOL_BF16", "arch") != "off"):
+        _u_pool = globals().get("_pool_unified_ok")
+        if callable(_u_pool):
+            _pool_ok = _u_pool(pool)
+        else:
+            _ub = ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU")
+            _sig = pool.get("hardware_sig") or ()
+            _clients = pool.get("clients") or []
+            _known = [client_hardware[c] for c in _clients if c in client_hardware]
+            _sig_ok = (not _sig) or (_sig[0] in _ub and not (len(_sig) > 10 and _sig[10]))
+            _pool_ok = (bool(_known) or bool(_sig)) and _sig_ok and all(
+                hw.get("backend") in _ub and not hw.get("engine") for hw in _known
+            )
+        if _pool_ok:
+            return "auto"
     kernels = []
     hw_sig = pool.get("hardware_sig") or ()
     sig_kernel = str(hw_sig[9]).strip().lower() if len(hw_sig) >= 10 else ""
@@ -4440,6 +4568,19 @@ def _pool_target_deltanet_kernel(pool: dict, target_autocast: Optional[str] = No
 
 def _v17_match_cost(pool: dict, joiner: str) -> int:
     """Rank already eligible matches by the fast path they would give up."""
+    if bool(globals().get("UNIFIED_POOL", False)) and globals().get("POOL_BF16", "arch") != "off":
+        _jhw = client_hardware.get(joiner) or {}
+        _u_ok = globals().get("_unified_member_ok")
+        _u_pool = globals().get("_pool_unified_ok")
+        if callable(_u_ok) and callable(_u_pool):
+            if _u_pool(pool) and _u_ok(_jhw.get("backend"), _jhw.get("engine")):
+                return 0
+        else:
+            _ub = ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU")
+            _sig = pool.get("hardware_sig") or ()
+            if ((_sig[0] in _ub and not (len(_sig) > 10 and _sig[10]) if _sig else True)
+                    and _jhw.get("backend") in _ub and not _jhw.get("engine")):
+                return 0
     trial = {**pool, "clients": [*pool["clients"], joiner]}
     bf16 = [client_hardware[c] for c in trial["clients"]
             if (client_hardware.get(c) or {}).get("autocast") == "bf16"]
@@ -4461,8 +4602,8 @@ def _training_targets(pool_list) -> dict:
             continue
         ac = pool.get("target_autocast")
         kernel = pool.get("target_deltanet_kernel")
-        key = ac if ac in ("bf16", "fp32") else "unknown"
-        if kernel in ("fla", "torch"):
+        key = ac if ac in ("bf16", "fp32", "any") else "unknown"
+        if kernel in ("fla", "torch", "auto"):
             key += "-" + kernel
         counts[key] = counts.get(key, 0) + 1
     return counts
@@ -4500,6 +4641,10 @@ def _measured_tok_s(hw, precision: Optional[str] = None) -> Optional[float]:
         except Exception: return None
         return r if math.isfinite(r) and r > 0 else None
     prec = str(precision or "").strip().lower()
+    if prec == "any":
+        native_ac = str(hw.get("autocast") or "").strip().lower()
+        if native_ac in ("bf16", "fp32"):
+            prec = native_ac
     r_bf16 = _valid(hw.get("tok_s_bf16"))
     r_fp32 = _valid(hw.get("tok_s_fp32"))
     r_legacy = _valid(hw.get("tok_s"))
@@ -4729,7 +4874,7 @@ def _activate_pool(pool: dict):
     engines = _engine_counts([{"status": "training", "clients": pool["clients"]}])
     if engines:
         pace["engines"] = engines
-    if pool_dn_kernel in ("fla", "torch"):
+    if pool_dn_kernel in ("fla", "torch", "auto"):
         members = [client_hardware.get(c) or {} for c in pool["clients"]]
         pace.update(deltaNetKernel=pool_dn_kernel,
                     bf16Capable=sum(h.get("autocast") == "bf16" for h in members),
@@ -5353,13 +5498,33 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         now_mm = time.time()
         fallback_s = float(MATCHMAKING.get("FALLBACK_WAIT_S", 90))
         client_waited = _waited_s(client_key)
-        prefer_fast = (globals().get("MODEL_VERSION") == "v1.7" and not power
+        _u_ok = globals().get("_unified_member_ok")
+        if not callable(_u_ok):
+            _u_ok = lambda be, eng: (not eng) and be in ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU")
+        _unified = (
+            bool(globals().get("UNIFIED_POOL", False))
+            and globals().get("POOL_BF16", "arch") != "off"
+            and _u_ok(hw_sig[0], hw_sig[10] if len(hw_sig) > 10 else "")
+        )
+        prefer_fast = (not _unified and globals().get("MODEL_VERSION") == "v1.7" and not power
                        and hw_sig[0] in ("CUDA", "ROCM") and POOL_BF16 != "off")
         fast_wait = min(MATCHMAKING.get("V17_FAST_WAIT_S", 0), MATCHMAKING["STARVED_ADMIT_S"])
-        if (prefer_fast and fast_wait
-                and _round_time_left_s() <= ROUND_END_MARGIN_S + ROUND_END_MIN_TRAIN_S + fast_wait):
+        _rtl_fn = globals().get("_round_time_left_s")
+        _round_left = _rtl_fn() if callable(_rtl_fn) else float("inf")
+        _end_margin = float(globals().get("ROUND_END_MARGIN_S", 0)) + float(globals().get("ROUND_END_MIN_TRAIN_S", 0))
+        if prefer_fast and fast_wait and _round_left <= _end_margin + fast_wait:
             fast_wait = 0
         grace = min(fast_wait, MATCHMAKING.get("V17_PEER_GRACE_S", 0)) if prefer_fast else 0
+        max_speed_ratio = float(MATCHMAKING.get("SPEED_MATCH_MAX_RATIO", 4.0) or 0.0) if _unified else 0.0
+        speed_hold_ok = (
+            _unified and not power and max_speed_ratio > 0 and fallback_s > 0
+            and _round_left > _end_margin + fallback_s
+        )
+        _eff_fn = globals().get("_effective_tok_s")
+        my_rate, my_assumed = (
+            _eff_fn(client_hardware.get(client_key) or {}, "any")
+            if (_unified and callable(_eff_fn)) else (None, True)
+        )
 
         def loses_fast_path(key, cost):
             # Cost 2 loses BF16, cost 1 keeps BF16 but loses FLA.
@@ -5369,7 +5534,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         # A client can poll again from either side of the match. Use the same
         # clock for both directions, including after a solo pool was restored.
         own_age = client_waited
-        if existing_solo is not None and grace:
+        if existing_solo is not None and (grace or _unified):
             own_age = max(own_age, now_mm - float(existing_solo.get("created_at", now_mm)))
         my_can_fp32, my_8bit = _client_opt_caps(client_key)
         for pool in pools.values():
@@ -5381,16 +5546,28 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                                       overflow_max=MATCHMAKING["POOL_OVERFLOW_MAX"],
                                       starved_s=MATCHMAKING["STARVED_ADMIT_S"]):
                 continue
+            # Keep WebGPU browsers and non-fp32 desktop peers strictly separated in both join
+            # directions even when CROWDGPT_WEBGPU_DESKTOP_FALLBACK=1 and POOL_SIZE >= 3.
+            _pool_be = (pool.get("hardware_sig") or ("",))[0]
+            if hw_sig[0] == "WEBGPU" and _pool_be != "WEBGPU":
+                if any(str((client_hardware.get(c) or {}).get("autocast") or "").lower() != "fp32"
+                       for c in pool["clients"]):
+                    continue
+            elif hw_sig[0] != "WEBGPU" and str(hw_sig[2]).lower() != "fp32":
+                if any((client_hardware.get(c) or {}).get("backend") == "WEBGPU"
+                       for c in pool["clients"]):
+                    continue
             strict_ok = _pools_compatible(hw_sig, pool["hardware_sig"])
             used_fallback = False
+            pool_age = max(0.0, now_mm - float(pool.get("created_at", now_mm)))
+            pool_waited = max(pool_age, max((_waited_s(c) for c in pool["clients"]), default=0.0))
             if not strict_ok:
-                pool_waited = max(0.0, now_mm - float(pool.get("created_at", now_mm)))
-                if fallback_s <= 0 or (client_waited < fallback_s and pool_waited < fallback_s):
+                if fallback_s <= 0 or (own_age < fallback_s and pool_waited < fallback_s):
                     continue
                 # Safe starvation fallback: only if both sides can run fp32-AdamW when
                 # downgrading optimizer, and _pool_target_autocast/_pool_target_optimizer
                 # will force a single shared precision + optimizer for all pool members.
-                if not my_can_fp32 or not all(_client_opt_caps(c)[0] for c in pool["clients"]):
+                if not _unified and (not my_can_fp32 or not all(_client_opt_caps(c)[0] for c in pool["clients"])):
                     continue
                 if not _pools_compatible(hw_sig, pool["hardware_sig"], allow_fallback=True):
                     continue
@@ -5414,21 +5591,41 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                     if callable(_ac_fn) and _ac_fn({**pool, "clients": _trial_members}) == "fp32":
                         continue
             if power and not POWER["JOIN_ANY_POOL"] and n_pool + 1 < MATCHMAKING["POOL_SIZE"]: continue
+            speed_ratio = 1.0
+            cpu_mismatch = False
+            unmeasured_pair = False
+            if _unified and callable(_eff_fn) and my_rate:
+                pool_rate, pool_assumed = None, False
+                for member in pool["clients"]:
+                    mr, ma = _eff_fn(client_hardware.get(member) or {}, "any")
+                    if mr and (pool_rate is None or mr < pool_rate):
+                        pool_rate, pool_assumed = mr, ma
+                if pool_rate:
+                    speed_ratio = max(my_rate, pool_rate) / min(my_rate, pool_rate)
+                    cpu_mismatch = (hw_sig[0] == "CPU") != any(
+                        (client_hardware.get(c) or {}).get("backend") == "CPU" for c in pool["clients"]
+                    )
+                    unmeasured_pair = bool(my_assumed or pool_assumed)
+                    need_speed_hold = cpu_mismatch or (not unmeasured_pair and speed_ratio > max_speed_ratio)
+                    if (speed_hold_ok and need_speed_hold
+                            and own_age < fallback_s and pool_waited < fallback_s
+                            and own_age < MATCHMAKING["STARVED_ADMIT_S"]
+                            and pool_waited < MATCHMAKING["STARVED_ADMIT_S"]):
+                        continue
             cost = 0
             if prefer_fast and n_pool == 1:
-                age = max(0.0, now_mm - float(pool.get("created_at", now_mm)))
-                if age < MATCHMAKING["STARVED_ADMIT_S"]:
+                if pool_age < MATCHMAKING["STARVED_ADMIT_S"]:
                     cost = _v17_match_cost(pool, client_key)
-                    if cost and max(age, client_waited) < fast_wait:
+                    if cost and max(pool_age, client_waited) < fast_wait:
                         continue
                     if cost and grace:
                         peer = pool["clients"][0]
-                        peer_waited = max(age, _waited_s(peer))
+                        peer_waited = max(pool_age, _waited_s(peer))
                         if (max(own_age, peer_waited) < MATCHMAKING["STARVED_ADMIT_S"]
                                 and ((own_age < grace and loses_fast_path(client_key, cost))
                                      or (peer_waited < grace and loses_fast_path(peer, cost)))):
                             continue
-            candidates.append((pool, used_fallback, cost))
+            candidates.append((pool, used_fallback, cost, speed_ratio, pool_waited, cpu_mismatch, unmeasured_pair))
 
         best = None
         best_fallback = False
@@ -5450,7 +5647,22 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
             my_tok_s = _peer_tok_s(client_key)
 
             def _priority(item):
-                p, is_fb, cost = item
+                p, is_fb, cost, s_ratio, p_waited, p_cpu_mm, p_unmeas = item
+                if _unified:
+                    starved = p_waited >= MATCHMAKING["STARVED_ADMIT_S"]
+                    if starved:
+                        s_tier = 0
+                    elif p_cpu_mm:
+                        s_tier = 2
+                    elif p_unmeas:
+                        s_tier = 1
+                    elif s_ratio <= 2.0:
+                        s_tier = 0
+                    elif max_speed_ratio <= 0 or s_ratio <= max_speed_ratio:
+                        s_tier = 1
+                    else:
+                        s_tier = 2
+                    return (s_tier, 1 if is_fb else 0, -len(p["clients"]), float(p.get("created_at", 0.0)))
                 pccs = _pool_ccs(p)
                 # 0 = same-cc (all pool members share my cc) → bf16 fast path
                 # 1 = anything else (mixed or unknown) → will be forced to fp32 at activation
@@ -5488,7 +5700,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 # retaining their precision, then use the existing tie breakers.
                 return (cost, 1 if is_fb else 0, same_cc, opt_pref, _autocast_rank(p),
                         -len(p["clients"]), speed_gap, float(p.get("created_at", 0.0)))
-            best, best_fallback, _ = min(candidates, key=_priority)
+            best, best_fallback, _, _, _, _, _ = min(candidates, key=_priority)
             # A starved Torch pool has cost zero. If another *already
             # eligible* fallback keeps FLA, allow it to go first just once.
             # On the next such opportunity the long-waiting pool wins again.
@@ -5504,7 +5716,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                                 and not _v17_match_cost(item[0], client_key)]
                 if alternatives:
                     yielded = best
-                    best, best_fallback, _ = min(alternatives, key=_priority)
+                    best, best_fallback, _, _, _, _, _ = min(alternatives, key=_priority)
 
         if best is not None:
             if existing_solo is not None:
@@ -5611,6 +5823,26 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
         _dn_kernel = _dn_fn(pool, _eff_ac) if callable(_dn_fn) else None
     elif _dn_kernel == "fla" and _eff_ac == "fp32":
         _dn_kernel = "torch"
+    # For unified pools ("any" / "auto"), resolve per-client native targets in the task payload:
+    # - Keeps MPS on "any" so rounds.py retains allow_bf16_saved_acts=True.
+    # - Keeps heterogeneous --gpus and older Pascal/Turing CUDA clients safely in "fp32".
+    # - Sends each client's own advertised DeltaNet kernel ("fla" or "torch") so R9700 fast
+    #   profiles (which require model.deltanet_kernel == "fla") and client kernel logs stay active.
+    _cli_hw = (globals().get("client_hardware") or {}).get(client_key) or {}
+    _cli_backend = str(_cli_hw.get("backend") or "").upper()
+    _cli_ac = _eff_ac or CROSS_CHECK["TARGET_AUTOCAST"]
+    if _cli_ac == "any" and _cli_backend != "MPS":
+        _native_ac = str(_cli_hw.get("autocast") or "").strip().lower()
+        if _native_ac in ("bf16", "fp32"):
+            _cli_ac = _native_ac
+    _cli_dn = _dn_kernel
+    if _cli_dn == "auto":
+        if _cli_ac == "fp32":
+            _cli_dn = "torch"
+        elif _cli_backend != "MPS":
+            _native_dn = str(_cli_hw.get("deltanet_kernel") or "").strip().lower()
+            if _native_dn in ("fla", "torch"):
+                _cli_dn = _native_dn
     metadata = {
         "taskId": pool["task_id"], "globalStep": _reported_step,
         "currentRound": round_state["current_round"],
@@ -5632,11 +5864,11 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             "targetLocalSteps": pool.get("target_steps", CROSS_CHECK["TARGET_LOCAL_STEPS"]),
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
             "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
-            "targetAutocast": pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"],
+            "targetAutocast": _cli_ac,
             "targetOptimizer": pool.get("target_optimizer") or CROSS_CHECK["TARGET_OPTIMIZER"],
             "targetLr": pool.get("target_lr") if pool.get("target_lr") is not None else LEGACY_CLIENT_LR,
             "targetWarmupSteps": int(pool.get("target_warmup_steps")) if pool.get("target_warmup_steps") is not None else 0,
-            **({"targetDeltaNetKernel": _dn_kernel} if _dn_kernel is not None else {}),
+            **({"targetDeltaNetKernel": _cli_dn} if _cli_dn is not None else {}),
             # Seconds left until the coordinator stops waiting for this pool (relative, so the
             # client's clock does not matter).  A client that can't make it can hand the task
             # back with POST /fl/task/release.
@@ -6152,28 +6384,36 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float,
     target_ac = str(pool.get("target_autocast") or "").strip().lower()
     client_ac = str((hw_sig[2] if len(hw_sig) > 2 else "") or hw.get("autocast") or "").strip().lower()
     # Adaptive-solo rescue must never downgrade a BF16 client into an FP32 fallback seat.
-    if no_downgrade and client_ac == "bf16" and target_ac != "bf16":
+    # Unified pools ("any") resolve each member to its own native precision, so they do not
+    # downgrade a BF16 veteran.
+    if no_downgrade and client_ac == "bf16" and target_ac not in ("bf16", "any"):
         return False
     _fp32_blk = globals().get("_fp32_fallback_blocked")
     if target_ac == "fp32" and client_ac == "bf16" and callable(_fp32_blk) and _fp32_blk(client_key, now):
         return False
-    # The task is already fixed: the joiner has to train it exactly as the members did.  An
-    # fp32 pool accepts any precision unless no_downgrade is set, and the optimizer is checked
-    # against the target below.
+    # The task is already fixed: the joiner has to train it exactly as the members did.
+    # Unified ("any") pools accept unified-eligible peers (never WebGPU); an fp32 pool accepts
+    # any precision unless no_downgrade is set; a restored bf16 pool still requires bf16.
+    if target_ac == "any" and hw_sig and hw_sig[0] == "WEBGPU":
+        return False
     if not _pools_compatible(hw_sig, pool["hardware_sig"],
-                             allow_fallback=(target_ac == "fp32" and not no_downgrade)):
+                             allow_fallback=(target_ac == "any" or (target_ac == "fp32" and not no_downgrade))):
         return False
     can_fp32, can_8bit = _client_opt_caps(client_key)
     target_opt = _norm_opt(pool.get("target_optimizer"))
     if (target_opt == "adamw8bit" and not can_8bit) or (target_opt == "adamw_fp32" and not can_fp32):
         return False
     if _pool_contains_same_actor(pool, client_key): return False
+    _hw_ac = str(hw.get("autocast") or "").strip().lower()
+    if target_ac == "bf16" and _hw_ac and _hw_ac != "bf16":
+        return False
     client_dn = (hw.get("deltanet_kernel") or "").strip().lower()
-    if pool.get("target_deltanet_kernel") == "fla" and client_dn != "fla":
+    target_dn = pool.get("target_deltanet_kernel")
+    if target_dn == "fla" and client_dn != "fla":
         return False
     if (no_downgrade and globals().get("MODEL_VERSION") == "v1.7"
             and client_ac == "bf16" and client_dn == "fla"
-            and pool.get("target_deltanet_kernel") != "fla"):
+            and target_dn not in ("fla", "auto")):
         return False
     # The pool's LR schedule was negotiated with its members (_pool_target_lr/_warmup_steps): an
     # older client that can't follow it would train a different schedule than its partner.
@@ -13337,7 +13577,14 @@ def get_model_info():
             "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
             "fp32SoloDissolveS": MATCHMAKING["FP32_SOLO_DISSOLVE_S"],
             "hwBsTolerance": MATCHMAKING["HW_BS_TOLERANCE"],
-            "matchingRule": "v2.3: backend exact; optim normalize+wildcard+fp32/8bit mix; autocast asymmetric (fp32 pool accepts any, bf16 pool bf16 only); solo forming pools re-matched on every poll"},
+            "unifiedPool": bool(UNIFIED_POOL and POOL_BF16 != "off"),
+            "unifiedEngines": sorted(UNIFIED_ENGINES) if (UNIFIED_POOL and POOL_BF16 != "off") else [],
+            "speedMatchMaxRatio": MATCHMAKING["SPEED_MATCH_MAX_RATIO"],
+            "matchingRule": (
+                "v3.40 unified: desktop PyTorch backends and allowlisted engines (crowdgpt-v2) share one pool with per-client native precision/optimizer/DeltaNet kernel and speed-affinity pairing; Burn, unlisted engines (crowdgpt-rs), and WebGPU stay isolated"
+                if (UNIFIED_POOL and POOL_BF16 != "off")
+                else "v2.3: backend exact; optim normalize+wildcard+fp32/8bit mix; autocast asymmetric (fp32 pool accepts any, bf16 pool bf16 only); solo forming pools re-matched on every poll"
+            )},
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED, "revision": current_hf_revision,
             "revisionStep": hf_revision_global_step,
             "directDownloads": bool(_build_hf_weights_metadata("bf16"))} if HF_ENABLED else {}}
