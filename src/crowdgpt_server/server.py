@@ -9805,10 +9805,14 @@ def weight_ema_enabled() -> bool:
 
 
 def _weight_ema_clock(step_now: int) -> Tuple[float, str]:
-    """Return ``(clock_value, unit)`` for PowerEMA: cumulative WSD tokens when active, else global steps."""
-    if globals().get("WSD") is not None and globals().get("_wsd_progress") is not None:
-        tok = int(getattr(_wsd_progress, "tokens", 0) or 0)
-        return float(max(0, tok)), "tokens"
+    """Return ``(clock_value, unit)`` for PowerEMA: cumulative WSD tokens when full history is known, else global steps."""
+    wsd = globals().get("WSD")
+    prog = globals().get("_wsd_progress")
+    if wsd is not None and prog is not None:
+        since_step = int(getattr(prog, "since_step", 0) or 0)
+        tok = int(getattr(prog, "tokens", 0) or 0)
+        if since_step == 0 and (tok > 0 or int(step_now) <= 0):
+            return float(tok), "tokens"
     return float(max(0, int(step_now))), "steps"
 
 
@@ -9864,13 +9868,18 @@ def _load_weight_ema_meta() -> bool:
             return False
         meta_path = EMA_WEIGHTS_FILE.with_suffix(".meta.json")
         if meta_path.exists():
-            m = json.loads(meta_path.read_text(encoding="utf-8"))
-            disk_updates = int(m.get("updates") or 0)
-            disk_step = int(m.get("step") or 0)
-            disk_pending = float(m.get("pending_dt") or 0.0)
-            disk_mode = str(m.get("mode") or "fixed").strip().lower()
-            disk_clock = float(m.get("clock") if m.get("clock") is not None else disk_step)
-            disk_unit = str(m.get("clock_unit") or "steps")
+            try:
+                m = json.loads(meta_path.read_text(encoding="utf-8"))
+                disk_updates = int(m.get("updates") or 0)
+                disk_step = int(m.get("step") or 0)
+                disk_pending = float(m.get("pending_dt") or 0.0)
+                disk_mode = str(m.get("mode") or "fixed").strip().lower()
+                disk_clock = float(m.get("clock") if m.get("clock") is not None else disk_step)
+                disk_unit = str(m.get("clock_unit") or "steps")
+            except Exception as me:
+                log.warning(f"⚠️ Corrupt EMA metadata {meta_path.name} on startup ({me}); treating as stale")
+                disk_updates, disk_step, disk_pending = 0, 0, 0.0
+                disk_mode, disk_clock, disk_unit = "corrupt", 0.0, "steps"
         else:
             disk_updates, disk_step, disk_pending = 0, 0, 0.0
             disk_mode, disk_clock, disk_unit = "fixed", 0.0, "steps"
@@ -10163,6 +10172,8 @@ def _update_weight_ema(step_fraction: float, step_now: int, chunk: int = 4_000_0
         _EMA["pending_dt"] = pending_dt
         return None
     step_prev = int(_EMA.get("step", 0))
+    if step_now_i < step_prev:
+        return 1.0
     if mode == "power":
         if _EMA.get("clock_unit") == clk_unit:
             clk_prev = float(_EMA.get("clock", 0.0))

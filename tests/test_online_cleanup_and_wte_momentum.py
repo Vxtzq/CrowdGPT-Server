@@ -370,7 +370,7 @@ class DecoupledWteMomentumTests(unittest.TestCase):
 class DiskBackedWeightEmaTests(unittest.TestCase):
     def _make_ema_ns(self, tmpdir: Path, model_size=24, eng_size=12, decay=0.95, min_dt=0.5,
                      agg_mode="online", mode="fixed", power_gamma=64.0, global_step=100,
-                     wsd=None, wsd_tokens=0):
+                     wsd=None, wsd_tokens=0, wsd_since_step=0):
         log = logging.getLogger("test_weight_ema")
         log.addHandler(logging.NullHandler())
         ns = {
@@ -392,7 +392,7 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
             "_ST_DTYPES": {"bf16": ("BF16", 2), "fp32": ("F32", 4), "fp16": ("F16", 2)},
             "global_step": global_step,
             "WSD": wsd,
-            "_wsd_progress": SimpleNamespace(tokens=wsd_tokens) if wsd is not None else None,
+            "_wsd_progress": SimpleNamespace(tokens=wsd_tokens, since_step=wsd_since_step) if wsd is not None else None,
             "global_weights": torch.full((model_size,), 2.0, dtype=torch.float32),
             "global_engram_weights": torch.full((eng_size,), 5.0, dtype=torch.float32),
             "HARDEN": {"MIN_FREE_DISK_UPLOAD_BYTES": 0},
@@ -534,15 +534,36 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 self.assertTrue(nsa["_ensure_weight_ema_files"]())
                 self.assertTrue(nsb["_ensure_weight_ema_files"]())
                 nsa["global_weights"].fill_(8.0); nsb["global_weights"].fill_(8.0)
-                nsa["_wsd_progress"] = SimpleNamespace(tokens=33_060_000_000)
+                nsa["_wsd_progress"] = SimpleNamespace(tokens=33_060_000_000, since_step=0)
                 d_coal = nsa["_update_weight_ema"](1.0, 4501)
                 for k in range(1, 6):
-                    nsb["_wsd_progress"] = SimpleNamespace(tokens=33_000_000_000 + k * 12_000_000)
+                    nsb["_wsd_progress"] = SimpleNamespace(tokens=33_000_000_000 + k * 12_000_000, since_step=0)
                     d_split = nsb["_update_weight_ema"](0.1, 4500 + k)
                 self.assertAlmostEqual(d_coal, (33_000_000_000.0 / 33_060_000_000.0) ** 65.0, places=6)
                 self.assertAlmostEqual(d_split, d_coal, places=6)
                 self.assertTrue(torch.allclose(self._read_f32(dt_a / "ema_weights.f32"), self._read_f32(dt_b / "ema_weights.f32"), atol=1e-5))
                 self.assertEqual(nsa["_EMA"]["clock_unit"], "tokens")
+
+                # 2b. Untracked WSD prefix (since_step > 0, e.g. v1.7 CROWDGPT_WSD=0 without PRIOR_TOKENS)
+                #     and wsd_latest.json reset (Progress(0, step)) MUST fall back to global_step clock
+                #     rather than collapsing width or permanently freezing EMA!
+                dt_un = Path(tmp) / "tok_untracked"; dt_un.mkdir()
+                nsu = self._make_ema_ns(dt_un, mode="power", power_gamma=64.0, min_dt=0.0, global_step=4500,
+                                        wsd=object(), wsd_tokens=500_000_000, wsd_since_step=4500)
+                self.assertTrue(nsu["_ensure_weight_ema_files"]())
+                self.assertEqual(nsu["_EMA"]["clock_unit"], "steps")
+                nsu["global_weights"].fill_(8.0)
+                nsu["_wsd_progress"] = SimpleNamespace(tokens=550_000_000, since_step=4500)
+                d_un = nsu["_update_weight_ema"](1.0, 4510)
+                self.assertAlmostEqual(d_un, (4500.0 / 4510.0) ** 65.0, places=6)
+                # Simulate wsd_latest.json mismatch reset on an active token-clock EMA:
+                # transitions cleanly from 'tokens' to 'steps' instead of freezing at alpha=0!
+                nsa["global_weights"].fill_(9.0)
+                nsa["_wsd_progress"] = SimpleNamespace(tokens=0, since_step=4501)
+                d_rst = nsa["_update_weight_ema"](1.0, 4511)
+                self.assertAlmostEqual(d_rst, (4501.0 / 4511.0) ** 65.0, places=6)
+                self.assertEqual(nsa["_EMA"]["clock_unit"], "steps")
+                self.assertEqual(nsa["_EMA"]["step"], 4511)
 
                 # 3. Step 0 -> 1 matches exact EDM2 beta_1 = 0 (replaces random init cleanly)
                 d0 = Path(tmp) / "step0"; d0.mkdir()
@@ -565,12 +586,21 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 self.assertLess(nsl["_update_weight_ema"](1.0, 4610), 1.0)
                 self.assertEqual(nsl["_EMA"]["updates"], 1)
                 self.assertEqual(nsl["_EMA"]["step"], 4610)
-                # Rewind step_now < step_prev -> no-op, step stays 4610, updates stays 1
+                # Rewind step_now < step_prev -> no-op, step stays 4610, updates stays 1 (both power and fixed)
                 self.assertEqual(nsl["_update_weight_ema"](1.0, 4605), 1.0)
                 self.assertEqual(nsl["_EMA"]["updates"], 1)
                 self.assertEqual(nsl["_EMA"]["step"], 4610)
+                dfx = Path(tmp) / "fixed_rewind"; dfx.mkdir()
+                ns_fx = self._make_ema_ns(dfx, mode="fixed", decay=0.8, min_dt=0.0, global_step=100)
+                self.assertTrue(ns_fx["_ensure_weight_ema_files"]())
+                ns_fx["global_weights"].fill_(4.0)
+                self.assertLess(ns_fx["_update_weight_ema"](0.5, 105), 1.0)
+                self.assertEqual(ns_fx["_EMA"]["step"], 105)
+                self.assertEqual(ns_fx["_update_weight_ema"](0.5, 102), 1.0)
+                self.assertEqual(ns_fx["_EMA"]["step"], 105)
+                self.assertEqual(ns_fx["_EMA"]["updates"], 1)
 
-                # 5. Boot upgrade (_load_weight_ema_meta) clears legacy fixed disk files immediately
+                # 5. Boot upgrade (_load_weight_ema_meta) clears legacy fixed AND corrupt-meta disk files immediately
                 db = Path(tmp) / "boot_upgrade"; db.mkdir()
                 np.full(24, -99.0, dtype="<f4").tofile(db / "ema_weights.f32")
                 np.full(12, -88.0, dtype="<f4").tofile(db / "ema_engram.f32")
@@ -584,6 +614,11 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 self.assertEqual(nsb_up["_EMA"]["updates"], 0)
                 self.assertFalse((db / "ema_weights.f32").exists())
                 self.assertFalse((db / "ema_engram.f32").exists())
+                # Corrupt meta JSON at boot also clears stale disk files cleanly
+                np.full(24, -77.0, dtype="<f4").tofile(db / "ema_weights.f32")
+                (db / "ema_weights.meta.json").write_text("{not valid json", encoding="utf-8")
+                self.assertFalse(nsb_up["_load_weight_ema_meta"]())
+                self.assertFalse((db / "ema_weights.f32").exists())
 
                 # 6. Split-brain engram re-seed failure recovery: if engram seeding fails mid-upgrade,
                 #    stale engram + meta are already unlinked so retry re-seeds both cleanly!
