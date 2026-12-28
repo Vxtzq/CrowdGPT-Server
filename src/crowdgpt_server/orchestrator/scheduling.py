@@ -12,6 +12,7 @@ from typing import Iterable, Optional
 
 from .domain import PoolView, RoundView
 from .state import StateStore
+from .verification import VerificationService
 
 
 class SchedulingService:
@@ -111,7 +112,8 @@ class SchedulingService:
         now = time.time()
         with self.store.transaction() as conn:
             conn.execute(
-                "UPDATE pools SET status='training', activated_at=?, last_activity=?, "
+                "UPDATE pools SET status=CASE WHEN status='peer_starting' THEN 'peer_training' "
+                "ELSE 'training' END, activated_at=?, last_activity=?, "
                 "chunk_idx=?, task_id=?, target_seed=?, target_autocast=?, "
                 "target_optimizer=?, target_steps=?, target_lr=?, target_warmup_steps=?, "
                 "target_deltanet_kernel=?, base_step=?, recovery=?, updated_at=? WHERE pool_id=?",
@@ -125,8 +127,9 @@ class SchedulingService:
         now = time.time()
         with self.store.transaction() as conn:
             updated = conn.execute("UPDATE pools SET recovery=?, updated_at=? "
-                                   "WHERE pool_id=? AND status='training'",
-                                   (json.dumps(recovery, allow_nan=False), now, pool_id))
+                                   "WHERE pool_id=? AND status=?",
+                                   (json.dumps(recovery, allow_nan=False), now, pool_id,
+                                    "peer_training" if "async_peer" in recovery else "training"))
             if updated.rowcount != 1:
                 raise ValueError("Pool is no longer training")
             members = list(clients)
@@ -173,6 +176,37 @@ class SchedulingService:
             conn.execute("DELETE FROM rounds")
 
     # ---- online aggregation queue ---------------------------------------
+    def finish_peer_pool(self, pool_id: str, entry: Optional[dict]) -> Optional[int]:
+        """One durable transition. A restart can restore the pool or the queue, never both."""
+        if entry is not None and (entry.get("pool_id") != pool_id or len(entry.get("deltas", ())) != 2):
+            raise ValueError("Invalid verified pair")
+        with self.store.transaction() as conn:
+            now = time.time()
+            row = conn.execute("UPDATE pools SET status='completing', updated_at=? "
+                               "WHERE pool_id=? AND status='peer_training'", (now, pool_id))
+            if row.rowcount != 1:
+                raise ValueError("Peer pool already closed")
+            # Keep verdicts, trusted pass counts and the queue consistent even if
+            # the process exits before public events or account statistics run.
+            pending = conn.execute("SELECT submission_id, delta_path FROM submissions "
+                                   "WHERE pool_id=? AND status='peer_pending'", (pool_id,)).fetchall()
+            kept = {path for path, _ in entry["deltas"]} if entry else set()
+            if entry is not None and (len(kept) != 2 or any(
+                    sum(sub["delta_path"] == path for sub in pending) != 1 for path in kept)):
+                raise ValueError("Missing or repeated peer submission")
+            for sub in pending:
+                # A missing partner is insufficient evidence to call a submission an outlier.
+                accepted = sub["delta_path"] in kept
+                VerificationService.record_in_transaction(
+                    conn, sub["submission_id"], "accepted" if accepted else "unverified",
+                    "cross_check_passed" if accepted else "async_unverified",
+                    {"pool": pool_id, "survivors": len(kept)})
+            if entry is None:
+                return None
+            cur = conn.execute("INSERT INTO agg_queue(entry,created_at) VALUES(?,?)",
+                               (json.dumps(entry, allow_nan=False), now))
+            return int(cur.lastrowid)
+
     def enqueue_aggregation(self, entry: dict) -> int:
         with self.store.transaction() as conn:
             cur = conn.execute("INSERT INTO agg_queue(entry,created_at) VALUES(?,?)",

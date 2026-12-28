@@ -15,27 +15,33 @@ class VerificationService:
 
     def record(self, submission_id: str, verdict: str, reason: Optional[str] = None,
                evidence: Optional[dict] = None) -> VerificationView:
+        with self.store.transaction() as conn:
+            return self.record_in_transaction(conn, submission_id, verdict, reason, evidence)
+
+    @staticmethod
+    def record_in_transaction(conn, submission_id: str, verdict: str, reason: Optional[str] = None,
+                              evidence: Optional[dict] = None) -> VerificationView:
+        """Share the caller's transaction when verification also enqueues a pool."""
         if verdict not in ("accepted", "rejected", "flagged", "unverified"):
             raise ValueError(f"invalid verdict: {verdict}")
         now = time.time()
         payload = json.dumps(evidence or {}, sort_keys=True, separators=(",", ":"))
-        with self.store.transaction() as conn:
-            conn.execute(
-                "INSERT INTO verifications(submission_id,verdict,reason,evidence,created_at) "
-                "VALUES(?,?,?,?,?) ON CONFLICT(submission_id) DO UPDATE SET "
-                "verdict=excluded.verdict, reason=excluded.reason, evidence=excluded.evidence, "
-                "created_at=excluded.created_at",
-                (submission_id, verdict, reason, payload, now),
-            )
-            conn.execute(
-                "UPDATE submissions SET status=? WHERE submission_id=?",
-                (verdict, submission_id),
-            )
-            conn.execute(
-                "INSERT INTO events(ts,kind,payload) VALUES(?,?,?)",
-                (now, "verification", json.dumps({"submission": submission_id,
-                                                  "verdict": verdict}, sort_keys=True)),
-            )
+        conn.execute(
+            "INSERT INTO verifications(submission_id,verdict,reason,evidence,created_at) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(submission_id) DO UPDATE SET "
+            "verdict=excluded.verdict, reason=excluded.reason, evidence=excluded.evidence, "
+            "created_at=excluded.created_at",
+            (submission_id, verdict, reason, payload, now),
+        )
+        conn.execute(
+            "UPDATE submissions SET status=? WHERE submission_id=?",
+            (verdict, submission_id),
+        )
+        conn.execute(
+            "INSERT INTO events(ts,kind,payload) VALUES(?,?,?)",
+            (now, "verification", json.dumps({"submission": submission_id,
+                                              "verdict": verdict}, sort_keys=True)),
+        )
         return VerificationView(submission_id, verdict, reason, evidence or {}, now)
 
     def get(self, submission_id: str) -> Optional[VerificationView]:
