@@ -4,6 +4,12 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.38 - 2026-12-28
+
+### Fixed
+- Round summaries in `loss_history.json` and `/api/loss_history` now persist in-progress round accumulators across mid-round server restarts (falling back to reconstructing open rounds from persisted `pools` when upgrading from older `loss_history.json` files) and deduplicate replayed pool IDs, preventing pre-restart pools, deltas and tokens from being dropped or double-counted at round end.
+- Round summaries now record an explicit `pools` count (distinct surviving pools/tasks) alongside `deltas` and `tokens`, and online-mode `round_end` events report that pool count instead of `0`, so downstream charts no longer miscount adaptive-solo tasks by halving `deltas`.
+
 ## 3.37 - 2026-12-27
 
 ### Changed
