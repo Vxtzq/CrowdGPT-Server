@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.38"
+SERVER_VERSION = "3.40"
 
 import numpy as np
 import torch
@@ -2573,6 +2573,12 @@ MATCHMAKING = {
     "RESCUE_MIN_LEFT_S":  _env_int("CROWDGPT_RESCUE_MIN_LEFT_S", 15 * 60),
     # Added to a candidate's projected training time for the weight download.
     "RESCUE_DL_MARGIN_S": _env_int("CROWDGPT_RESCUE_DL_MARGIN_S", 300),
+    # Cooldown keeping a BF16-capable client out of FP32 fallback pools and FP32 rescue
+    # seats after it rapidly releases an FP32 pool (e.g. OOM / CohortAbort under FP32).
+    "FP32_RELEASE_COOLDOWN_S": max(0, _env_int("CROWDGPT_FP32_RELEASE_COOLDOWN_S", 30 * 60)),
+    # Maximum elapsed time after activation/rescue-claim for an FP32 release to trigger
+    # the cooldown above (0 applies to any FP32 release).
+    "FP32_RELEASE_FAST_S": max(0, _env_int("CROWDGPT_FP32_RELEASE_FAST_S", 5 * 60)),
 }
 if MATCHMAKING["FALLBACK_WAIT_S"] < 0: MATCHMAKING["FALLBACK_WAIT_S"] = 0
 if MATCHMAKING["POOL_SIZE"] < 2: MATCHMAKING["POOL_SIZE"] = 2
@@ -4965,11 +4971,15 @@ def _adaptive_solo_start(client_key: str) -> dict:
             pass
         else:
             pool = None
-    # A half-done paired pool's open rescue seat takes priority over starting a solo pool:
-    # its partner's work is already paid for, and returning it preserves this client's solo grant.
+    # A half-done paired pool's open rescue seat takes priority over starting a solo pool
+    # only when it fits without downgrading precision, DeltaNet kernel, or optimizer:
+    # returning it leaves adaptive_solo unset so this client preserves its solo grant.
     _rescue = globals().get("_take_rescue_seat")
     if callable(_rescue):
-        rescued = _rescue(client_key, hw_sig, pool)
+        try:
+            rescued = _rescue(client_key, hw_sig, pool, no_downgrade=True)
+        except TypeError:
+            rescued = _rescue(client_key, hw_sig, pool)
         if rescued is not None:
             return rescued
     created = False
@@ -5410,6 +5420,16 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
             if _pool_contains_same_actor(pool, client_key):
                 log.info(f"🚫 {client_key}: skipping pool {pool['pool_id']} (same actor already present)")
                 continue
+            _fp32_blk = globals().get("_fp32_fallback_blocked")
+            if callable(_fp32_blk):
+                # Never coerce a BF16 client that recently aborted an FP32 task back into
+                # another FP32 pool (checking both the joiner and waiting pool members).
+                _trial_members = [*pool["clients"], client_key]
+                if any(str((client_hardware.get(c) or {}).get("autocast") or "").strip().lower() == "bf16"
+                       and _fp32_blk(c, now_mm) for c in _trial_members):
+                    _ac_fn = globals().get("_pool_target_autocast")
+                    if callable(_ac_fn) and _ac_fn({**pool, "clients": _trial_members}) == "fp32":
+                        continue
             if power and not POWER["JOIN_ANY_POOL"] and n_pool + 1 < MATCHMAKING["POOL_SIZE"]: continue
             cost = 0
             if prefer_fast and n_pool == 1:
@@ -6051,6 +6071,58 @@ def _pool_deadline(pool: dict, now: float) -> float:
     return min(float(pool.get("activated_at", now)) + complete_s,
                now + _round_time_left_s())
 
+# BF16-capable clients that rapidly release an FP32 pool (e.g. OOM / CohortAbort under
+# FP32 fallback) skip FP32 fallback pairing and FP32 rescue seats until the cooldown expires.
+_FP32_RELEASE_COOLDOWN: Dict[str, float] = {}
+
+
+def _fp32_fallback_blocked(client_key: str, now: Optional[float] = None) -> bool:
+    """True while client_key is cooling down from a rapid FP32 fallback release."""
+    cd = globals().get("_FP32_RELEASE_COOLDOWN")
+    if not cd:
+        return False
+    t = time.time() if now is None else float(now)
+    until = cd.get(client_key)
+    if until is None:
+        return False
+    if t >= until:
+        cd.pop(client_key, None)
+        return False
+    return True
+
+
+def _note_fp32_release(pool: dict, client_key: str, now: float) -> bool:
+    """Start an FP32-fallback cooldown when a BF16-capable client rapidly releases an FP32 pool."""
+    if globals().get("POOL_BF16") == "off":
+        return False
+    mm = globals().get("MATCHMAKING") or {}
+    cooldown_s = float(mm.get("FP32_RELEASE_COOLDOWN_S", 30 * 60) or 0)
+    if cooldown_s <= 0.0:
+        return False
+    pool_ac = str(pool.get("target_autocast") or "").strip().lower()
+    if pool_ac != "fp32":
+        return False
+    hw = (globals().get("client_hardware") or {}).get(client_key) or {}
+    if str(hw.get("autocast") or "").strip().lower() != "bf16":
+        return False
+    rescue = pool.get("rescue") or {}
+    start_ts = (float(rescue.get("taken_at") or 0)
+                if rescue.get("by") == client_key
+                else float(pool.get("activated_at") or 0))
+    if start_ts <= 0.0:
+        return False
+    fast_s = float(mm.get("FP32_RELEASE_FAST_S", 5 * 60) or 0)
+    age_s = max(0.0, float(now) - start_ts)
+    if fast_s > 0.0 and age_s > fast_s:
+        return False
+    cd = globals().get("_FP32_RELEASE_COOLDOWN")
+    if isinstance(cd, dict):
+        cd[client_key] = float(now) + cooldown_s
+    log.info(f"🧊 {client_key}: released fp32 pool {pool['pool_id']} after {age_s:.0f}s "
+             f"— skipping fp32 fallback for {cooldown_s / 60:.0f} min")
+    return True
+
+
 def _release_task(task_id: str, client_key: str, now: float) -> Tuple[str, Optional[dict]]:
     """A member gives its task back.  Returns ("released" | "not_member" | "already_submitted",
     the pool to complete now or None)."""
@@ -6061,6 +6133,9 @@ def _release_task(task_id: str, client_key: str, now: float) -> Tuple[str, Optio
         if not pool or pool["status"] != "training" or client_key not in pool["clients"]:
             return "not_member", None
         if client_key in pool["deltas"]: return "already_submitted", None
+        _note_fp32 = globals().get("_note_fp32_release")
+        if callable(_note_fp32):
+            _note_fp32(pool, client_key, now)
         pid = pool["pool_id"]
         pool["clients"].remove(client_key)
         pool.setdefault("left", []).append(client_key)
@@ -6079,7 +6154,8 @@ def _release_task(task_id: str, client_key: str, now: float) -> Tuple[str, Optio
             return "released", None
         return "released", (pool if _after_member_left(pool, "released", now) else None)
 
-def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) -> bool:
+def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float,
+                      *, no_downgrade: bool = False) -> bool:
     """True if client_key can take this pool's open rescue seat and still deliver in time."""
     rescue = pool.get("rescue") or {}
     if pool.get("status") != "training" or not rescue.get("open"): return False
@@ -6101,18 +6177,32 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
     # _stale_pool_scale damps the result for every step of that.
     base = pool.get("base_step")
     if base is None or global_step - int(base) > CROWDGPT_MAX_STALE_STEPS // 2: return False
+    hw = client_hardware.get(client_key) or {}
+    target_ac = str(pool.get("target_autocast") or "").strip().lower()
+    client_ac = str((hw_sig[2] if len(hw_sig) > 2 else "") or hw.get("autocast") or "").strip().lower()
+    # Adaptive-solo rescue must never downgrade a BF16 client into an FP32 fallback seat.
+    if no_downgrade and client_ac == "bf16" and target_ac != "bf16":
+        return False
+    _fp32_blk = globals().get("_fp32_fallback_blocked")
+    if target_ac == "fp32" and client_ac == "bf16" and callable(_fp32_blk) and _fp32_blk(client_key, now):
+        return False
     # The task is already fixed: the joiner has to train it exactly as the members did.  An
-    # fp32 pool accepts any precision, and the optimizer is checked against the target below.
+    # fp32 pool accepts any precision unless no_downgrade is set, and the optimizer is checked
+    # against the target below.
     if not _pools_compatible(hw_sig, pool["hardware_sig"],
-                             allow_fallback=(pool.get("target_autocast") == "fp32")):
+                             allow_fallback=(target_ac == "fp32" and not no_downgrade)):
         return False
     can_fp32, can_8bit = _client_opt_caps(client_key)
     target_opt = _norm_opt(pool.get("target_optimizer"))
     if (target_opt == "adamw8bit" and not can_8bit) or (target_opt == "adamw_fp32" and not can_fp32):
         return False
     if _pool_contains_same_actor(pool, client_key): return False
-    hw = client_hardware.get(client_key) or {}
-    if pool.get("target_deltanet_kernel") == "fla" and (hw.get("deltanet_kernel") or "").strip().lower() != "fla":
+    client_dn = (hw.get("deltanet_kernel") or "").strip().lower()
+    if pool.get("target_deltanet_kernel") == "fla" and client_dn != "fla":
+        return False
+    if (no_downgrade and globals().get("MODEL_VERSION") == "v1.7"
+            and client_ac == "bf16" and client_dn == "fla"
+            and pool.get("target_deltanet_kernel") != "fla"):
         return False
     # The pool's LR schedule was negotiated with its members (_pool_target_lr/_warmup_steps): an
     # older client that can't follow it would train a different schedule than its partner.
@@ -6132,12 +6222,18 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float) ->
               + MATCHMAKING.get("RESCUE_DL_MARGIN_S", 300))
     return need_s <= min(rescue["deadline"] - now, _round_time_left_s() - ROUND_END_MARGIN_S)
 
-def _take_rescue_seat(client_key: str, hw_sig: tuple, existing_solo: Optional[dict]) -> Optional[dict]:
+def _take_rescue_seat(client_key: str, hw_sig: tuple, existing_solo: Optional[dict],
+                      *, no_downgrade: bool = False) -> Optional[dict]:
     """Give client_key the oldest open rescue seat it fits, or None.  Caller holds pool_lock."""
     now = time.time()
     seats = sorted((p for p in pools.values() if (p.get("rescue") or {}).get("open")),
                    key=lambda p: p["rescue"]["opened_at"])
-    pool = next((p for p in seats if _rescue_seat_fits(p, client_key, hw_sig, now)), None)
+    def _fits(p):
+        try:
+            return _rescue_seat_fits(p, client_key, hw_sig, now, no_downgrade=no_downgrade)
+        except TypeError:
+            return _rescue_seat_fits(p, client_key, hw_sig, now)
+    pool = next((p for p in seats if _fits(p)), None)
     if pool is None: return None
     # Reserve durably before moving the volunteer out of their waiting pool.
     claim = {**pool["rescue"], "open": False, "by": client_key, "taken_at": now}
@@ -6334,6 +6430,9 @@ def _pub_pool_result(pool: dict, survivors) -> None:
         PUB.event("pool_passed", pool=pid, clients=n_cl, submitted=n_sub, survivors=len(survivors), workIds=work,
                   power_solo=bool(pool.get("power")), adaptive_solo=bool(pool.get("adaptive_solo")),
                   rescued=bool(pool.get("rescue")))
+        _msd = globals().get("_mark_status_dirty")
+        if callable(_msd):
+            _msd()
     except Exception: pass
 
 # Pre-mutation base_weights digest for the active round, carried forward from the
@@ -6556,8 +6655,8 @@ def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int,
     try:
         held = loss_ratchet_state.get("lastAcceptedLoss") if HARDEN["LOSS_CHECK_MODE"] != "off" else None
         row = PUB.end_round(rnd, global_step, bool(success), heldout=held)
-        PUB.event("round_end", round=rnd, step=global_step, pools=n_pools, applied=bool(success),
-                  rolled_back=bool(loss_rejected), loss=row.get("loss"), heldout=held)
+        PUB.event("round_end", round=rnd, step=global_step, pools=n_pools or row.get("pools", 0),
+                  applied=bool(success), rolled_back=bool(loss_rejected), loss=row.get("loss"), heldout=held)
         PUB.event("round_start", round=rnd + 1, step=global_step)
         _publish_round_record(rnd, success, loss_rejected, n_pools, held=held,
                               weight_digests=weight_digests)

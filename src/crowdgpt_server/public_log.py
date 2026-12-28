@@ -13,7 +13,7 @@ Files written next to server.py:
   loss_history.json     {"rounds": [...], "pools": [last 2000]}   (what your site graphs)
   public_log_salt.txt   secret salt for the pseudonyms (do NOT publish)
 """
-import ipaddress, json, os, re, secrets, threading, time, hashlib, collections
+import ipaddress, json, math, os, re, secrets, threading, time, hashlib, collections
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -74,6 +74,10 @@ def _scrub(s: str, limit: int = 140) -> str:
     return s.replace("\n", " ").replace("\r", " ")[:limit]
 
 
+_MAX_PENDING_ROUNDS = 8
+_MAX_PENDING_POOL_IDS = 4000
+
+
 class PublicLog:
     def __init__(self, base_dir, max_events_mem=2000, rotate_bytes=20 * 1024 * 1024):
         self.base = Path(base_dir)
@@ -89,7 +93,7 @@ class PublicLog:
         self._work = {}
         self.resolver = None              # server sets: uuid -> username
         self._salt = self._load_salt()
-        self._round_samples = []          # (loss, tokens, pool_id) of cross-checked deltas of the CURRENT round
+        self._pending_rounds = {}         # int(rnd) -> persisted in-progress round accumulator
         self.rounds = []                  # one entry per finished round
         self.pools = collections.deque(maxlen=2000)   # one entry per surviving pool
         self._load()
@@ -147,10 +151,173 @@ class PublicLog:
                 continue
         try:
             if self.loss_file.exists():
-                d = json.loads(self.loss_file.read_text())
-                self.rounds = list(d.get("rounds", []))[-20000:]
-                for p in d.get("pools", [])[-2000:]: self.pools.append(p)
+                d = json.loads(self.loss_file.read_text(encoding="utf-8"))
+                if isinstance(d, dict):
+                    self.rounds = list(d.get("rounds", []))[-20000:]
+                    for p in d.get("pools", [])[-2000:]: self.pools.append(p)
+                    self._load_pending_rounds(d)
         except Exception: pass
+
+    @staticmethod
+    def _valid_loss(val) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            lf = float(val)
+        except (TypeError, ValueError):
+            return None
+        if math.isfinite(lf) and 0.0 < lf < 1e6:
+            return lf
+        return None
+
+    @staticmethod
+    def _valid_tokens(val) -> int:
+        if val is None or isinstance(val, bool):
+            return 1
+        try:
+            t = int(val)
+        except (TypeError, ValueError):
+            return 1
+        return max(1, t)
+
+    @staticmethod
+    def _pool_hash(pool_id) -> str:
+        if pool_id is None:
+            return ""
+        raw = str(pool_id).strip()
+        if not raw:
+            return ""
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    @staticmethod
+    def _new_round_acc() -> dict:
+        return {
+            "pools": 0,
+            "deltas": 0,
+            "tokens": 0,
+            "loss_sum": 0.0,
+            "loss_min": float("inf"),
+            "loss_max": float("-inf"),
+            "pool_hashes": collections.deque(maxlen=_MAX_PENDING_POOL_IDS),
+            "pool_hash_set": set(),
+        }
+
+    @staticmethod
+    def _remember_pool_hash(acc: dict, ph: str) -> None:
+        if not ph or ph in acc["pool_hash_set"]:
+            return
+        q = acc["pool_hashes"]
+        if len(q) == q.maxlen:
+            acc["pool_hash_set"].discard(q.popleft())
+        q.append(ph)
+        acc["pool_hash_set"].add(ph)
+
+    def _trim_pending_rounds(self) -> None:
+        while len(self._pending_rounds) > _MAX_PENDING_ROUNDS:
+            del self._pending_rounds[next(iter(self._pending_rounds))]
+
+    def _serialize_pending_rounds(self) -> dict:
+        out = {}
+        for rnd, acc in self._pending_rounds.items():
+            if (acc["pools"] <= 0 or acc["deltas"] <= 0 or acc["tokens"] <= 0
+                    or not math.isfinite(acc["loss_sum"])
+                    or not math.isfinite(acc["loss_min"])
+                    or not math.isfinite(acc["loss_max"])):
+                continue
+            entry = {
+                "pools": int(acc["pools"]),
+                "deltas": int(acc["deltas"]),
+                "tokens": int(acc["tokens"]),
+                "lossSum": float(acc["loss_sum"]),
+                "lossMin": float(acc["loss_min"]),
+                "lossMax": float(acc["loss_max"]),
+            }
+            if acc["pool_hashes"]:
+                entry["poolHashes"] = list(acc["pool_hashes"])
+            out[str(rnd)] = entry
+        return out
+
+    def _load_pending_rounds(self, data: dict) -> None:
+        self._pending_rounds = {}
+        raw = data.get("pendingRounds")
+        if isinstance(raw, dict):
+            for k, item in raw.items():
+                if not isinstance(item, dict):
+                    continue
+                if any(isinstance(item.get(f), bool)
+                       for f in ("pools", "deltas", "tokens", "lossSum", "lossMin", "lossMax")):
+                    continue
+                try:
+                    rnd = int(k)
+                    pools = int(item.get("pools", 0))
+                    deltas = int(item.get("deltas", 0))
+                    tokens = int(item.get("tokens", 0))
+                    loss_sum = float(item.get("lossSum"))
+                    loss_min = float(item.get("lossMin"))
+                    loss_max = float(item.get("lossMax"))
+                except (TypeError, ValueError):
+                    continue
+                if (pools <= 0 or deltas < pools or tokens <= 0
+                        or not (math.isfinite(loss_sum) and 0.0 < loss_sum / tokens < 1e6)
+                        or not (math.isfinite(loss_min) and 0.0 < loss_min < 1e6)
+                        or not (math.isfinite(loss_max) and 0.0 < loss_max < 1e6)
+                        or loss_min > loss_max):
+                    continue
+                acc = self._new_round_acc()
+                acc["pools"] = pools
+                acc["deltas"] = deltas
+                acc["tokens"] = tokens
+                acc["loss_sum"] = loss_sum
+                acc["loss_min"] = loss_min
+                acc["loss_max"] = loss_max
+                raw_hashes = item.get("poolHashes")
+                if isinstance(raw_hashes, list):
+                    for ph in raw_hashes[-_MAX_PENDING_POOL_IDS:]:
+                        if isinstance(ph, str):
+                            clean = ph.strip()[:64]
+                            if clean:
+                                self._remember_pool_hash(acc, clean)
+                self._pending_rounds[rnd] = acc
+            self._trim_pending_rounds()
+            return
+
+        # Legacy loss_history.json (written before pendingRounds existed): reconstruct any
+        # still-open round(s) from self.pools so an upgrade restart mid-round keeps them.
+        finished = {r["round"] for r in self.rounds
+                    if isinstance(r, dict) and type(r.get("round")) is int}
+        last_finished = max(finished) if finished else None
+        for p in self.pools:
+            if not isinstance(p, dict):
+                continue
+            prnd = p.get("round")
+            if type(prnd) is not int or prnd in finished:
+                continue
+            if last_finished is not None and prnd <= last_finished:
+                continue
+            loss = self._valid_loss(p.get("loss"))
+            if loss is None:
+                continue
+            tok_raw = p.get("tokens")
+            if isinstance(tok_raw, bool) or not isinstance(tok_raw, (int, float)) or not math.isfinite(tok_raw):
+                continue
+            tok = max(1, int(tok_raw))
+            n_raw = p.get("n")
+            n = int(n_raw) if (type(n_raw) is int and n_raw > 0) else 1
+            lmin = self._valid_loss(p.get("lossMin"))
+            lmax = self._valid_loss(p.get("lossMax"))
+            lmin = lmin if lmin is not None else loss
+            lmax = lmax if lmax is not None else loss
+            acc = self._pending_rounds.get(prnd)
+            if acc is None:
+                acc = self._new_round_acc()
+                self._pending_rounds[prnd] = acc
+            acc["pools"] += 1
+            acc["deltas"] += n
+            acc["tokens"] += tok
+            acc["loss_sum"] += loss * tok
+            acc["loss_min"] = min(acc["loss_min"], lmin)
+            acc["loss_max"] = max(acc["loss_max"], lmax)
+        self._trim_pending_rounds()
 
     @staticmethod
     def _atomic_write(path: Path, text: str):
@@ -242,30 +409,61 @@ class PublicLog:
     # ---------- loss history ----------
     def note_pool_losses(self, rnd: int, pool_id: str, samples: list, step: int):
         """samples = [(loss, tokens), ...] of the deltas that SURVIVED the cross-check in one pool."""
-        good = [(float(l), max(1, int(t or 1))) for l, t in samples
-                if l is not None and l == l and 0 < float(l) < 1e6]
-        if not good: return
+        if not samples:
+            return
+        good = []
+        for l, t in samples:
+            lf = self._valid_loss(l)
+            if lf is not None:
+                good.append((lf, self._valid_tokens(t)))
+        if not good:
+            return
+        rnd_key = int(rnd)
+        pid_hash = self._pool_hash(pool_id)
         tok = sum(t for _, t in good)
-        mean = sum(l * t for l, t in good) / tok
+        loss_sum = sum(l * t for l, t in good)
+        mean = loss_sum / tok
+        lmin = min(l for l, _ in good)
+        lmax = max(l for l, _ in good)
         with self._lock:
-            for l, t in good: self._round_samples.append((l, t, pool_id))
-            self.pools.append({"t": _now_iso(), "ts": int(time.time()), "round": rnd, "step": step,
+            acc = self._pending_rounds.get(rnd_key)
+            if pid_hash and acc is not None and pid_hash in acc["pool_hash_set"]:
+                return
+            if acc is None:
+                acc = self._new_round_acc()
+                self._pending_rounds[rnd_key] = acc
+                self._trim_pending_rounds()
+            acc["pools"] += 1
+            acc["deltas"] += len(good)
+            acc["tokens"] += tok
+            acc["loss_sum"] += loss_sum
+            acc["loss_min"] = min(acc["loss_min"], lmin)
+            acc["loss_max"] = max(acc["loss_max"], lmax)
+            if pid_hash:
+                self._remember_pool_hash(acc, pid_hash)
+            self.pools.append({"t": _now_iso(), "ts": int(time.time()), "round": rnd_key, "step": step,
                                "loss": round(mean, 5), "n": len(good), "tokens": tok})
 
     def end_round(self, rnd: int, step: int, applied: bool, tokens_total: int = 0,
                   heldout=None, extra: dict = None):
+        rnd_key = int(rnd)
         with self._lock:
-            samples = self._round_samples; self._round_samples = []
-            row = {"t": _now_iso(), "ts": int(time.time()), "round": rnd, "step": step, "applied": bool(applied)}
-            if samples:
-                tok = sum(t for _, t, _ in samples)
-                row["loss"] = round(sum(l * t for l, t, _ in samples) / tok, 5)
-                row["lossMin"] = round(min(l for l, _, _ in samples), 5)
-                row["lossMax"] = round(max(l for l, _, _ in samples), 5)
-                row["deltas"] = len(samples); row["tokens"] = tok
+            acc = self._pending_rounds.pop(rnd_key, None)
+            for stale in [k for k in self._pending_rounds if k < rnd_key]:
+                del self._pending_rounds[stale]
+            row = {"t": _now_iso(), "ts": int(time.time()), "round": rnd_key, "step": step, "applied": bool(applied)}
+            has_samples = bool(acc and acc["deltas"] > 0 and acc["tokens"] > 0)
+            if has_samples:
+                tok = acc["tokens"]
+                row["loss"] = round(acc["loss_sum"] / tok, 5)
+                row["lossMin"] = round(acc["loss_min"], 5)
+                row["lossMax"] = round(acc["loss_max"], 5)
+                row["pools"] = acc["pools"]
+                row["deltas"] = acc["deltas"]
+                row["tokens"] = tok
             if heldout is not None: row["heldoutLoss"] = round(float(heldout), 5)
             if extra: row.update(extra)
-            if samples or applied:
+            if has_samples or applied:
                 self.rounds.append(row)
                 self.rounds = self.rounds[-20000:]
             return row
@@ -275,7 +473,8 @@ class PublicLog:
         try:
             with self._lock:
                 ev = list(self._events)[-1000:]
-                loss = {"updatedAt": _now_iso(), "rounds": list(self.rounds), "pools": list(self.pools)}
+                loss = {"updatedAt": _now_iso(), "rounds": list(self.rounds), "pools": list(self.pools),
+                        "pendingRounds": self._serialize_pending_rounds()}
             self._atomic_write(self.public_file, json.dumps({"updatedAt": _now_iso(), "events": ev},
                                                             ensure_ascii=False))
             self._atomic_write(self.loss_file, json.dumps(loss, ensure_ascii=False))
