@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.42 - 2026-12-28
+
+### Fixed
+- Fixed a matchmaking deadlock near round end under `UNIFIED_POOL` (and slow-peer fallback) where a starved slow pool (e.g., `CPU-fp32`) that can no longer fit the minimum 2 optimizer steps in the remaining round time held top priority (`s_tier = 0`), causing every faster GPU to repeatedly join, fail `_activate_pool()`, roll back, and loop on `Matching pool (0/2)`. `_matchmake` now skips forming pools whose slowest member cannot fit the 2-optimizer-step floor in the remaining round time, iterates through sorted candidates when `_activate_pool()` declines activation instead of bailing out with `0/2`, and `_starved_peer_waiting()` ignores un-activatable peers so fast pools are not held open for overflow seats that cannot activate.
+
 ## 3.41 - 2026-12-28
 
 ### Changed

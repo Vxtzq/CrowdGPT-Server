@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.41"
+SERVER_VERSION = "3.42"
 
 import numpy as np
 import torch
@@ -2806,6 +2806,46 @@ def _starved_peer_waiting(pool) -> bool:
             continue
         if _pool_contains_same_actor(pool, key):
             continue
+        _rtl_fn = globals().get("_round_time_left_s")
+        _eff_fn = globals().get("_effective_tok_s")
+        if callable(_rtl_fn) and callable(_eff_fn):
+            _rl = _rtl_fn()
+            if _rl != float("inf") and _rl == _rl:
+                _left = _rl - float(globals().get("ROUND_END_MARGIN_S", 0))
+                _cc_cfg = globals().get("CROSS_CHECK") or {}
+                _mc_cfg = globals().get("MODEL_CONFIG") or {}
+                _seq_len = int(_mc_cfg.get("maxSeqLen") or 0)
+                if _seq_len > 0:
+                    if _left <= 0:
+                        continue
+                    _accum = max(1, int(_cc_cfg.get("TARGET_ACCUM_STEPS") or 1))
+                    _min_steps = min(
+                        2 * _accum,
+                        max(1, int(_cc_cfg.get("TARGET_LOCAL_STEPS") or 2 * _accum)),
+                    )
+                    _ac_fn = globals().get("_pool_target_autocast")
+                    _trial = [*pool["clients"], key]
+                    _ac = _ac_fn({**pool, "clients": _trial}) if callable(_ac_fn) else None
+                    _rate = None
+                    for _m in _trial:
+                        _r, _ = _eff_fn(client_hardware.get(_m) or {}, _ac)
+                        if _r and (_rate is None or _r < _rate):
+                            _rate = _r
+                    if _rate:
+                        _bs = int(_cc_cfg.get("TARGET_BATCH_SIZE") or 0) or max(
+                            1, int((client_hardware.get(_trial[0]) or {}).get("bs") or 1)
+                        )
+                        _raw_rf = MATCHMAKING.get("ROUND_BUDGET_FRACTION", 0.75)
+                        _r_frac = (
+                            float(_raw_rf)
+                            if (isinstance(_raw_rf, (int, float))
+                                and not isinstance(_raw_rf, bool)
+                                and 0.0 < float(_raw_rf) <= 1.0)
+                            else 0.75
+                        )
+                        _fit = int(_left * _r_frac * _rate // (_bs * _seq_len)) // _accum * _accum
+                        if _fit < _min_steps:
+                            continue
         return True
     return False
 
@@ -5598,6 +5638,46 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                     _ac_fn = globals().get("_pool_target_autocast")
                     if callable(_ac_fn) and _ac_fn({**pool, "clients": _trial_members}) == "fp32":
                         continue
+            # Never match into a forming pool whose slowest member cannot fit the
+            # 2-optimizer-step minimum in the remaining round time: otherwise every
+            # faster GPU picks a starved slow peer first, fails _activate_pool(),
+            # and deadlocks on "Matching pool (0/2)" until the round ends.
+            if _round_left != float("inf") and _round_left == _round_left and callable(_eff_fn):
+                _trial_left = _round_left - float(globals().get("ROUND_END_MARGIN_S", 0))
+                _cc_cfg = globals().get("CROSS_CHECK") or {}
+                _mc_cfg = globals().get("MODEL_CONFIG") or {}
+                _seq_len = int(_mc_cfg.get("maxSeqLen") or 0)
+                if _seq_len > 0:
+                    if _trial_left <= 0:
+                        continue
+                    _accum = max(1, int(_cc_cfg.get("TARGET_ACCUM_STEPS") or 1))
+                    _min_steps = min(
+                        2 * _accum,
+                        max(1, int(_cc_cfg.get("TARGET_LOCAL_STEPS") or 2 * _accum)),
+                    )
+                    _ac_fn = globals().get("_pool_target_autocast")
+                    _trial_members = [*pool["clients"], client_key]
+                    _trial_ac = _ac_fn({**pool, "clients": _trial_members}) if callable(_ac_fn) else None
+                    _slow_rate = None
+                    for _m in _trial_members:
+                        _r, _ = _eff_fn(client_hardware.get(_m) or {}, _trial_ac)
+                        if _r and (_slow_rate is None or _r < _slow_rate):
+                            _slow_rate = _r
+                    if _slow_rate:
+                        _bs = int(_cc_cfg.get("TARGET_BATCH_SIZE") or 0) or max(
+                            1, int((client_hardware.get(_trial_members[0]) or {}).get("bs") or 1)
+                        )
+                        _raw_rf = MATCHMAKING.get("ROUND_BUDGET_FRACTION", 0.75)
+                        _r_frac = (
+                            float(_raw_rf)
+                            if (isinstance(_raw_rf, (int, float))
+                                and not isinstance(_raw_rf, bool)
+                                and 0.0 < float(_raw_rf) <= 1.0)
+                            else 0.75
+                        )
+                        _fit = int(_trial_left * _r_frac * _slow_rate // (_bs * _seq_len)) // _accum * _accum
+                        if _fit < _min_steps:
+                            continue
             if power and not POWER["JOIN_ANY_POOL"] and n_pool + 1 < MATCHMAKING["POOL_SIZE"]: continue
             speed_ratio = 1.0
             cpu_mismatch = False
@@ -5708,7 +5788,8 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 # retaining their precision, then use the existing tie breakers.
                 return (cost, 1 if is_fb else 0, same_cc, opt_pref, _autocast_rank(p),
                         -len(p["clients"]), speed_gap, float(p.get("created_at", 0.0)))
-            best, best_fallback, _, _, _, _, _ = min(candidates, key=_priority)
+            ordered = sorted(candidates, key=_priority)
+            best, best_fallback, _, _, _, _, _ = ordered[0]
             # A starved Torch pool has cost zero. If another *already
             # eligible* fallback keeps FLA, allow it to go first just once.
             # On the next such opportunity the long-waiting pool wins again.
@@ -5719,67 +5800,75 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                     and not best.get("fla_yielded")
                     and now_mm - float(best.get("created_at", now_mm)) >= MATCHMAKING["STARVED_ADMIT_S"]
                     and _v17_match_cost(best, client_key)):
-                alternatives = [item for item in candidates if item[1]
+                alternatives = [item for item in ordered if item[1]
                                 and len(item[0]["clients"]) == 1
                                 and not _v17_match_cost(item[0], client_key)]
                 if alternatives:
                     yielded = best
-                    best, best_fallback, _, _, _, _, _ = min(alternatives, key=_priority)
+                    alt = alternatives[0]
+                    ordered = [alt] + [item for item in ordered if item[0] is not alt[0]]
 
-        if best is not None:
-            if existing_solo is not None:
-                try: existing_solo["clients"].remove(client_key)
-                except ValueError: pass
-                if not existing_solo["clients"]:
-                    pools.pop(existing_solo["pool_id"], None)
-                    _persist_pool_removed(existing_solo["pool_id"])
-                else:
-                    _persist_pool_join(existing_solo, existing_solo["clients"][0])
-                    ORCH and ORCH.scheduling.leave_pool(existing_solo["pool_id"], client_key)
-                log.info(f"🧹 {client_key}: releasing solo pool {existing_solo['pool_id']} → joining {best['pool_id']}")
-            best["clients"].append(client_key)
-            best["last_activity"] = time.time()
-            client_pool_map[client_key] = best["pool_id"]
-            _persist_pool_join(best, client_key)
-            n = len(best["clients"])
-            if n > MATCHMAKING["POOL_SIZE"]:
-                best["overflow"] = int(best.get("overflow", 0)) + 1
-                log.info(f"🪑 {client_key}: rescue seat in pool {best['pool_id']} "
-                         f"({n} > {MATCHMAKING['POOL_SIZE']}, waited {_waited_s(client_key):.0f}s)")
-            pool_ac = (best["hardware_sig"][2] if len(best["hardware_sig"]) > 2 else "any")
-            log.info(f"👥 {client_key} → pool {best['pool_id']} ({n}/{MATCHMAKING['POOL_SIZE']}, "
-                     f"backend={hw_sig[0]}, client_ac={hw_sig[2]}, optim={hw_sig[3]}, "
-                     f"pool_ac={pool_ac}, priority={'fallback' if best_fallback else 'strict'})")
-            target = POOL_POLICY.activation_target(
-                pool_size=MATCHMAKING["POOL_SIZE"],
-                overflow_max=MATCHMAKING["POOL_OVERFLOW_MAX"],
-                starved_waiting=_starved_peer_waiting(best),
-                forming_age_s=time.time() - float(best.get("created_at", time.time())),
-                forming_timeout_s=MATCHMAKING["FORMING_TIMEOUT_S"])
-            if n >= target:
-                if _activate_pool(best) is False:
+            last_rejected = None
+            for cand, cand_fallback, _, _, _, _, _ in ordered:
+                cand["clients"].append(client_key)
+                cand["last_activity"] = time.time()
+                client_pool_map[client_key] = cand["pool_id"]
+                _persist_pool_join(cand, client_key)
+                n = len(cand["clients"])
+                target = POOL_POLICY.activation_target(
+                    pool_size=MATCHMAKING["POOL_SIZE"],
+                    overflow_max=MATCHMAKING["POOL_OVERFLOW_MAX"],
+                    starved_waiting=_starved_peer_waiting(cand),
+                    forming_age_s=time.time() - float(cand.get("created_at", time.time())),
+                    forming_timeout_s=MATCHMAKING["FORMING_TIMEOUT_S"])
+                if n >= target and _activate_pool(cand) is False:
                     # Round boundary is too close for this pair to finish even 2 optimizer steps:
-                    # undo the join so we do not jam a 2/2 pool in status='forming'.
-                    try: best["clients"].remove(client_key)
+                    # undo the join and try the next compatible candidate instead of deadlocking.
+                    try: cand["clients"].remove(client_key)
                     except ValueError: pass
-                    if client_pool_map.get(client_key) == best["pool_id"]:
+                    if client_pool_map.get(client_key) == cand["pool_id"]:
                         client_pool_map.pop(client_key, None)
                     if ORCH is not None:
-                        try: ORCH.scheduling.leave_pool(best["pool_id"], client_key)
+                        try: ORCH.scheduling.leave_pool(cand["pool_id"], client_key)
                         except Exception: pass
-                    if existing_solo is not None:
-                        if client_key not in existing_solo["clients"]:
-                            existing_solo["clients"].append(client_key)
-                        existing_solo["last_activity"] = time.time()
-                        pools[existing_solo["pool_id"]] = existing_solo
-                        client_pool_map[client_key] = existing_solo["pool_id"]
-                        _persist_pool_created(existing_solo)
-                        return existing_solo
-                    return {"pool_id": best["pool_id"], "clients": [], "status": "forming",
-                            "round": round_state["current_round"]}
-            if yielded is not None:
-                yielded["fla_yielded"] = True
-            return best
+                    last_rejected = cand
+                    _ds_info = globals().get("dataset_info")
+                    if isinstance(_ds_info, dict) and not _ds_info.get("initialized", True):
+                        break
+                    continue
+
+                if existing_solo is not None:
+                    try: existing_solo["clients"].remove(client_key)
+                    except ValueError: pass
+                    if not existing_solo["clients"]:
+                        pools.pop(existing_solo["pool_id"], None)
+                        _persist_pool_removed(existing_solo["pool_id"])
+                    else:
+                        _persist_pool_join(existing_solo, existing_solo["clients"][0])
+                        ORCH and ORCH.scheduling.leave_pool(existing_solo["pool_id"], client_key)
+                    log.info(f"🧹 {client_key}: releasing solo pool {existing_solo['pool_id']} → joining {cand['pool_id']}")
+                if n > MATCHMAKING["POOL_SIZE"]:
+                    cand["overflow"] = int(cand.get("overflow", 0)) + 1
+                    log.info(f"🪑 {client_key}: rescue seat in pool {cand['pool_id']} "
+                             f"({n} > {MATCHMAKING['POOL_SIZE']}, waited {_waited_s(client_key):.0f}s)")
+                pool_ac = (cand["hardware_sig"][2] if len(cand["hardware_sig"]) > 2 else "any")
+                log.info(f"👥 {client_key} → pool {cand['pool_id']} ({n}/{MATCHMAKING['POOL_SIZE']}, "
+                         f"backend={hw_sig[0]}, client_ac={hw_sig[2]}, optim={hw_sig[3]}, "
+                         f"pool_ac={pool_ac}, priority={'fallback' if cand_fallback else 'strict'})")
+                if yielded is not None and cand is ordered[0][0]:
+                    yielded["fla_yielded"] = True
+                return cand
+
+            if last_rejected is not None:
+                if existing_solo is not None:
+                    if client_key not in existing_solo["clients"]:
+                        existing_solo["clients"].append(client_key)
+                    existing_solo["last_activity"] = time.time()
+                    pools[existing_solo["pool_id"]] = existing_solo
+                    client_pool_map[client_key] = existing_solo["pool_id"]
+                    return existing_solo
+                return {"pool_id": last_rejected["pool_id"], "clients": [], "status": "forming",
+                        "round": round_state["current_round"]}
 
         if existing_solo is not None:
             existing_solo["last_activity"] = time.time()
