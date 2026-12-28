@@ -384,18 +384,21 @@ CROWDGPT_OUTER_MOMENTUM = 0.5
 CROWDGPT_WTE_OUTER_MOMENTUM = 0.0
 
 # Disk-backed weight averaging (EMA) of weights + engram for clean evals/releases.
-# Default mode is continuous-time EDM2 PowerEMA (Karras et al. 2024): over any step interval
-# (t_prev -> t_now), `d_eff = (t_prev / t_now) ** (gamma + 1)`, which telescopes identically
-# regardless of `min_dt` disk-batching granularity and maintains a constant relative width
-# `sigma_rel ~= 1 / (gamma + 2)` (~1.5% of training at gamma=64: ~68 steps / ~500M tok mean lag
-# at step 4.5k, scaling smoothly as training matures). Set CROWDGPT_WEIGHT_EMA_MODE=fixed to
-# restore legacy constant-decay EMA (`d_eff = decay ** pending_dt`), or set
-# CROWDGPT_WEIGHT_EMA_DECAY=0 / CROWDGPT_WEIGHT_EMA_POWER_GAMMA=0 to disable.
+# Default mode is continuous-time EDM2 PowerEMA (Karras et al. 2024): over any batched disk
+# pass from clock `t_prev` to `t_now`, the retention factor `d_eff = (t_prev / t_now) ** (gamma + 1)`
+# telescopes across `min_dt` right-endpoint batching with 0 GB fixed RAM (streamed chunked I/O,
+# no mmap). When token-WSD is active, the clock is cumulative applied tokens (invariant to
+# online batch coalescing and identical in `round` vs `online` mode; falls back to `global_step`
+# when WSD is absent). At gamma=64 (`sigma_rel ~= 1.5%`), mean lag is ~500M tokens (~68 steps /
+# ~1.5h) at 33B tokens and scales smoothly as training matures. Set CROWDGPT_WEIGHT_EMA_MODE=fixed
+# to restore legacy constant-decay EMA (`d_eff = decay ** pending_dt`), or set
+# CROWDGPT_WEIGHT_EMA_MODE=off / CROWDGPT_WEIGHT_EMA_DECAY=0 / CROWDGPT_WEIGHT_EMA_POWER_GAMMA=0
+# to disable.
 CROWDGPT_WEIGHT_EMA_MODE = "power"
 CROWDGPT_WEIGHT_EMA_POWER_GAMMA = 64.0
 CROWDGPT_WEIGHT_EMA_DECAY = 0.95
 # Minimum accumulated effective step fraction before streaming an EMA disk pass in online
-# mode (0.5 = ~25M-90M tokens / ~10 pools; cuts disk I/O ~10x with exact telescoping).
+# mode (0.5 = ~25M-90M tokens / ~10 pools; cuts disk I/O ~10x via right-endpoint batching).
 # Override via CROWDGPT_WEIGHT_EMA_MIN_DT (0 updates every step).
 CROWDGPT_WEIGHT_EMA_MIN_DT = 0.5
 
@@ -7359,6 +7362,12 @@ def _get_hf_config_step(revision: Optional[str]) -> Optional[int]:
         r = requests.get(_hf_resolve_url(revision, "training_state.json"), timeout=20, allow_redirects=True)
         if r.ok:
             j = r.json(); gs = j.get("globalStep")
+            if _HF_PUBLISHED_EMA.get("step", 0) == 0 and (j.get("weightEmaStep") or j.get("weightEmaUpdates")):
+                _HF_PUBLISHED_EMA.update({
+                    "step": int(j.get("weightEmaStep") or 0),
+                    "updates": int(j.get("weightEmaUpdates") or 0),
+                    "mode": j.get("weightEmaMode"),
+                })
             if gs is not None: return int(gs)
     except Exception as e: log.warning(f"Could not read HF training_state.json: {e}")
     return None
@@ -7416,7 +7425,7 @@ HF_STALE_STEPS = max(0, _env_int("CROWDGPT_HF_STALE_STEPS", 128))
 # Routine HF uploads push only bf16 (2 GB, 3x faster & smaller); fp32 (4 GB) archives every 24h
 # by default (0 = every upload, <0 = never).
 HF_FP32_UPLOAD_HOURS = _env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)
-WEIGHT_EMA_UPLOAD_HOURS = _env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 2.0)
+WEIGHT_EMA_UPLOAD_HOURS = _env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)
 # Periodic lightweight bf16 HF sync in online mode so clients never train 60-107 steps behind
 # live weights between 3h round boundaries. Cooldown (default 25 min) caps commit rate.
 HF_UPLOAD_MAX_STEPS = max(0, _env_int("CROWDGPT_HF_UPLOAD_STEPS", 20))
@@ -7424,6 +7433,7 @@ HF_UPLOAD_MIN_INTERVAL_S = max(60.0, _env_float("CROWDGPT_HF_UPLOAD_MIN_MINUTES"
 _last_periodic_hf_attempt = 0.0
 BLOCK_COORDINATOR_WEIGHT_STREAMS = os.getenv("CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS", "0") == "1"
 _HF_UPLOAD_TIMESTAMPS = {"fp32": 0.0, "ema": 0.0}
+_HF_PUBLISHED_EMA = {"step": 0, "updates": 0, "mode": None}
 _TASK_FLOW = {"streams": 0, "metadata_only": 0}
 
 
@@ -7613,10 +7623,8 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                     or (now_ts - _HF_UPLOAD_TIMESTAMPS["fp32"]) >= HF_FP32_UPLOAD_HOURS * 3600.0
                 )
                 _save_fp32 = _want_fp32 and _avail_mem_gb() > 4.5 and _free_disk_bytes() > 25 * 1024**3
-                _want_ema = (
+                _ema_due = (
                     weight_ema_enabled()
-                    and _EMA.get("updates", 0) > 0
-                    and EMA_WEIGHTS_FILE.exists()
                     and WEIGHT_EMA_UPLOAD_HOURS >= 0.0
                     and (
                         (not intermediate)
@@ -7633,18 +7641,46 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                                     ("engram_fp32.safetensors", torch.float32, "engram")])
                 elif _want_fp32:
                     log.info("⚠️ Skipping FP32 HF uploads to preserve RAM/disk")
-                if _want_ema:
-                    formats.append(("model_ema_bf16.safetensors", torch.bfloat16, "ema_model"))
-                    if EMA_ENGRAM_FILE.exists() and global_engram_weights is not None:
-                        formats.append(("engram_ema_bf16.safetensors", torch.bfloat16, "ema_engram"))
                 # Snapshot under _apply_lock so online updates cannot tear the checkpoint
-                # mid-serialization or desync model_bf16, engram_bf16, and globalStep.
+                # mid-serialization or desync model_bf16, engram_bf16, EMA files, and globalStep.
+                _want_ema = False
                 with _apply_lock:
                     step_snap = int(global_step)
                     round_snap = int(round_state["current_round"])
                     wsd_snap = _wsd_metadata()
-                    if _want_ema and float(_EMA.get("pending_dt", 0.0)) > 0.0:
-                        _update_weight_ema(0.0, step_snap, force=True)
+                    _cur_ema_mode = weight_ema_mode()
+                    _flush_ok = True
+                    if _ema_due and EMA_WEIGHTS_FILE.exists() and _EMA.get("mode") == _cur_ema_mode:
+                        _clk_now, _clk_unit = _weight_ema_clock(step_snap)
+                        _need_flush = float(_EMA.get("pending_dt", 0.0)) > 0.0 or (
+                            _cur_ema_mode == "power"
+                            and _EMA.get("clock_unit") == _clk_unit
+                            and _clk_now > float(_EMA.get("clock", 0.0))
+                        )
+                        if _need_flush:
+                            _flush_ok = _update_weight_ema(0.0, step_snap, force=True) is not None
+                    _ema_model_ok = (
+                        EMA_WEIGHTS_FILE.exists()
+                        and EMA_WEIGHTS_FILE.stat().st_size == MODEL_SIZE * 4
+                    )
+                    _want_ema = (
+                        _ema_due
+                        and _flush_ok
+                        and int(_EMA.get("updates", 0)) > 0
+                        and _EMA.get("mode") == _cur_ema_mode
+                        and _ema_model_ok
+                    )
+                    if _want_ema:
+                        formats.append(("model_ema_bf16.safetensors", torch.bfloat16, "ema_model"))
+                        if (
+                            global_engram_weights is not None
+                            and EMA_ENGRAM_FILE.exists()
+                            and EMA_ENGRAM_FILE.stat().st_size == int(global_engram_weights.numel()) * 4
+                        ):
+                            formats.append(("engram_ema_bf16.safetensors", torch.bfloat16, "ema_engram"))
+                    ema_updates_snap = int(_EMA.get("updates", 0))
+                    ema_step_snap = int(_EMA.get("step", 0))
+                    ema_mode_snap = _EMA.get("mode") if weight_ema_enabled() else "off"
                     for fn, dtype, kind in formats:
                         if kind == "model":
                             _save_flat_safetensors_torch(temp_dir / fn, global_weights.cpu(), dtype)
@@ -7658,6 +7694,12 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                             _save_flat_safetensors_from_f32_file(temp_dir / fn, EMA_ENGRAM_FILE, int(global_engram_weights.numel()), dtype)
                         _drop_page_cache(temp_dir / fn, sync=True)
                         gc.collect(); _trim_heap()
+                if _want_ema:
+                    pub_ema_updates, pub_ema_step, pub_ema_mode = ema_updates_snap, ema_step_snap, ema_mode_snap
+                else:
+                    pub_ema_updates = int(_HF_PUBLISHED_EMA.get("updates", 0))
+                    pub_ema_step = int(_HF_PUBLISHED_EMA.get("step", 0))
+                    pub_ema_mode = _HF_PUBLISHED_EMA.get("mode") or ("off" if not weight_ema_enabled() else None)
                 config_data = {"modelVersion": MODEL_VERSION,
                     "architecture": MODEL_CONFIG["architecture"], "vocabSize": MODEL_CONFIG["vocabSize"],
                     "dim": MODEL_CONFIG["dim"], "nLayers": MODEL_CONFIG["nLayers"],
@@ -7677,9 +7719,10 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                         "embShared": MODEL_CONFIG["embShared"]} if _is_v17_config(MODEL_CONFIG) else {}),
                     "globalStep": step_snap, "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
                     **wsd_snap,
-                    "weightEmaUpdates": int(_EMA.get("updates", 0)),
-                    "weightEmaStep": int(_EMA.get("step", 0)),
-                    "weightEmaMode": weight_ema_mode(),
+                    "weightEmaUploaded": bool(_want_ema),
+                    "weightEmaUpdates": pub_ema_updates,
+                    "weightEmaStep": pub_ema_step,
+                    "weightEmaMode": pub_ema_mode,
                     "uploadedAt": datetime.now(timezone.utc).isoformat()}
                 with open(temp_dir / "training_state.json", 'w', encoding='utf-8') as f: json.dump(config_data, f, indent=2)
                 _audit_jsonl = DATA_DIR / "public_rounds.jsonl"
@@ -7700,7 +7743,9 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                     _HF_DIFF.remember(temp_dir, rev, step_snap, hf_files_info, diff)
                     last_hf_upload_time = time.time()
                     if _save_fp32: _HF_UPLOAD_TIMESTAMPS["fp32"] = last_hf_upload_time
-                    if _want_ema: _HF_UPLOAD_TIMESTAMPS["ema"] = last_hf_upload_time
+                    if _want_ema:
+                        _HF_UPLOAD_TIMESTAMPS["ema"] = last_hf_upload_time
+                        _HF_PUBLISHED_EMA.update({"step": ema_step_snap, "updates": ema_updates_snap, "mode": ema_mode_snap})
                     PUB.event("hf_upload", step=step_snap, fp32=bool(_save_fp32), ema=bool(_want_ema))
                     log.info(f"✅ Uploaded to HF at step {step_snap} (fp32={_save_fp32}, ema={_want_ema})")
                     return True
@@ -9702,24 +9747,34 @@ def _apply_base_deltas_banded(weights: torch.Tensor, grad_buf: Optional[torch.Te
 OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
 EMA_WEIGHTS_FILE = CHECKPOINT_DIR / "ema_weights.f32"
 EMA_ENGRAM_FILE = CHECKPOINT_DIR / "ema_engram.f32"
-_EMA = {"ready": False, "has_engram": False, "updates": 0, "step": 0, "pending_dt": 0.0, "mode": None}
+_EMA = {
+    "ready": False, "has_engram": False, "updates": 0, "step": 0,
+    "pending_dt": 0.0, "mode": None, "clock": 0.0, "clock_unit": None,
+}
+_EMA_OFF_VALUES = frozenset({"off", "none", "disabled", "false", "0"})
 
 
 def weight_ema_mode() -> str:
-    """Weight EMA schedule: ``'power'`` (EDM2 PowerEMA, default) or ``'fixed'`` (legacy decay**dt)."""
+    """Weight EMA schedule: ``'power'`` (EDM2 PowerEMA, default), ``'fixed'``, or ``'off'``."""
     raw = os.getenv("CROWDGPT_WEIGHT_EMA_MODE")
     src = raw if (raw is not None and raw.strip() != "") else globals().get("CROWDGPT_WEIGHT_EMA_MODE", "power")
     mode = str(src).strip().lower()
-    return mode if mode in ("power", "fixed") else "power"
+    if mode in ("power", "fixed"):
+        return mode
+    if mode in _EMA_OFF_VALUES:
+        return "off"
+    log.warning(f"⚠️ Unrecognized CROWDGPT_WEIGHT_EMA_MODE={src!r}; falling back to 'power'")
+    return "power"
 
 
 def weight_ema_power_gamma() -> float:
-    """EDM2 PowerEMA exponent ``gamma`` (mean lag = step / (gamma + 2)); <= 0 disables power EMA."""
+    """EDM2 PowerEMA exponent ``gamma`` (mean lag = T / (gamma + 2)); <= 0 disables power EMA."""
     raw = os.getenv("CROWDGPT_WEIGHT_EMA_POWER_GAMMA")
-    src = raw if (raw is not None and raw != "") else globals().get("CROWDGPT_WEIGHT_EMA_POWER_GAMMA", 64.0)
+    src = raw.strip() if (raw is not None and raw.strip() != "") else globals().get("CROWDGPT_WEIGHT_EMA_POWER_GAMMA", 64.0)
     try:
         val = float(src)
     except (TypeError, ValueError):
+        log.warning(f"⚠️ Invalid CROWDGPT_WEIGHT_EMA_POWER_GAMMA={src!r}; falling back to 64.0")
         return 64.0
     if not math.isfinite(val) or val <= 0.0:
         return 0.0
@@ -9729,7 +9784,7 @@ def weight_ema_power_gamma() -> float:
 def weight_ema_decay() -> float:
     """Configured per-outer-step weight EMA decay in ``[0.0, 0.9999]`` (0 disables EMA in all modes)."""
     raw = os.getenv("CROWDGPT_WEIGHT_EMA_DECAY")
-    src = raw if (raw is not None and raw != "") else CROWDGPT_WEIGHT_EMA_DECAY
+    src = raw.strip() if (raw is not None and raw.strip() != "") else CROWDGPT_WEIGHT_EMA_DECAY
     try:
         val = float(src)
     except (TypeError, ValueError):
@@ -9740,34 +9795,44 @@ def weight_ema_decay() -> float:
 
 
 def weight_ema_enabled() -> bool:
-    """True when disk-backed weight EMA is active (CROWDGPT_WEIGHT_EMA_DECAY=0 disables all modes)."""
-    if weight_ema_decay() <= 0.0:
+    """True when disk-backed weight EMA is active (mode='off' or decay=0 disables all modes)."""
+    mode = weight_ema_mode()
+    if mode == "off" or weight_ema_decay() <= 0.0:
         return False
-    if weight_ema_mode() == "power":
+    if mode == "power":
         return weight_ema_power_gamma() > 0.0
     return True
 
 
-def _weight_ema_step_decay(step_prev: int, step_now: int, pending_dt: float) -> float:
+def _weight_ema_clock(step_now: int) -> Tuple[float, str]:
+    """Return ``(clock_value, unit)`` for PowerEMA: cumulative WSD tokens when active, else global steps."""
+    if globals().get("WSD") is not None and globals().get("_wsd_progress") is not None:
+        tok = int(getattr(_wsd_progress, "tokens", 0) or 0)
+        return float(max(0, tok)), "tokens"
+    return float(max(0, int(step_now))), "steps"
+
+
+def _weight_ema_step_decay(clock_prev: float, clock_now: float, pending_dt: float) -> float:
     """Compute retention factor ``d_eff`` in ``[0.0, 1.0]`` for a batched EMA disk update."""
-    if weight_ema_mode() == "power":
+    mode = weight_ema_mode()
+    if mode == "power":
         gamma = weight_ema_power_gamma()
-        t_now = int(step_now)
-        t_prev = int(step_prev)
-        if t_now <= 0:
+        if gamma <= 0.0 or clock_now <= 0.0:
             return 1.0
-        if t_prev <= 0:
+        if clock_prev <= 0.0:
             return 0.0
-        if t_now <= t_prev:
+        if clock_now <= clock_prev:
             return 1.0
-        return float((float(t_prev) / float(t_now)) ** (gamma + 1.0))
-    return float(weight_ema_decay()) ** float(pending_dt)
+        return float((float(clock_prev) / float(clock_now)) ** (gamma + 1.0))
+    if mode == "fixed":
+        return float(weight_ema_decay()) ** float(pending_dt)
+    return 1.0
 
 
 def weight_ema_min_dt() -> float:
     """Minimum accumulated effective step fraction before streaming an EMA disk pass (0 = every step)."""
     raw = os.getenv("CROWDGPT_WEIGHT_EMA_MIN_DT")
-    src = raw if (raw is not None and raw != "") else globals().get("CROWDGPT_WEIGHT_EMA_MIN_DT", 0.5)
+    src = raw.strip() if (raw is not None and raw.strip() != "") else globals().get("CROWDGPT_WEIGHT_EMA_MIN_DT", 0.5)
     try:
         val = float(src)
     except (TypeError, ValueError):
@@ -9777,8 +9842,21 @@ def weight_ema_min_dt() -> float:
     return min(4.0, val)
 
 
+def _write_weight_ema_meta(meta_path: Path, payload: dict) -> None:
+    """Atomically persist EMA metadata JSON via temp file + replace."""
+    tmp = meta_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, meta_path)
+
+
 def _load_weight_ema_meta() -> bool:
-    """Restore persisted EMA counters from disk at boot without touching/seeding weight files."""
+    """Restore persisted EMA counters from disk at boot without touching/seeding weight files.
+
+    If the configured schedule mode differs from the on-disk file (e.g., upgrading from legacy
+    fixed-decay EMA to PowerEMA) or EMA is disabled, stale disk files are unlinked immediately
+    so neither ``sync_huggingface_state()`` nor ``/api/admin/promote_ema`` can publish or promote
+    weights from the previous schedule.
+    """
     if not EMA_WEIGHTS_FILE.exists():
         return False
     try:
@@ -9787,12 +9865,40 @@ def _load_weight_ema_meta() -> bool:
         meta_path = EMA_WEIGHTS_FILE.with_suffix(".meta.json")
         if meta_path.exists():
             m = json.loads(meta_path.read_text(encoding="utf-8"))
-            _EMA["updates"] = int(m.get("updates") or 0)
-            _EMA["step"] = int(m.get("step") or 0)
-            _EMA["pending_dt"] = float(m.get("pending_dt") or 0.0)
-            _EMA["mode"] = str(m.get("mode") or "fixed").strip().lower()
+            disk_updates = int(m.get("updates") or 0)
+            disk_step = int(m.get("step") or 0)
+            disk_pending = float(m.get("pending_dt") or 0.0)
+            disk_mode = str(m.get("mode") or "fixed").strip().lower()
+            disk_clock = float(m.get("clock") if m.get("clock") is not None else disk_step)
+            disk_unit = str(m.get("clock_unit") or "steps")
         else:
-            _EMA["mode"] = "fixed"
+            disk_updates, disk_step, disk_pending = 0, 0, 0.0
+            disk_mode, disk_clock, disk_unit = "fixed", 0.0, "steps"
+        mode_fn = globals().get("weight_ema_mode")
+        enabled_fn = globals().get("weight_ema_enabled")
+        if callable(mode_fn):
+            target_mode = mode_fn()
+            is_enabled = enabled_fn() if callable(enabled_fn) else (target_mode != "off")
+            if (not is_enabled) or (disk_mode != target_mode):
+                log.info(f"💾 Weight EMA schedule changed at boot ({disk_mode} -> {target_mode if is_enabled else 'off'}); clearing stale disk EMA files")
+                rst_fn = globals().get("_reset_weight_ema")
+                if callable(rst_fn):
+                    rst_fn()
+                else:
+                    _EMA.update({"ready": False, "has_engram": False, "updates": 0, "step": 0,
+                                 "pending_dt": 0.0, "mode": None, "clock": 0.0, "clock_unit": None})
+                    for p in (EMA_WEIGHTS_FILE, EMA_ENGRAM_FILE, meta_path):
+                        try:
+                            if p.exists(): p.unlink()
+                        except Exception:
+                            pass
+                return False
+        _EMA["updates"] = disk_updates
+        _EMA["step"] = disk_step
+        _EMA["pending_dt"] = disk_pending
+        _EMA["mode"] = disk_mode
+        _EMA["clock"] = disk_clock
+        _EMA["clock_unit"] = disk_unit
         eng_n = int(global_engram_weights.numel()) if global_engram_weights is not None else 0
         _EMA["has_engram"] = bool(eng_n > 0 and EMA_ENGRAM_FILE.exists() and EMA_ENGRAM_FILE.stat().st_size == eng_n * 4)
         _EMA["ready"] = True
@@ -9836,6 +9942,9 @@ def _reset_weight_ema() -> None:
     _EMA["step"] = 0
     _EMA["pending_dt"] = 0.0
     _EMA["mode"] = None
+    _EMA["clock"] = 0.0
+    _EMA["clock_unit"] = None
+    _EMA.pop("_just_seeded_step", None)
     for p in (EMA_WEIGHTS_FILE, EMA_ENGRAM_FILE, EMA_WEIGHTS_FILE.with_suffix(".meta.json")):
         try:
             if p.exists():
@@ -9914,11 +10023,13 @@ def _stream_ema_file_update(path: Path, src: torch.Tensor, d_eff: float, alpha: 
 def _ensure_weight_ema_files() -> bool:
     """Lazy-init disk EMA files (pure chunked file I/O, zero permanent mmap / 0 GB resident RAM).
 
-    Automatically re-seeds from ``global_weights`` if the on-disk EMA was created under a
-    different schedule mode (e.g., upgrading from legacy fixed-decay EMA to EDM2 PowerEMA),
-    so stale lag from an old schedule is flushed immediately on deploy.
+    Automatically re-seeds both model and engram files from live weights if the on-disk EMA was
+    created under a different schedule mode, writing ``meta.json`` atomically only after both
+    files succeed so a partial ENOSPC cannot leave mixed-schedule model/engram files.
     """
     mode = weight_ema_mode()
+    if mode == "off":
+        return False
     eng_n = int(global_engram_weights.numel()) if global_engram_weights is not None else 0
     meta_path = EMA_WEIGHTS_FILE.with_suffix(".meta.json")
     need_create_m = (not EMA_WEIGHTS_FILE.exists()) or (EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4)
@@ -9946,45 +10057,73 @@ def _ensure_weight_ema_files() -> bool:
         log.warning(f"⚠️ Weight EMA disabled: {need_bytes / 2**30:.2f} GB disk buffer would eat into reserve")
         return False
     try:
+        if mode_changed:
+            # Invalidate stale meta and engram before reseeding so a partial failure cannot
+            # silently pair a newly seeded model file with a legacy-schedule engram file.
+            for stale in (meta_path, EMA_ENGRAM_FILE):
+                try:
+                    if stale.exists(): stale.unlink()
+                except Exception:
+                    pass
+            _EMA.update({"ready": False, "has_engram": False, "updates": 0, "step": 0,
+                         "pending_dt": 0.0, "mode": None, "clock": 0.0, "clock_unit": None})
+            _EMA.pop("_just_seeded_step", None)
         if need_create_m:
             _seed_f32_file_from_tensor(EMA_WEIGHTS_FILE, global_weights)
+        if eng_n > 0:
+            if need_create_e:
+                _seed_f32_file_from_tensor(EMA_ENGRAM_FILE, global_engram_weights)
+            has_engram = True
+        else:
+            has_engram = False
+        if need_create_m:
+            clk_val, clk_unit = _weight_ema_clock(int(global_step))
             _EMA["updates"] = 0
             _EMA["step"] = int(global_step)
             _EMA["pending_dt"] = 0.0
             _EMA["mode"] = mode
+            _EMA["clock"] = clk_val
+            _EMA["clock_unit"] = clk_unit
+            _EMA["_just_seeded_step"] = int(global_step)
             try:
-                meta_path.write_text(
-                    json.dumps({
-                        "mode": mode, "gamma": weight_ema_power_gamma(), "decay": weight_ema_decay(),
-                        "step": int(global_step), "updates": 0, "pending_dt": 0.0,
-                    }),
-                    encoding="utf-8",
-                )
+                _write_weight_ema_meta(meta_path, {
+                    "mode": mode, "gamma": weight_ema_power_gamma(), "decay": weight_ema_decay(),
+                    "step": int(global_step), "updates": 0, "pending_dt": 0.0,
+                    "clock": clk_val, "clock_unit": clk_unit,
+                })
             except Exception:
                 pass
             reason = f"mode change {prev_mode}->{mode}" if mode_changed else "init"
-            log.info(f"💾 Weight EMA seeded ({reason}, mode={mode}) from step {global_step}: {EMA_WEIGHTS_FILE.name} ({MODEL_SIZE * 4 / 2**30:.2f} GiB on disk, streamed I/O)")
-        elif not _EMA["ready"] and meta_path.exists():
-            try:
-                m = json.loads(meta_path.read_text(encoding="utf-8"))
-                _EMA["updates"] = int(m.get("updates") or 0)
-                _EMA["step"] = int(m.get("step") or 0)
-                _EMA["pending_dt"] = float(m.get("pending_dt") or 0.0)
-                _EMA["mode"] = str(m.get("mode") or "fixed").strip().lower()
-            except Exception:
-                pass
-        if eng_n > 0:
-            if need_create_e:
-                _seed_f32_file_from_tensor(EMA_ENGRAM_FILE, global_engram_weights)
-            _EMA["has_engram"] = True
-        else:
-            _EMA["has_engram"] = False
+            log.info(f"💾 Weight EMA seeded ({reason}, mode={mode}, clock={clk_unit}) from step {global_step}: {EMA_WEIGHTS_FILE.name} ({MODEL_SIZE * 4 / 2**30:.2f} GiB on disk, streamed I/O)")
+        elif not _EMA["ready"]:
+            if meta_path.exists():
+                try:
+                    m = json.loads(meta_path.read_text(encoding="utf-8"))
+                    _EMA["updates"] = int(m.get("updates") or 0)
+                    _EMA["step"] = int(m.get("step") or 0)
+                    _EMA["pending_dt"] = float(m.get("pending_dt") or 0.0)
+                    _EMA["mode"] = str(m.get("mode") or "fixed").strip().lower()
+                    _EMA["clock"] = float(m.get("clock") if m.get("clock") is not None else _EMA["step"])
+                    _EMA["clock_unit"] = str(m.get("clock_unit") or "steps")
+                except Exception:
+                    _EMA["mode"] = prev_mode or mode
+            else:
+                _EMA["mode"] = prev_mode or mode
+        _EMA["has_engram"] = has_engram
         _EMA["ready"] = True
         return True
     except Exception as e:
         log.warning(f"⚠️ Weight EMA unavailable: {e}")
         _EMA["ready"] = False
         _EMA["has_engram"] = False
+        if mode_changed:
+            _EMA["mode"] = None
+        for created, p in ((need_create_m, EMA_WEIGHTS_FILE), (need_create_e, EMA_ENGRAM_FILE)):
+            if created:
+                try:
+                    if p.exists(): p.unlink()
+                except Exception:
+                    pass
         return False
 
 
@@ -9993,44 +10132,69 @@ def _update_weight_ema(step_fraction: float, step_now: int, chunk: int = 4_000_0
 
     In online mode, accumulates small per-pool ``step_fraction`` increments and only runs the
     full disk pass once ``pending_dt >= weight_ema_min_dt()`` (default 0.5 effective steps),
-    cutting SSD wear & I/O by ~10x while telescoping identically under both EDM2 PowerEMA
-    (``(t_prev / t_now) ** (gamma + 1)``) and legacy fixed decay (``decay ** pending_dt``).
+    cutting SSD wear & I/O by ~10x via right-endpoint batching whose retention factor
+    (``(t_prev / t_now) ** (gamma + 1)`` in PowerEMA, ``decay ** pending_dt`` in fixed mode)
+    telescopes across batch boundaries.
     Must be called OUTSIDE ``shard_lock`` / ``weights_lock`` (serialized by ``_apply_lock``).
     """
     if not weight_ema_enabled():
         return None
     if not _ensure_weight_ema_files():
         return None
+    step_now_i = int(step_now)
+    # If _ensure_weight_ema_files() just seeded from the current step's live weights,
+    # EMA already equals global_weights: do not double-count step_now's dt or fake updates=1.
+    seeded_step = _EMA.pop("_just_seeded_step", None)
+    if seeded_step is not None and seeded_step == step_now_i and int(_EMA.get("updates", 0)) == 0:
+        _EMA["pending_dt"] = 0.0
+        return 1.0
+    mode = weight_ema_mode()
+    clk_now, clk_unit = _weight_ema_clock(step_now_i)
     dt = max(0.0, min(1.0, float(step_fraction))) if force else max(1e-6, min(1.0, float(step_fraction)))
     pending_dt = float(_EMA.get("pending_dt", 0.0)) + dt
     if pending_dt <= 0.0:
-        return None
+        # Allow force-flush under PowerEMA even when pending_dt == 0 (e.g., right after reboot)
+        # whenever the training clock has advanced beyond the persisted EMA clock.
+        if not (force and mode == "power" and _EMA.get("clock_unit") == clk_unit and clk_now > float(_EMA.get("clock", 0.0))):
+            return 1.0 if force else None
     agg_mode = globals().get("CROWDGPT_AGG_MODE", "online")
     min_dt = weight_ema_min_dt() if (agg_mode == "online" and not force) else 0.0
     if min_dt > 0.0 and pending_dt + 1e-9 < min_dt:
         _EMA["pending_dt"] = pending_dt
         return None
-    mode = weight_ema_mode()
     step_prev = int(_EMA.get("step", 0))
-    d_eff = _weight_ema_step_decay(step_prev, int(step_now), pending_dt)
+    if mode == "power":
+        if _EMA.get("clock_unit") == clk_unit:
+            clk_prev = float(_EMA.get("clock", 0.0))
+            d_eff = _weight_ema_step_decay(clk_prev, clk_now, pending_dt)
+        else:
+            # Clock unit changed (e.g., WSD toggled); fall back to step ratio for this transition.
+            d_eff = _weight_ema_step_decay(float(step_prev), float(step_now_i), pending_dt)
+    else:
+        d_eff = _weight_ema_step_decay(float(step_prev), float(step_now_i), pending_dt)
     alpha = 1.0 - d_eff
+    if alpha <= 0.0:
+        # No-op (e.g., step_now <= step_prev or clock did not advance): do not increment updates
+        # or rewind _EMA["step"].
+        if step_now_i >= step_prev:
+            _EMA["pending_dt"] = 0.0
+        return 1.0
     try:
-        if alpha > 0.0:
-            _stream_ema_file_update(EMA_WEIGHTS_FILE, global_weights, d_eff, alpha, chunk=chunk)
-            if _EMA.get("has_engram") and global_engram_weights is not None:
-                _stream_ema_file_update(EMA_ENGRAM_FILE, global_engram_weights, d_eff, alpha, chunk=chunk)
+        _stream_ema_file_update(EMA_WEIGHTS_FILE, global_weights, d_eff, alpha, chunk=chunk)
+        if _EMA.get("has_engram") and global_engram_weights is not None:
+            _stream_ema_file_update(EMA_ENGRAM_FILE, global_engram_weights, d_eff, alpha, chunk=chunk)
         _EMA["updates"] = int(_EMA.get("updates", 0)) + 1
-        _EMA["step"] = int(step_now)
+        _EMA["step"] = step_now_i
+        _EMA["clock"] = clk_now
+        _EMA["clock_unit"] = clk_unit
         _EMA["pending_dt"] = 0.0
         _EMA["mode"] = mode
         try:
-            EMA_WEIGHTS_FILE.with_suffix(".meta.json").write_text(
-                json.dumps({
-                    "mode": mode, "gamma": weight_ema_power_gamma(), "decay": weight_ema_decay(),
-                    "step": int(step_now), "updates": int(_EMA["updates"]), "pending_dt": 0.0,
-                }),
-                encoding="utf-8",
-            )
+            _write_weight_ema_meta(EMA_WEIGHTS_FILE.with_suffix(".meta.json"), {
+                "mode": mode, "gamma": weight_ema_power_gamma(), "decay": weight_ema_decay(),
+                "step": step_now_i, "updates": int(_EMA["updates"]), "pending_dt": 0.0,
+                "clock": clk_now, "clock_unit": clk_unit,
+            })
         except Exception:
             pass
         return d_eff
@@ -10829,6 +10993,9 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                     with stats_lock: global_step = reverted_step
                     if WSD is not None and reloaded:
                         _load_wsd_checkpoint()
+                    if reverted_step < step_before:
+                        _rst_ema = globals().get("_reset_weight_ema")
+                        if callable(_rst_ema): _rst_ema()
                     return
                 else:
                     log.info(f"✅ Norm sanity: {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f})")
@@ -11199,6 +11366,7 @@ def get_round_status(request: Request):
         "engramCodec": CLIENT_ENGRAM_CODEC, "engramCodecPolicy": ENGRAM_CODEC_POLICY,
         "outerMomentum": outer_momentum(), "wteOuterMomentum": wte_outer_momentum(),
         "weightEma": {"enabled": weight_ema_enabled(), "mode": weight_ema_mode(),
+                      "diskMode": _EMA.get("mode"), "clockUnit": _EMA.get("clock_unit"),
                       "powerGamma": weight_ema_power_gamma(), "decay": weight_ema_decay(),
                       "minDt": weight_ema_min_dt(), "pendingDt": round(float(_EMA.get("pending_dt", 0.0)), 4),
                       "updates": int(_EMA.get("updates", 0)), "step": int(_EMA.get("step", 0))},
@@ -12770,9 +12938,16 @@ def admin_promote_ema(request: Request = None, secret: str = "", push: int = 1):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     if not EMA_WEIGHTS_FILE.exists() or EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4:
         raise HTTPException(404, "EMA weights file missing or size mismatch")
+    _mode_fn = globals().get("weight_ema_mode")
+    if callable(_mode_fn) and _EMA.get("mode") is not None and _EMA.get("mode") != _mode_fn():
+        raise HTTPException(409, f"EMA disk file mode ({_EMA.get('mode')}) does not match configured mode ({_mode_fn()})")
     if global_weights is None:
         raise HTTPException(400, "Model weights not loaded")
     with _apply_lock:
+        if not EMA_WEIGHTS_FILE.exists() or EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4:
+            raise HTTPException(404, "EMA weights file missing or size mismatch")
+        if callable(_mode_fn) and _EMA.get("mode") is not None and _EMA.get("mode") != _mode_fn():
+            raise HTTPException(409, f"EMA disk file mode ({_EMA.get('mode')}) does not match configured mode ({_mode_fn()})")
         with shard_lock:
             if round_state.get("is_aggregating"):
                 raise HTTPException(409, "Aggregation in progress, retry in a minute")
@@ -12796,6 +12971,22 @@ def admin_promote_ema(request: Request = None, secret: str = "", push: int = 1):
                     except Exception as e:
                         log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on promote_ema: {e}")
                 _EMA["pending_dt"] = 0.0
+                _EMA["step"] = int(global_step)
+                _clk_fn = globals().get("_weight_ema_clock")
+                if callable(_clk_fn):
+                    _EMA["clock"], _EMA["clock_unit"] = _clk_fn(int(global_step))
+                _wm_fn = globals().get("_write_weight_ema_meta")
+                if callable(_wm_fn):
+                    try:
+                        _wm_fn(EMA_WEIGHTS_FILE.with_suffix(".meta.json"), {
+                            "mode": _EMA.get("mode") or (weight_ema_mode() if callable(globals().get("weight_ema_mode")) else "fixed"),
+                            "gamma": weight_ema_power_gamma() if callable(globals().get("weight_ema_power_gamma")) else 64.0,
+                            "decay": weight_ema_decay() if callable(globals().get("weight_ema_decay")) else 0.95,
+                            "step": int(global_step), "updates": int(_EMA.get("updates", 0)), "pending_dt": 0.0,
+                            "clock": float(_EMA.get("clock", 0.0)), "clock_unit": _EMA.get("clock_unit") or "steps",
+                        })
+                    except Exception:
+                        pass
                 if "_reset_round_base_digest" in globals():
                     _reset_round_base_digest()
                 _rst_aref = globals().get("_reset_adaptive_ref")

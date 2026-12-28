@@ -6,6 +6,7 @@
 """
 
 import ast
+import contextlib
 import json
 import logging
 import math
@@ -18,7 +19,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from unittest import mock
 
 import numpy as np
@@ -368,23 +369,30 @@ class DecoupledWteMomentumTests(unittest.TestCase):
 @unittest.skipUnless(HAS_TORCH, "needs torch")
 class DiskBackedWeightEmaTests(unittest.TestCase):
     def _make_ema_ns(self, tmpdir: Path, model_size=24, eng_size=12, decay=0.95, min_dt=0.5,
-                     agg_mode="online", mode="fixed", power_gamma=64.0, global_step=100):
+                     agg_mode="online", mode="fixed", power_gamma=64.0, global_step=100,
+                     wsd=None, wsd_tokens=0):
         log = logging.getLogger("test_weight_ema")
         log.addHandler(logging.NullHandler())
         ns = {
             "os": os, "json": json, "math": math, "struct": struct, "np": np, "torch": torch,
-            "Path": Path, "Optional": Optional, "log": log,
+            "Path": Path, "Optional": Optional, "Tuple": Tuple, "log": log,
             "MODEL_SIZE": model_size,
             "CROWDGPT_AGG_MODE": agg_mode,
             "CROWDGPT_WEIGHT_EMA_MODE": mode,
             "CROWDGPT_WEIGHT_EMA_POWER_GAMMA": power_gamma,
             "CROWDGPT_WEIGHT_EMA_DECAY": decay,
             "CROWDGPT_WEIGHT_EMA_MIN_DT": min_dt,
+            "_EMA_OFF_VALUES": frozenset({"off", "none", "disabled", "false", "0"}),
             "EMA_WEIGHTS_FILE": tmpdir / "ema_weights.f32",
             "EMA_ENGRAM_FILE": tmpdir / "ema_engram.f32",
-            "_EMA": {"ready": False, "has_engram": False, "updates": 0, "step": 0, "pending_dt": 0.0, "mode": None},
+            "_EMA": {
+                "ready": False, "has_engram": False, "updates": 0, "step": 0,
+                "pending_dt": 0.0, "mode": None, "clock": 0.0, "clock_unit": None,
+            },
             "_ST_DTYPES": {"bf16": ("BF16", 2), "fp32": ("F32", 4), "fp16": ("F16", 2)},
             "global_step": global_step,
+            "WSD": wsd,
+            "_wsd_progress": SimpleNamespace(tokens=wsd_tokens) if wsd is not None else None,
             "global_weights": torch.full((model_size,), 2.0, dtype=torch.float32),
             "global_engram_weights": torch.full((eng_size,), 5.0, dtype=torch.float32),
             "HARDEN": {"MIN_FREE_DISK_UPLOAD_BYTES": 0},
@@ -394,7 +402,8 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
         }
         return _load_server_funcs(
             ("weight_ema_mode", "weight_ema_power_gamma", "weight_ema_decay", "weight_ema_enabled",
-             "_weight_ema_step_decay", "weight_ema_min_dt", "_reset_weight_ema", "_seed_f32_file_from_tensor",
+             "_weight_ema_clock", "_weight_ema_step_decay", "weight_ema_min_dt", "_write_weight_ema_meta",
+             "_load_weight_ema_meta", "_reset_weight_ema", "_seed_f32_file_from_tensor",
              "_stream_ema_file_update", "_ensure_weight_ema_files", "_update_weight_ema",
              "_write_flat_safetensors", "_save_flat_safetensors_from_f32_file"),
             ns,
@@ -408,8 +417,9 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
             tpath = Path(tmp)
             ns = self._make_ema_ns(tpath, model_size=24, eng_size=12, decay=0.8, min_dt=0.0)
             with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("CROWDGPT_WEIGHT_EMA_DECAY", None)
-                os.environ.pop("CROWDGPT_WEIGHT_EMA_MIN_DT", None)
+                for k in ("CROWDGPT_WEIGHT_EMA_MODE", "CROWDGPT_WEIGHT_EMA_POWER_GAMMA",
+                          "CROWDGPT_WEIGHT_EMA_DECAY", "CROWDGPT_WEIGHT_EMA_MIN_DT"):
+                    os.environ.pop(k, None)
                 # First call seeds from initial weights (2.0 / 5.0) via pure chunked file I/O (no mmap!)
                 self.assertTrue(ns["_ensure_weight_ema_files"]())
                 self.assertNotIn("model", ns["_EMA"])
@@ -455,7 +465,7 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 self.assertFalse((tpath / "ema_engram.f32").exists())
                 self.assertEqual(ns["_EMA"]["updates"], 0)
 
-    def test_ema_disabled_when_env_zero(self):
+    def test_ema_disabled_and_env_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             ns = self._make_ema_ns(Path(tmp), mode="power")
             with mock.patch.dict(os.environ, {"CROWDGPT_WEIGHT_EMA_DECAY": "0"}):
@@ -469,11 +479,27 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 self.assertFalse(ns["weight_ema_enabled"]())
                 self.assertIsNone(ns["_update_weight_ema"](0.5, 101))
                 self.assertFalse((Path(tmp) / "ema_weights.f32").exists())
+            for off_val in ("off", "none", "disabled", "false", "0", "  OFF  "):
+                with mock.patch.dict(os.environ, {"CROWDGPT_WEIGHT_EMA_MODE": off_val}, clear=False):
+                    os.environ.pop("CROWDGPT_WEIGHT_EMA_DECAY", None)
+                    os.environ.pop("CROWDGPT_WEIGHT_EMA_POWER_GAMMA", None)
+                    self.assertEqual(ns["weight_ema_mode"](), "off")
+                    self.assertFalse(ns["weight_ema_enabled"]())
+                    self.assertIsNone(ns["_update_weight_ema"](0.5, 101))
+            with mock.patch.dict(os.environ, {"CROWDGPT_WEIGHT_EMA_MODE": "bogus_mode"}, clear=False):
+                self.assertEqual(ns["weight_ema_mode"](), "power")
+            with mock.patch.dict(os.environ, {"CROWDGPT_WEIGHT_EMA_POWER_GAMMA": "not_a_num"}, clear=False):
+                self.assertEqual(ns["weight_ema_power_gamma"](), 64.0)
+            with mock.patch.dict(os.environ, {"CROWDGPT_WEIGHT_EMA_POWER_GAMMA": "nan"}, clear=False):
+                self.assertEqual(ns["weight_ema_power_gamma"](), 0.0)
+                self.assertFalse(ns["weight_ema_enabled"]())
+            with mock.patch.dict(os.environ, {"CROWDGPT_WEIGHT_EMA_POWER_GAMMA": "-5"}, clear=False):
+                self.assertEqual(ns["weight_ema_power_gamma"](), 0.0)
+                self.assertEqual(ns["_weight_ema_step_decay"](100.0, 110.0, 0.5), 1.0)
 
-    def test_power_ema_telescopes_identically_under_batching_and_handles_step0_and_mode_upgrade(self):
+    def test_power_ema_retention_telescoping_token_clock_lazy_seed_rewind_and_split_brain_guards(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # 1. Telescoping invariance: 10 steps at min_dt=0 vs 1 batched pass at min_dt=0.5
-            #    must give identical (t_prev / t_now)**(gamma + 1) retention when weights are constant.
+            # 1. Retention-factor telescoping on constant weights: 10 steps at min_dt=0 vs 1 batched pass at min_dt=0.5
             d1, d2 = Path(tmp) / "stepwise", Path(tmp) / "batched"
             d1.mkdir(); d2.mkdir()
             ns1 = self._make_ema_ns(d1, mode="power", power_gamma=64.0, min_dt=0.0, global_step=4500)
@@ -497,7 +523,28 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 self.assertTrue(torch.allclose(self._read_f32(d2 / "ema_weights.f32"), torch.full((24,), expected_w), atol=1e-4))
                 self.assertTrue(torch.allclose(self._read_f32(d2 / "ema_engram.f32"), torch.full((12,), expected_e), atol=1e-4))
 
-                # 2. Step 0 -> 1 matches exact EDM2 beta_1 = 0 (replaces random init cleanly)
+                # 2. Token-clock coalescing & round-mode invariance when WSD is active:
+                #    +60M tokens in 1 coalesced round (+1 step) vs 5 tiny online pools (+5 steps) gives identical d_eff!
+                dt_a, dt_b = Path(tmp) / "tok_coal", Path(tmp) / "tok_split"
+                dt_a.mkdir(); dt_b.mkdir()
+                nsa = self._make_ema_ns(dt_a, mode="power", power_gamma=64.0, min_dt=0.5, global_step=4500,
+                                        agg_mode="round", wsd=object(), wsd_tokens=33_000_000_000)
+                nsb = self._make_ema_ns(dt_b, mode="power", power_gamma=64.0, min_dt=0.5, global_step=4500,
+                                        agg_mode="online", wsd=object(), wsd_tokens=33_000_000_000)
+                self.assertTrue(nsa["_ensure_weight_ema_files"]())
+                self.assertTrue(nsb["_ensure_weight_ema_files"]())
+                nsa["global_weights"].fill_(8.0); nsb["global_weights"].fill_(8.0)
+                nsa["_wsd_progress"] = SimpleNamespace(tokens=33_060_000_000)
+                d_coal = nsa["_update_weight_ema"](1.0, 4501)
+                for k in range(1, 6):
+                    nsb["_wsd_progress"] = SimpleNamespace(tokens=33_000_000_000 + k * 12_000_000)
+                    d_split = nsb["_update_weight_ema"](0.1, 4500 + k)
+                self.assertAlmostEqual(d_coal, (33_000_000_000.0 / 33_060_000_000.0) ** 65.0, places=6)
+                self.assertAlmostEqual(d_split, d_coal, places=6)
+                self.assertTrue(torch.allclose(self._read_f32(dt_a / "ema_weights.f32"), self._read_f32(dt_b / "ema_weights.f32"), atol=1e-5))
+                self.assertEqual(nsa["_EMA"]["clock_unit"], "tokens")
+
+                # 3. Step 0 -> 1 matches exact EDM2 beta_1 = 0 (replaces random init cleanly)
                 d0 = Path(tmp) / "step0"; d0.mkdir()
                 ns0 = self._make_ema_ns(d0, mode="power", power_gamma=64.0, min_dt=0.0, global_step=0)
                 self.assertTrue(ns0["_ensure_weight_ema_files"]())
@@ -506,32 +553,214 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
                 self.assertEqual(d_step1, 0.0)
                 self.assertTrue(torch.allclose(self._read_f32(d0 / "ema_weights.f32"), torch.full((24,), 7.5), atol=1e-5))
 
-                # 3. Mode upgrade (legacy fixed meta without 'mode' -> power) auto-reseeds to flush stale lag
-                du = Path(tmp) / "upgrade"; du.mkdir()
-                np.full(24, -99.0, dtype="<f4").tofile(du / "ema_weights.f32")
-                np.full(12, -88.0, dtype="<f4").tofile(du / "ema_engram.f32")
-                (du / "ema_weights.meta.json").write_text(
-                    json.dumps({"decay": 0.95, "step": 4200, "updates": 400, "pending_dt": 0.2}),
+                # 4. Lazy seed at step N does NOT fake updates=1 or double-count dt, and step_now < step_prev does NOT rewind
+                dl = Path(tmp) / "lazy"; dl.mkdir()
+                nsl = self._make_ema_ns(dl, mode="power", power_gamma=64.0, min_dt=0.0, global_step=4601)
+                nsl["global_weights"].fill_(3.0)
+                self.assertEqual(nsl["_update_weight_ema"](1.0, 4601), 1.0)
+                self.assertEqual(nsl["_EMA"]["updates"], 0)
+                self.assertEqual(nsl["_EMA"]["pending_dt"], 0.0)
+                # Advance to 4610 -> real update
+                nsl["global_weights"].fill_(5.0)
+                self.assertLess(nsl["_update_weight_ema"](1.0, 4610), 1.0)
+                self.assertEqual(nsl["_EMA"]["updates"], 1)
+                self.assertEqual(nsl["_EMA"]["step"], 4610)
+                # Rewind step_now < step_prev -> no-op, step stays 4610, updates stays 1
+                self.assertEqual(nsl["_update_weight_ema"](1.0, 4605), 1.0)
+                self.assertEqual(nsl["_EMA"]["updates"], 1)
+                self.assertEqual(nsl["_EMA"]["step"], 4610)
+
+                # 5. Boot upgrade (_load_weight_ema_meta) clears legacy fixed disk files immediately
+                db = Path(tmp) / "boot_upgrade"; db.mkdir()
+                np.full(24, -99.0, dtype="<f4").tofile(db / "ema_weights.f32")
+                np.full(12, -88.0, dtype="<f4").tofile(db / "ema_engram.f32")
+                (db / "ema_weights.meta.json").write_text(
+                    json.dumps({"decay": 0.95, "step": 4585, "updates": 413, "pending_dt": 0.0}),
                     encoding="utf-8",
                 )
-                nsu = self._make_ema_ns(du, mode="power", power_gamma=64.0, min_dt=0.5, global_step=4513)
-                nsu["global_weights"].fill_(3.25)
-                nsu["global_engram_weights"].fill_(6.75)
-                self.assertTrue(nsu["_ensure_weight_ema_files"]())
-                self.assertEqual(nsu["_EMA"]["mode"], "power")
-                self.assertEqual(nsu["_EMA"]["step"], 4513)
-                self.assertEqual(nsu["_EMA"]["updates"], 0)
-                self.assertTrue(torch.allclose(self._read_f32(du / "ema_weights.f32"), torch.full((24,), 3.25), atol=1e-5))
-                self.assertTrue(torch.allclose(self._read_f32(du / "ema_engram.f32"), torch.full((12,), 6.75), atol=1e-5))
+                nsb_up = self._make_ema_ns(db, mode="power", power_gamma=64.0, min_dt=0.5, global_step=4600)
+                self.assertFalse(nsb_up["_load_weight_ema_meta"]())
+                self.assertFalse(nsb_up["_EMA"]["ready"])
+                self.assertEqual(nsb_up["_EMA"]["updates"], 0)
+                self.assertFalse((db / "ema_weights.f32").exists())
+                self.assertFalse((db / "ema_engram.f32").exists())
 
-                # 4. Force flush with dt=0.0 applies pending_dt cleanly without adding spurious step weight
-                nsu["global_weights"].fill_(5.25)
-                self.assertIsNone(nsu["_update_weight_ema"](0.2, 4517))
-                self.assertAlmostEqual(nsu["_EMA"]["pending_dt"], 0.2, places=6)
-                d_flush = nsu["_update_weight_ema"](0.0, 4520, force=True)
+                # 6. Split-brain engram re-seed failure recovery: if engram seeding fails mid-upgrade,
+                #    stale engram + meta are already unlinked so retry re-seeds both cleanly!
+                dsb = Path(tmp) / "split_brain"; dsb.mkdir()
+                np.full(24, -99.0, dtype="<f4").tofile(dsb / "ema_weights.f32")
+                np.full(12, -88.0, dtype="<f4").tofile(dsb / "ema_engram.f32")
+                (dsb / "ema_weights.meta.json").write_text(
+                    json.dumps({"decay": 0.95, "step": 4200, "updates": 400, "pending_dt": 0.0}),
+                    encoding="utf-8",
+                )
+                nssb = self._make_ema_ns(dsb, mode="power", power_gamma=64.0, min_dt=0.5, global_step=4513)
+                nssb["global_weights"].fill_(3.25); nssb["global_engram_weights"].fill_(6.75)
+                real_seed = nssb["_seed_f32_file_from_tensor"]
+                fail_once = {"eng": True}
+                def _flaky_seed(path, src, chunk=4_000_000):
+                    if path.name == "ema_engram.f32" and fail_once["eng"]:
+                        fail_once["eng"] = False
+                        raise OSError("simulated ENOSPC on engram")
+                    return real_seed(path, src, chunk=chunk)
+                nssb["_seed_f32_file_from_tensor"] = _flaky_seed
+                self.assertFalse(nssb["_ensure_weight_ema_files"]())
+                self.assertFalse((dsb / "ema_engram.f32").exists())
+                self.assertIsNone(nssb["_EMA"]["mode"])
+                # Next retry cleanly finishes engram and writes meta with mode='power'
+                self.assertTrue(nssb["_ensure_weight_ema_files"]())
+                self.assertEqual(nssb["_EMA"]["mode"], "power")
+                self.assertTrue(torch.allclose(self._read_f32(dsb / "ema_weights.f32"), torch.full((24,), 3.25), atol=1e-5))
+                self.assertTrue(torch.allclose(self._read_f32(dsb / "ema_engram.f32"), torch.full((12,), 6.75), atol=1e-5))
+
+                # 7. Force flush with dt=0.0 applies pending_dt AND post-restart clock advance without pending_dt
+                nssb["global_weights"].fill_(5.25)
+                self.assertIsNone(nssb["_update_weight_ema"](0.2, 4517))
+                d_flush = nssb["_update_weight_ema"](0.0, 4520, force=True)
                 self.assertAlmostEqual(d_flush, (4513.0 / 4520.0) ** 65.0, places=6)
-                self.assertEqual(nsu["_EMA"]["step"], 4520)
-                self.assertAlmostEqual(nsu["_EMA"]["pending_dt"], 0.0, places=6)
+                self.assertEqual(nssb["_EMA"]["step"], 4520)
+                self.assertEqual(nssb["_EMA"]["updates"], 1)
+                self.assertAlmostEqual(nssb["_EMA"]["pending_dt"], 0.0, places=6)
+                # Post-restart: pending_dt == 0.0, step advanced 4520 -> 4530 -> force flush still updates!
+                nssb["global_weights"].fill_(7.25)
+                d_post = nssb["_update_weight_ema"](0.0, 4530, force=True)
+                self.assertAlmostEqual(d_post, (4520.0 / 4530.0) ** 65.0, places=6)
+                self.assertEqual(nssb["_EMA"]["step"], 4530)
+                self.assertEqual(nssb["_EMA"]["updates"], 2)
+
+    def test_upload_to_huggingface_ema_round_end_flush_locking_torn_abort_and_honest_metadata(self):
+        from crowdgpt_server import server as srv
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            ema_w = tpath / "ema_weights.f32"
+            ema_e = tpath / "ema_engram.f32"
+            published_commits = []
+
+            class _MutatingApplyLock:
+                def __init__(self, on_exit):
+                    self.on_exit = on_exit
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    if self.on_exit is not None:
+                        self.on_exit()
+
+            class _FakeDiff:
+                mode = "paired"
+                def __init__(self):
+                    self.calls = []
+                def prepare(self, temp_dir, step_snap, allow_patch, retry=False):
+                    self.calls.append((step_snap, allow_patch))
+                    return None
+                def remember(self, *a, **kw):
+                    pass
+
+            def _fake_publish(_api, _op, _repo, temp_dir, msg, diff):
+                ts = json.loads((temp_dir / "training_state.json").read_text(encoding="utf-8"))
+                files = sorted(p.name for p in temp_dir.iterdir())
+                published_commits.append({"msg": msg, "files": files, "state": ts})
+                return SimpleNamespace(oid=f"rev_{ts['globalStep']}")
+
+            fake_diff = _FakeDiff()
+            # Seed fresh PowerEMA at step 4510 with updates=0 and pending_dt=0.25 (not yet crossed min_dt=0.5)
+            gw = torch.full((24,), 6.0, dtype=torch.float32)
+            ge = torch.full((12,), 9.0, dtype=torch.float32)
+            np.full(24, 2.0, dtype="<f4").tofile(ema_w)
+            np.full(12, 5.0, dtype="<f4").tofile(ema_e)
+            ema_state = {
+                "ready": True, "has_engram": True, "updates": 0, "step": 4510,
+                "pending_dt": 0.25, "mode": "power", "clock": 4510.0, "clock_unit": "steps",
+            }
+            pub_ema = {"step": 0, "updates": 0, "mode": None}
+            ts_map = {"fp32": time.time(), "ema": 0.0}
+
+            def _bump_after_lock():
+                # Simulates a concurrent online pool advancing step & EMA immediately after _apply_lock releases
+                srv.global_step = 4599
+                ema_state["step"] = 4599
+                ema_state["updates"] = 99
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, {}, clear=False))
+                for attr, val in (
+                    ("HF_ENABLED", True),
+                    ("HF_TOKEN", "tok"),
+                    ("HF_REPO_ID", "test/repo"),
+                    ("CHECKPOINT_DIR", tpath),
+                    ("DATA_DIR", tpath),
+                    ("MODEL_SIZE", 24),
+                    ("ENG_PARAMS", 12),
+                    ("global_weights", gw),
+                    ("global_engram_weights", ge),
+                    ("global_step", 4520),
+                    ("WSD", None),
+                    ("_wsd_progress", None),
+                    ("EMA_WEIGHTS_FILE", ema_w),
+                    ("EMA_ENGRAM_FILE", ema_e),
+                    ("_EMA", ema_state),
+                    ("_HF_PUBLISHED_EMA", pub_ema),
+                    ("_HF_UPLOAD_TIMESTAMPS", ts_map),
+                    ("WEIGHT_EMA_UPLOAD_HOURS", 6.0),
+                    ("HF_FP32_UPLOAD_HOURS", 24.0),
+                    ("_HF_DIFF", fake_diff),
+                    ("_apply_lock", _MutatingApplyLock(_bump_after_lock)),
+                    ("HfApi", lambda **_kw: object()),
+                    ("_set_hf_revision", lambda *_a, **_kw: True),
+                    ("_free_disk_bytes", lambda: 10**12),
+                    ("_avail_mem_gb", lambda: 16.0),
+                ):
+                    stack.enter_context(mock.patch.object(srv, attr, val))
+                stack.enter_context(mock.patch.object(srv.checkpoint_diff, "publish", _fake_publish))
+                for k in ("CROWDGPT_WEIGHT_EMA_MODE", "CROWDGPT_WEIGHT_EMA_POWER_GAMMA",
+                          "CROWDGPT_WEIGHT_EMA_DECAY", "CROWDGPT_WEIGHT_EMA_MIN_DT"):
+                    os.environ.pop(k, None)
+
+                # 1. Round-end upload (intermediate=False) flushes pending_dt even when updates==0,
+                #    uploads EMA files, and pins training_state.json atomically against post-lock mutation!
+                self.assertTrue(srv.upload_to_huggingface(retries=1, intermediate=False))
+                c1 = published_commits[-1]
+                self.assertIn("model_ema_bf16.safetensors", c1["files"])
+                self.assertIn("engram_ema_bf16.safetensors", c1["files"])
+                self.assertEqual(c1["state"]["globalStep"], 4520)
+                self.assertTrue(c1["state"]["weightEmaUploaded"])
+                self.assertEqual(c1["state"]["weightEmaStep"], 4520)
+                self.assertEqual(c1["state"]["weightEmaUpdates"], 1)
+                self.assertEqual(c1["state"]["weightEmaMode"], "power")
+                self.assertEqual(pub_ema["step"], 4520)
+
+                # 2. Mid-round intermediate=True upload within 6h cooldown skips EMA, preserves patch mode,
+                #    and reports LAST PUBLISHED HF EMA (4520), NOT local disk EMA (4599)!
+                with mock.patch.object(srv, "_apply_lock", _MutatingApplyLock(None)), \
+                     mock.patch.object(srv, "global_step", 4540):
+                    ema_state.update({"step": 4538, "updates": 5, "pending_dt": 0.1})
+                    self.assertTrue(srv.upload_to_huggingface(retries=1, intermediate=True))
+                c2 = published_commits[-1]
+                self.assertNotIn("model_ema_bf16.safetensors", c2["files"])
+                self.assertFalse(c2["state"]["weightEmaUploaded"])
+                self.assertEqual(c2["state"]["weightEmaStep"], 4520)
+                self.assertEqual(c2["state"]["weightEmaUpdates"], 1)
+                self.assertEqual(fake_diff.calls[-1], (4540, True))
+
+                # 3. Torn-flush abort: if _update_weight_ema fails (returns None), EMA is NOT uploaded
+                #    while model_bf16.safetensors still uploads cleanly!
+                with mock.patch.object(srv, "_apply_lock", _MutatingApplyLock(None)), \
+                     mock.patch.object(srv, "global_step", 4560), \
+                     mock.patch.object(srv, "_update_weight_ema", lambda *_a, **_kw: None):
+                    ema_state.update({"step": 4538, "updates": 5, "pending_dt": 0.2})
+                    self.assertTrue(srv.upload_to_huggingface(retries=1, intermediate=False))
+                c3 = published_commits[-1]
+                self.assertIn("model_bf16.safetensors", c3["files"])
+                self.assertNotIn("model_ema_bf16.safetensors", c3["files"])
+                self.assertFalse(c3["state"]["weightEmaUploaded"])
+                self.assertEqual(c3["state"]["weightEmaStep"], 4520)
+
+                # 4. admin_promote_ema rejects mode mismatch with HTTP 409!
+                from fastapi import HTTPException
+                ema_state["mode"] = "fixed"
+                with mock.patch.object(srv, "_admin_ok", lambda *_a: True):
+                    with self.assertRaises(HTTPException) as ctx:
+                        srv.admin_promote_ema(secret="ok", push=0)
+                    self.assertEqual(ctx.exception.status_code, 409)
 
     def test_evict_memmap_flushes_madvises_and_drops_page_cache(self):
         calls = []
@@ -566,8 +795,9 @@ class DiskBackedWeightEmaTests(unittest.TestCase):
             tpath = Path(tmp)
             ns = self._make_ema_ns(tpath, model_size=24, eng_size=12, decay=0.8, min_dt=0.5)
             with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("CROWDGPT_WEIGHT_EMA_DECAY", None)
-                os.environ.pop("CROWDGPT_WEIGHT_EMA_MIN_DT", None)
+                for k in ("CROWDGPT_WEIGHT_EMA_MODE", "CROWDGPT_WEIGHT_EMA_POWER_GAMMA",
+                          "CROWDGPT_WEIGHT_EMA_DECAY", "CROWDGPT_WEIGHT_EMA_MIN_DT"):
+                    os.environ.pop(k, None)
                 self.assertTrue(ns["_ensure_weight_ema_files"]())
                 disk_calls = []
                 real_stream = ns["_stream_ema_file_update"]
@@ -678,11 +908,12 @@ class HfOutboundRingBufferTests(unittest.TestCase):
     def test_server_defaults_prevent_outbound_bleed(self):
         self.assertIn('_env_int("CROWDGPT_HF_STALE_STEPS", 128)', SOURCE)
         self.assertIn('_env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)', SOURCE)
-        self.assertIn('_env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 2.0)', SOURCE)
+        self.assertIn('_env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)', SOURCE)
         self.assertIn('CROWDGPT_WEIGHT_EMA_MODE = "power"', SOURCE)
         self.assertIn('CROWDGPT_WEIGHT_EMA_POWER_GAMMA = 64.0', SOURCE)
-        self.assertIn('"weightEmaStep": int(_EMA.get("step", 0))', SOURCE)
-        self.assertIn('"weightEmaMode": weight_ema_mode()', SOURCE)
+        self.assertIn('"weightEmaUploaded": bool(_want_ema)', SOURCE)
+        self.assertIn('"weightEmaStep": pub_ema_step', SOURCE)
+        self.assertIn('"weightEmaMode": pub_ema_mode', SOURCE)
         self.assertIn('(not intermediate)', SOURCE)
         self.assertIn('CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS', SOURCE)
 
