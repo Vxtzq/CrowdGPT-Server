@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.40"
+SERVER_VERSION = "3.41"
 
 import numpy as np
 import torch
@@ -383,15 +383,20 @@ CROWDGPT_OUTER_MOMENTUM = 0.5
 # Override via CROWDGPT_WTE_OUTER_MOMENTUM (float in [0, 0.99], or "inherit" to match trunk).
 CROWDGPT_WTE_OUTER_MOMENTUM = 0.0
 
-# Disk-backed exponential moving average (EMA) of weights + engram for clean evals/releases.
-# Uses continuous-time fractional-step decay (`d_eff = decay ** step_fraction`), matching
-# `outer_step.py`: at 0.95 per 50M-token outer step the half-life is ~13.5 outer steps (~675M
-# tokens / ~4h), smoothing online single-pool & domain-shard valley-wall bouncing with 0 GB
-# fixed RAM (streamed via chunked file I/O, no mmap). Set to 0 to disable.
+# Disk-backed weight averaging (EMA) of weights + engram for clean evals/releases.
+# Default mode is continuous-time EDM2 PowerEMA (Karras et al. 2024): over any step interval
+# (t_prev -> t_now), `d_eff = (t_prev / t_now) ** (gamma + 1)`, which telescopes identically
+# regardless of `min_dt` disk-batching granularity and maintains a constant relative width
+# `sigma_rel ~= 1 / (gamma + 2)` (~1.5% of training at gamma=64: ~68 steps / ~500M tok mean lag
+# at step 4.5k, scaling smoothly as training matures). Set CROWDGPT_WEIGHT_EMA_MODE=fixed to
+# restore legacy constant-decay EMA (`d_eff = decay ** pending_dt`), or set
+# CROWDGPT_WEIGHT_EMA_DECAY=0 / CROWDGPT_WEIGHT_EMA_POWER_GAMMA=0 to disable.
+CROWDGPT_WEIGHT_EMA_MODE = "power"
+CROWDGPT_WEIGHT_EMA_POWER_GAMMA = 64.0
 CROWDGPT_WEIGHT_EMA_DECAY = 0.95
 # Minimum accumulated effective step fraction before streaming an EMA disk pass in online
-# mode (0.5 = ~25M tokens / ~10 pools, 27 samples per half-life; cuts disk I/O 10x vs updating
-# on every ~0.05-step pool). Override via CROWDGPT_WEIGHT_EMA_MIN_DT (0 updates every step).
+# mode (0.5 = ~25M-90M tokens / ~10 pools; cuts disk I/O ~10x with exact telescoping).
+# Override via CROWDGPT_WEIGHT_EMA_MIN_DT (0 updates every step).
 CROWDGPT_WEIGHT_EMA_MIN_DT = 0.5
 
 # Fixed token budget representing ONE full DiLoCo outer step (dt = 1.0) in online mode
@@ -7411,7 +7416,7 @@ HF_STALE_STEPS = max(0, _env_int("CROWDGPT_HF_STALE_STEPS", 128))
 # Routine HF uploads push only bf16 (2 GB, 3x faster & smaller); fp32 (4 GB) archives every 24h
 # by default (0 = every upload, <0 = never).
 HF_FP32_UPLOAD_HOURS = _env_float("CROWDGPT_HF_FP32_UPLOAD_HOURS", 24.0)
-WEIGHT_EMA_UPLOAD_HOURS = _env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)
+WEIGHT_EMA_UPLOAD_HOURS = _env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 2.0)
 # Periodic lightweight bf16 HF sync in online mode so clients never train 60-107 steps behind
 # live weights between 3h round boundaries. Cooldown (default 25 min) caps commit rate.
 HF_UPLOAD_MAX_STEPS = max(0, _env_int("CROWDGPT_HF_UPLOAD_STEPS", 20))
@@ -7609,12 +7614,13 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                 )
                 _save_fp32 = _want_fp32 and _avail_mem_gb() > 4.5 and _free_disk_bytes() > 25 * 1024**3
                 _want_ema = (
-                    weight_ema_decay() > 0.0
+                    weight_ema_enabled()
                     and _EMA.get("updates", 0) > 0
                     and EMA_WEIGHTS_FILE.exists()
                     and WEIGHT_EMA_UPLOAD_HOURS >= 0.0
                     and (
-                        WEIGHT_EMA_UPLOAD_HOURS == 0.0
+                        (not intermediate)
+                        or WEIGHT_EMA_UPLOAD_HOURS == 0.0
                         or _HF_UPLOAD_TIMESTAMPS["ema"] == 0.0
                         or (now_ts - _HF_UPLOAD_TIMESTAMPS["ema"]) >= WEIGHT_EMA_UPLOAD_HOURS * 3600.0
                     )
@@ -7637,6 +7643,8 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                     step_snap = int(global_step)
                     round_snap = int(round_state["current_round"])
                     wsd_snap = _wsd_metadata()
+                    if _want_ema and float(_EMA.get("pending_dt", 0.0)) > 0.0:
+                        _update_weight_ema(0.0, step_snap, force=True)
                     for fn, dtype, kind in formats:
                         if kind == "model":
                             _save_flat_safetensors_torch(temp_dir / fn, global_weights.cpu(), dtype)
@@ -7670,6 +7678,8 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                     "globalStep": step_snap, "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
                     **wsd_snap,
                     "weightEmaUpdates": int(_EMA.get("updates", 0)),
+                    "weightEmaStep": int(_EMA.get("step", 0)),
+                    "weightEmaMode": weight_ema_mode(),
                     "uploadedAt": datetime.now(timezone.utc).isoformat()}
                 with open(temp_dir / "training_state.json", 'w', encoding='utf-8') as f: json.dump(config_data, f, indent=2)
                 _audit_jsonl = DATA_DIR / "public_rounds.jsonl"
@@ -9692,11 +9702,32 @@ def _apply_base_deltas_banded(weights: torch.Tensor, grad_buf: Optional[torch.Te
 OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
 EMA_WEIGHTS_FILE = CHECKPOINT_DIR / "ema_weights.f32"
 EMA_ENGRAM_FILE = CHECKPOINT_DIR / "ema_engram.f32"
-_EMA = {"ready": False, "has_engram": False, "updates": 0, "step": 0, "pending_dt": 0.0}
+_EMA = {"ready": False, "has_engram": False, "updates": 0, "step": 0, "pending_dt": 0.0, "mode": None}
+
+
+def weight_ema_mode() -> str:
+    """Weight EMA schedule: ``'power'`` (EDM2 PowerEMA, default) or ``'fixed'`` (legacy decay**dt)."""
+    raw = os.getenv("CROWDGPT_WEIGHT_EMA_MODE")
+    src = raw if (raw is not None and raw.strip() != "") else globals().get("CROWDGPT_WEIGHT_EMA_MODE", "power")
+    mode = str(src).strip().lower()
+    return mode if mode in ("power", "fixed") else "power"
+
+
+def weight_ema_power_gamma() -> float:
+    """EDM2 PowerEMA exponent ``gamma`` (mean lag = step / (gamma + 2)); <= 0 disables power EMA."""
+    raw = os.getenv("CROWDGPT_WEIGHT_EMA_POWER_GAMMA")
+    src = raw if (raw is not None and raw != "") else globals().get("CROWDGPT_WEIGHT_EMA_POWER_GAMMA", 64.0)
+    try:
+        val = float(src)
+    except (TypeError, ValueError):
+        return 64.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return min(10000.0, val)
 
 
 def weight_ema_decay() -> float:
-    """Configured per-outer-step weight EMA decay in ``[0.0, 0.9999]`` (0 disables EMA)."""
+    """Configured per-outer-step weight EMA decay in ``[0.0, 0.9999]`` (0 disables EMA in all modes)."""
     raw = os.getenv("CROWDGPT_WEIGHT_EMA_DECAY")
     src = raw if (raw is not None and raw != "") else CROWDGPT_WEIGHT_EMA_DECAY
     try:
@@ -9706,6 +9737,31 @@ def weight_ema_decay() -> float:
     if not math.isfinite(val) or val <= 0.0:
         return 0.0
     return min(0.9999, val)
+
+
+def weight_ema_enabled() -> bool:
+    """True when disk-backed weight EMA is active (CROWDGPT_WEIGHT_EMA_DECAY=0 disables all modes)."""
+    if weight_ema_decay() <= 0.0:
+        return False
+    if weight_ema_mode() == "power":
+        return weight_ema_power_gamma() > 0.0
+    return True
+
+
+def _weight_ema_step_decay(step_prev: int, step_now: int, pending_dt: float) -> float:
+    """Compute retention factor ``d_eff`` in ``[0.0, 1.0]`` for a batched EMA disk update."""
+    if weight_ema_mode() == "power":
+        gamma = weight_ema_power_gamma()
+        t_now = int(step_now)
+        t_prev = int(step_prev)
+        if t_now <= 0:
+            return 1.0
+        if t_prev <= 0:
+            return 0.0
+        if t_now <= t_prev:
+            return 1.0
+        return float((float(t_prev) / float(t_now)) ** (gamma + 1.0))
+    return float(weight_ema_decay()) ** float(pending_dt)
 
 
 def weight_ema_min_dt() -> float:
@@ -9734,6 +9790,9 @@ def _load_weight_ema_meta() -> bool:
             _EMA["updates"] = int(m.get("updates") or 0)
             _EMA["step"] = int(m.get("step") or 0)
             _EMA["pending_dt"] = float(m.get("pending_dt") or 0.0)
+            _EMA["mode"] = str(m.get("mode") or "fixed").strip().lower()
+        else:
+            _EMA["mode"] = "fixed"
         eng_n = int(global_engram_weights.numel()) if global_engram_weights is not None else 0
         _EMA["has_engram"] = bool(eng_n > 0 and EMA_ENGRAM_FILE.exists() and EMA_ENGRAM_FILE.stat().st_size == eng_n * 4)
         _EMA["ready"] = True
@@ -9776,6 +9835,7 @@ def _reset_weight_ema() -> None:
     _EMA["updates"] = 0
     _EMA["step"] = 0
     _EMA["pending_dt"] = 0.0
+    _EMA["mode"] = None
     for p in (EMA_WEIGHTS_FILE, EMA_ENGRAM_FILE, EMA_WEIGHTS_FILE.with_suffix(".meta.json")):
         try:
             if p.exists():
@@ -9852,10 +9912,31 @@ def _stream_ema_file_update(path: Path, src: torch.Tensor, d_eff: float, alpha: 
 
 
 def _ensure_weight_ema_files() -> bool:
-    """Lazy-init disk EMA files (pure chunked file I/O, zero permanent mmap / 0 GB resident RAM)."""
+    """Lazy-init disk EMA files (pure chunked file I/O, zero permanent mmap / 0 GB resident RAM).
+
+    Automatically re-seeds from ``global_weights`` if the on-disk EMA was created under a
+    different schedule mode (e.g., upgrading from legacy fixed-decay EMA to EDM2 PowerEMA),
+    so stale lag from an old schedule is flushed immediately on deploy.
+    """
+    mode = weight_ema_mode()
     eng_n = int(global_engram_weights.numel()) if global_engram_weights is not None else 0
+    meta_path = EMA_WEIGHTS_FILE.with_suffix(".meta.json")
     need_create_m = (not EMA_WEIGHTS_FILE.exists()) or (EMA_WEIGHTS_FILE.stat().st_size != MODEL_SIZE * 4)
     need_create_e = (eng_n > 0) and ((not EMA_ENGRAM_FILE.exists()) or (EMA_ENGRAM_FILE.stat().st_size != eng_n * 4))
+    prev_mode = _EMA.get("mode")
+    if not need_create_m and prev_mode is None:
+        if meta_path.exists():
+            try:
+                m = json.loads(meta_path.read_text(encoding="utf-8"))
+                prev_mode = str(m.get("mode") or "fixed").strip().lower()
+            except Exception:
+                prev_mode = "fixed"
+        else:
+            prev_mode = "fixed"
+    mode_changed = (not need_create_m) and (prev_mode is not None) and (prev_mode != mode)
+    if mode_changed:
+        need_create_m = True
+        need_create_e = eng_n > 0
     if _EMA["ready"] and not need_create_m and not need_create_e:
         return True
     need_bytes = (MODEL_SIZE + eng_n) * 4
@@ -9864,19 +9945,32 @@ def _ensure_weight_ema_files() -> bool:
     if (need_create_m or need_create_e) and _free_disk_bytes() < need_bytes + HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]:
         log.warning(f"⚠️ Weight EMA disabled: {need_bytes / 2**30:.2f} GB disk buffer would eat into reserve")
         return False
-    meta_path = EMA_WEIGHTS_FILE.with_suffix(".meta.json")
     try:
         if need_create_m:
             _seed_f32_file_from_tensor(EMA_WEIGHTS_FILE, global_weights)
             _EMA["updates"] = 0
+            _EMA["step"] = int(global_step)
             _EMA["pending_dt"] = 0.0
-            log.info(f"💾 Weight EMA seeded from step {global_step}: {EMA_WEIGHTS_FILE.name} ({MODEL_SIZE * 4 / 2**30:.2f} GiB on disk, streamed I/O)")
+            _EMA["mode"] = mode
+            try:
+                meta_path.write_text(
+                    json.dumps({
+                        "mode": mode, "gamma": weight_ema_power_gamma(), "decay": weight_ema_decay(),
+                        "step": int(global_step), "updates": 0, "pending_dt": 0.0,
+                    }),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+            reason = f"mode change {prev_mode}->{mode}" if mode_changed else "init"
+            log.info(f"💾 Weight EMA seeded ({reason}, mode={mode}) from step {global_step}: {EMA_WEIGHTS_FILE.name} ({MODEL_SIZE * 4 / 2**30:.2f} GiB on disk, streamed I/O)")
         elif not _EMA["ready"] and meta_path.exists():
             try:
                 m = json.loads(meta_path.read_text(encoding="utf-8"))
                 _EMA["updates"] = int(m.get("updates") or 0)
                 _EMA["step"] = int(m.get("step") or 0)
                 _EMA["pending_dt"] = float(m.get("pending_dt") or 0.0)
+                _EMA["mode"] = str(m.get("mode") or "fixed").strip().lower()
             except Exception:
                 pass
         if eng_n > 0:
@@ -9898,34 +9992,43 @@ def _update_weight_ema(step_fraction: float, step_now: int, chunk: int = 4_000_0
     """Stream-update disk EMA weights in bounded chunks (~16 MB working set, zero mmap RSS).
 
     In online mode, accumulates small per-pool ``step_fraction`` increments and only runs the
-    full disk pass once ``pending_dt >= weight_ema_min_dt()`` (default 0.5 effective steps,
-    ~25M tokens / ~10 pools), cutting SSD wear & I/O by ~10x with exact ``decay ** pending_dt``.
+    full disk pass once ``pending_dt >= weight_ema_min_dt()`` (default 0.5 effective steps),
+    cutting SSD wear & I/O by ~10x while telescoping identically under both EDM2 PowerEMA
+    (``(t_prev / t_now) ** (gamma + 1)``) and legacy fixed decay (``decay ** pending_dt``).
     Must be called OUTSIDE ``shard_lock`` / ``weights_lock`` (serialized by ``_apply_lock``).
     """
-    decay = weight_ema_decay()
-    if decay <= 0.0:
+    if not weight_ema_enabled():
         return None
     if not _ensure_weight_ema_files():
         return None
-    dt = max(1e-6, min(1.0, float(step_fraction)))
+    dt = max(0.0, min(1.0, float(step_fraction))) if force else max(1e-6, min(1.0, float(step_fraction)))
     pending_dt = float(_EMA.get("pending_dt", 0.0)) + dt
+    if pending_dt <= 0.0:
+        return None
     agg_mode = globals().get("CROWDGPT_AGG_MODE", "online")
     min_dt = weight_ema_min_dt() if (agg_mode == "online" and not force) else 0.0
     if min_dt > 0.0 and pending_dt + 1e-9 < min_dt:
         _EMA["pending_dt"] = pending_dt
         return None
-    d_eff = float(decay) ** pending_dt
+    mode = weight_ema_mode()
+    step_prev = int(_EMA.get("step", 0))
+    d_eff = _weight_ema_step_decay(step_prev, int(step_now), pending_dt)
     alpha = 1.0 - d_eff
     try:
-        _stream_ema_file_update(EMA_WEIGHTS_FILE, global_weights, d_eff, alpha, chunk=chunk)
-        if _EMA.get("has_engram") and global_engram_weights is not None:
-            _stream_ema_file_update(EMA_ENGRAM_FILE, global_engram_weights, d_eff, alpha, chunk=chunk)
+        if alpha > 0.0:
+            _stream_ema_file_update(EMA_WEIGHTS_FILE, global_weights, d_eff, alpha, chunk=chunk)
+            if _EMA.get("has_engram") and global_engram_weights is not None:
+                _stream_ema_file_update(EMA_ENGRAM_FILE, global_engram_weights, d_eff, alpha, chunk=chunk)
         _EMA["updates"] = int(_EMA.get("updates", 0)) + 1
         _EMA["step"] = int(step_now)
         _EMA["pending_dt"] = 0.0
+        _EMA["mode"] = mode
         try:
             EMA_WEIGHTS_FILE.with_suffix(".meta.json").write_text(
-                json.dumps({"decay": decay, "step": int(step_now), "updates": int(_EMA["updates"]), "pending_dt": 0.0}),
+                json.dumps({
+                    "mode": mode, "gamma": weight_ema_power_gamma(), "decay": weight_ema_decay(),
+                    "step": int(step_now), "updates": int(_EMA["updates"]), "pending_dt": 0.0,
+                }),
                 encoding="utf-8",
             )
         except Exception:
@@ -11095,7 +11198,8 @@ def get_round_status(request: Request):
         "requiredDeltaCodec": CLIENT_CODEC, "sparseFrac": CLIENT_SPARSE_FRAC,
         "engramCodec": CLIENT_ENGRAM_CODEC, "engramCodecPolicy": ENGRAM_CODEC_POLICY,
         "outerMomentum": outer_momentum(), "wteOuterMomentum": wte_outer_momentum(),
-        "weightEma": {"enabled": weight_ema_decay() > 0.0, "decay": weight_ema_decay(),
+        "weightEma": {"enabled": weight_ema_enabled(), "mode": weight_ema_mode(),
+                      "powerGamma": weight_ema_power_gamma(), "decay": weight_ema_decay(),
                       "minDt": weight_ema_min_dt(), "pendingDt": round(float(_EMA.get("pending_dt", 0.0)), 4),
                       "updates": int(_EMA.get("updates", 0)), "step": int(_EMA.get("step", 0))},
         "hfStaleSteps": HF_STALE_STEPS, "hfRevisionsCached": len(_HF_REVISIONS),

@@ -4,6 +4,12 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.41 - 2026-12-28
+
+### Changed
+- Switched disk-backed weight averaging (`model_ema_bf16.safetensors` / `engram_ema_bf16.safetensors`) from legacy fixed decay (`0.95` per effective outer step, ~3.4B-token mean lag at current online step fractions) to continuous-time EDM2 PowerEMA (`CROWDGPT_WEIGHT_EMA_MODE=power`, `CROWDGPT_WEIGHT_EMA_POWER_GAMMA=64.0`, `sigma_rel ~= 1.5%`). Over any batched disk pass from `t_prev` to `t_now`, `d_eff = (t_prev / t_now) ** (gamma + 1)` telescopes identically across `min_dt` batching with zero added RAM or SSD wear, keeping mean lag around ~68 steps (~500M tokens) at step 4.5k and scaling smoothly with training progress. Upgrading from a legacy fixed-decay EMA file automatically re-seeds from current live weights to flush stale lag; set `CROWDGPT_WEIGHT_EMA_MODE=fixed` to restore the previous schedule or `CROWDGPT_WEIGHT_EMA_DECAY=0` / `CROWDGPT_WEIGHT_EMA_POWER_GAMMA=0` to disable.
+- Lowered default `CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS` from `6.0` to `2.0`, always include EMA weights on non-intermediate round-end HF uploads (preserving XOR diff patches on mid-round syncs), and recorded `weightEmaStep` / `weightEmaMode` in `training_state.json` and `/health` so published EMA weights stay synchronized with `model_bf16.safetensors`.
+
 ## 3.40 - 2026-12-28
 
 ### Changed
