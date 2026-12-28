@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.37"
+SERVER_VERSION = "3.38"
 
 import numpy as np
 import torch
@@ -6303,6 +6303,9 @@ def _pub_pool_result(pool: dict, survivors) -> None:
         PUB.event("pool_passed", pool=pid, clients=n_cl, submitted=n_sub, survivors=len(survivors), workIds=work,
                   power_solo=bool(pool.get("power")), adaptive_solo=bool(pool.get("adaptive_solo")),
                   rescued=bool(pool.get("rescue")))
+        _msd = globals().get("_mark_status_dirty")
+        if callable(_msd):
+            _msd()
     except Exception: pass
 
 # Pre-mutation base_weights digest for the active round, carried forward from the
@@ -6525,8 +6528,8 @@ def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int,
     try:
         held = loss_ratchet_state.get("lastAcceptedLoss") if HARDEN["LOSS_CHECK_MODE"] != "off" else None
         row = PUB.end_round(rnd, global_step, bool(success), heldout=held)
-        PUB.event("round_end", round=rnd, step=global_step, pools=n_pools, applied=bool(success),
-                  rolled_back=bool(loss_rejected), loss=row.get("loss"), heldout=held)
+        PUB.event("round_end", round=rnd, step=global_step, pools=n_pools or row.get("pools", 0),
+                  applied=bool(success), rolled_back=bool(loss_rejected), loss=row.get("loss"), heldout=held)
         PUB.event("round_start", round=rnd + 1, step=global_step)
         _publish_round_record(rnd, success, loss_rejected, n_pools, held=held,
                               weight_digests=weight_digests)
