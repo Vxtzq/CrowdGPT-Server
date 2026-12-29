@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.42"
+SERVER_VERSION = "3.43"
 
 import numpy as np
 import torch
@@ -117,6 +117,7 @@ from crowdgpt_server.outer_step import nesterov_update as _outer_nesterov_update
     streaming_scales as _outer_scales, buffer_bytes as _outer_buffer_bytes
 from crowdgpt_server import pool_policy as POOL_POLICY
 from crowdgpt_server import adaptive_replication as ADAPTIVE_POLICY
+from crowdgpt_server import broker_verify as BROKER_VERIFY
 from crowdgpt_server import token_wsd
 from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_round_modules,
                         check_round_paradigms, gate_state, select_by_objective,
@@ -5346,6 +5347,14 @@ def _run_adaptive_solo_check(pool: dict) -> Optional[list]:
 
     if uid:
         orch_verified = _verified_orch_submissions(uid)
+    else:
+        orch_verified = 0
+    _bv_enq = globals().get("_maybe_enqueue_broker_verify")
+    if callable(_bv_enq):
+        _bv_job = _bv_enq(pool, ck, path, cfg.solo_weight, verdict["metrics"])
+        if _bv_job is not None:
+            return None
+    if uid:
         with users_lock:
             u = users_db["users"].get(uid)
             if u:
@@ -5357,6 +5366,256 @@ def _run_adaptive_solo_check(pool: dict) -> Optional[list]:
              f"norm={m.get('norm')}, ratio={m.get('normRatio')}, "
              f"pcos={m.get('profileCos')}, fcos={m.get('fleetCos')}, refs={m.get('refPools')})")
     return [(path, cfg.solo_weight)]
+
+
+BROKER_VERIFIER = BROKER_VERIFY.BrokerVerifyManager(
+    state_path=str(STATE_DIR / "broker_verify_state.json")
+)
+_broker_finalize_lock = threading.RLock()
+try:
+    _restored_bv = BROKER_VERIFIER.restore_state()
+    if _restored_bv:
+        log.info(f"🔎 Restored {_restored_bv} pending broker-verify job(s) from state")
+except Exception as _bv_err:
+    log.warning(f"⚠️ Broker-verify state restore failed: {_bv_err}")
+
+
+def _maybe_enqueue_broker_verify(pool: dict, client_key: str, delta_path: str,
+                                 weight: float, cpu_metrics: Optional[dict] = None):
+    """Queue a CPU-checked solo delta for fast volunteer broker-GPU verification."""
+    mgr = globals().get("BROKER_VERIFIER")
+    if mgr is None or not mgr.should_verify_pool(pool):
+        return None
+    if not mgr.can_enqueue():
+        mgr.record_skip("queue_full")
+        return None
+    try:
+        df = open_delta(delta_path, MODEL_SIZE)
+    except Exception:
+        mgr.record_skip("error")
+        return None
+    if getattr(df, "base_codec", "dense") != "sparse":
+        mgr.record_skip("codec")
+        return None
+    hf = pool.get("pinned_hf")
+    if not isinstance(hf, dict) or not hf.get("revision"):
+        _ws = pool.get("weight_step") if pool.get("weight_step") is not None else pool.get("base_step")
+        cand_hf = _build_hf_weights_metadata("bf16", target_step=_ws) if HF_ENABLED else None
+        if isinstance(cand_hf, dict) and cand_hf.get("revision") and (_ws is None or cand_hf.get("step") == _ws):
+            hf = cand_hf
+        else:
+            mgr.record_skip("unpinned")
+            return None
+    md = _delta_metadata(delta_path) or {}
+    target_steps = int(pool.get("target_steps") or CROSS_CHECK["TARGET_LOCAL_STEPS"] or 500)
+    train_steps = int(md.get("actualSteps") or target_steps)
+    target_bs = int(CROSS_CHECK.get("TARGET_BATCH_SIZE") or 0)
+    train_bs = int(md.get("actualBatchSize") or target_bs or 2)
+    slice_bs = target_bs if target_bs > 0 else train_bs
+    engram_dim = int(MODEL_CONFIG.get("engramDim", MODEL_CONFIG.get("dim", 512)))
+    engram_buckets = int(MODEL_CONFIG.get("engramBuckets", 0))
+    trainer_uid = _user_id_from_key(client_key)
+    trainer_ip = _client_ip_for(client_key)
+    try:
+        job = mgr.enqueue(
+            pool=pool,
+            trainer_key=client_key,
+            trainer_user=trainer_uid,
+            trainer_ip=trainer_ip,
+            delta_path=delta_path,
+            delta_weight=weight,
+            weights_meta=hf,
+            model_version=globals().get("MODEL_VERSION", "v1.7"),
+            model_size=MODEL_SIZE,
+            engram_params=ENG_PARAMS,
+            engram_dim=engram_dim,
+            engram_buckets=engram_buckets,
+            model_config=MODEL_CONFIG,
+            round_num=int(pool.get("round", round_state["current_round"])),
+            global_step=int(pool.get("weight_step") if pool.get("weight_step") is not None else global_step),
+            dataset_repo=DATASET_CONFIG["repoId"],
+            valid_chunks=list(dataset_info.get("validChunkIndices") or ()),
+            total_chunks=int(dataset_info.get("totalChunks", 1) or 1),
+            sub_chunk_size=int(DATASET_CONFIG["subChunkMB"]) * 1024 * 1024,
+            tokens_per_sample=int(DATASET_CONFIG["tokensPerSample"]),
+            token_bytes=int(DATASET_CONFIG["tokenBytes"]),
+            seq_len=int(MODEL_CONFIG.get("maxSeqLen", 4096)),
+            train_steps=train_steps,
+            train_batch_size=train_bs,
+            slice_steps=target_steps,
+            slice_batch_size=slice_bs,
+            cpu_stats_metrics=cpu_metrics,
+        )
+    except Exception as exc:
+        mgr.record_skip("error")
+        log.warning(f"⚠️ Broker-verify enqueue skipped for pool {pool.get('pool_id')}: {exc}")
+        return None
+    if job is None:
+        return None
+    pool["broker_verify_pending"] = True
+    pool["broker_verify_job_id"] = job.job_id
+    log.info(f"🔎 Pool {pool.get('pool_id')}: queued delta for broker-GPU verification "
+             f"(job={job.job_id}, evalChunk={job.eval_spec['chunkIdx']}, "
+             f"windows={job.eval_spec['windowCount']}, rev={job.revision[:10]})")
+    PUB.event("broker_verify_queued", pool=pool.get("pool_id"), job=job.job_id,
+              user=PUB.who(client_key), evalChunk=job.eval_spec["chunkIdx"],
+              windows=job.eval_spec["windowCount"])
+    return job
+
+
+def _credit_broker_verification(broker_user: Optional[str]) -> None:
+    if not broker_user:
+        return
+    try:
+        with users_lock:
+            u = users_db["users"].get(broker_user)
+            if u:
+                st = u.setdefault("stats", {})
+                st["brokerVerifications"] = int(st.get("brokerVerifications", 0) or 0) + 1
+                save_users_db()
+    except Exception as exc:
+        log.warning(f"⚠️ Broker verification credit failed for {broker_user}: {exc}")
+
+
+def _finalize_broker_verify_job(job, outcome: str, vote=None) -> None:
+    """Apply or discard a broker-verified solo delta synchronously under `_broker_finalize_lock`."""
+    _fl = globals().get("_broker_finalize_lock")
+    if _fl is not None:
+        _fl.acquire()
+    try:
+        _finalize_broker_verify_job_locked(job, outcome, vote=vote)
+    finally:
+        if _fl is not None:
+            _fl.release()
+
+
+def _finalize_broker_verify_job_locked(job, outcome: str, vote=None) -> None:
+    pool_snap = dict(job.pool_snapshot)
+    pool_id = job.pool_id
+    ck = job.trainer_key
+    uid = job.trainer_user
+    if outcome in ("accepted", "fallback_accept"):
+        if uid:
+            orch_verified = _verified_orch_submissions(uid)
+            with users_lock:
+                u = users_db["users"].get(uid)
+                if u:
+                    ADAPTIVE_POLICY.record_solo_pass(u["stats"], verified_submissions=orch_verified)
+                    u["stats"]["contributions"] = u["stats"].get("contributions", 0) + 1
+                    save_users_db()
+        survivors = [(job.delta_path, job.delta_weight)]
+        ev = {
+            "pool": pool_id,
+            "job": job.job_id,
+            "user": PUB.who(ck),
+            "fallback": (outcome == "fallback_accept"),
+            "votes": len(job.votes),
+        }
+        if vote is not None:
+            ev.update({
+                "meanDelta": round(vote.mean_delta, 6),
+                "margin": round(vote.margin, 6),
+                "evalSeconds": round(vote.eval_seconds, 2),
+                "backend": vote.backend,
+                "precision": vote.precision,
+            })
+            if vote.train_delta is not None:
+                ev["trainDelta"] = round(vote.train_delta, 6)
+            log.info(f"✅ Broker-verify PASSED {job.job_id} (pool {pool_id}, {ck}): "
+                     f"dLoss={vote.mean_delta:+.5f} <= margin={vote.margin:.5f}"
+                     + (f", dTrain={vote.train_delta:+.5f}" if vote.train_delta is not None else "")
+                     + f" ({vote.eval_seconds:.1f}s on {vote.backend}/{vote.precision})")
+        else:
+            log.info(f"⏱️ Broker-verify timeout fallback ACCEPT {job.job_id} (pool {pool_id}, {ck})")
+        PUB.event("broker_verify_passed", **ev)
+        _pub_pool_result(pool_snap, survivors)
+        stats = _pool_delta_stats(survivors)
+        online = (CROWDGPT_AGG_MODE == "online")
+        _sig = pool_snap.get("hardware_sig")
+        _target_bs = int(CROSS_CHECK.get("TARGET_BATCH_SIZE") or 0)
+        if _target_bs > 0:
+            _pool_bs = _target_bs
+        elif isinstance(_sig, (tuple, list)) and len(_sig) > 1 and _sig[1]:
+            _pool_bs = int(_sig[1])
+        else:
+            _pool_bs = 0
+        _pool_weight_step = (pool_snap.get("weight_step")
+                             if pool_snap.get("weight_step") is not None
+                             else pool_snap.get("base_step"))
+        out_entry = {
+            "pool_id": pool_id,
+            "chunk_idx": pool_snap.get("chunk_idx"),
+            "deltas": survivors,
+            "target_steps": pool_snap.get("target_steps"),
+            "target_bs": _pool_bs,
+            "weight_step": _pool_weight_step,
+            "base_step": _pool_weight_step,
+            "activated_at": pool_snap.get("activated_at"),
+            **stats,
+        }
+        with pool_lock:
+            if online:
+                _protect_agg_deltas([out_entry])
+                _persist_agg_queued(out_entry)
+                _online_agg_queue.append(out_entry)
+            else:
+                if round_state.get("is_aggregating"):
+                    log.info(f"⏳ Broker-verify {job.job_id}: deferring round-mode pool during aggregation")
+                ready_pools.append(out_entry)
+        if online:
+            _drain_online_agg_queue()
+        return
+
+    # Rejected (confirmed held-out regression) or strict timeout reject.
+    reason = "broker_verify:held_out_regression" if outcome == "rejected" else "broker_verify:timeout"
+    pool_snap["discard_reason"] = reason
+    try:
+        if job.delta_path and os.path.exists(job.delta_path):
+            os.remove(job.delta_path)
+    except Exception:
+        pass
+    if outcome == "rejected" and uid:
+        with users_lock:
+            u = users_db["users"].get(uid)
+            if u:
+                ADAPTIVE_POLICY.record_violation(u["stats"], reason)
+                save_users_db()
+    ev = {
+        "pool": pool_id,
+        "job": job.job_id,
+        "user": PUB.who(ck),
+        "reason": reason,
+        "votes": len(job.votes),
+    }
+    if vote is not None:
+        ev.update({"meanDelta": round(vote.mean_delta, 6), "margin": round(vote.margin, 6)})
+        log.warning(f"🚫 Broker-verify REJECTED {job.job_id} (pool {pool_id}, {ck}): "
+                    f"dLoss={vote.mean_delta:+.5f} > margin={vote.margin:.5f} ({len(job.votes)} votes)")
+    else:
+        log.warning(f"🚫 Broker-verify TIMEOUT REJECTED {job.job_id} (pool {pool_id}, {ck})")
+    PUB.event("broker_verify_rejected", **ev)
+    _pub_pool_result(pool_snap, None)
+
+
+def _spawn_broker_finalize(job, outcome: str, vote=None) -> None:
+    """Finalize synchronously under `_broker_finalize_lock` so round-end cannot race."""
+    _finalize_broker_verify_job(job, outcome, vote=vote)
+
+
+def _broker_verify_tick() -> None:
+    mgr = globals().get("BROKER_VERIFIER")
+    if mgr is None or not mgr.cfg.enabled:
+        return
+    for act in mgr.tick():
+        _spawn_broker_finalize(act["job"], act["action"])
+
+
+def _broker_verify_drain_round_end() -> None:
+    mgr = globals().get("BROKER_VERIFIER")
+    if mgr is None or not mgr.cfg.enabled:
+        return
+    for act in mgr.drain_round_end():
+        _finalize_broker_verify_job(act["job"], act["action"])
 
 _merge_lock = threading.Lock()      # one merge at a time: the extra disk needed is bounded to ONE merged delta
 _MERGE_META_PAD = 512               # fixed-size header, rewritten in place at the end (no second copy of the file)
@@ -7013,6 +7272,12 @@ def _complete_pool_sync(pool: dict):
     try:
         _persist_pool_status(pool, "completing")
         survivors = _run_pool_cross_check(pool)
+        if pool.get("broker_verify_pending"):
+            with pool_lock:
+                pools.pop(pool_id, None)
+                _persist_pool_removed(pool_id)
+            pool["outcome"] = "broker_pending"
+            return
         _pub_pool_result(pool, survivors)
         # read the A3 metadata before taking the pool lock (it touches the delta headers on disk)
         stats = _pool_delta_stats(survivors) if survivors else {"tokens": 0, "optimizerSteps": None}
@@ -8513,6 +8778,9 @@ def _cleanup_tick():
             for _it in _e.get("deltas", []):
                 _live.add(str(_it[0]))
         _queued = set(_inflight_agg_deltas)      # can wait longer than 5 h behind a backlog
+    _bv_mgr = globals().get("BROKER_VERIFIER")
+    if _bv_mgr is not None:
+        _queued |= _bv_mgr.protected_paths()
     _tn = time.time()
     for f in DELTA_TEMP_DIR.glob("delta_*.bin"):
         try:
@@ -8526,6 +8794,10 @@ def _cleanup_tick():
     except Exception as e: log.error(f"orphan sweep error: {e}")
     try: _pool_cleanup_tick()
     except Exception as e: log.error(f"pool cleanup error: {e}")
+    try:
+        _bv_tick = globals().get("_broker_verify_tick")
+        if callable(_bv_tick): _bv_tick()
+    except Exception as e: log.error(f"broker verify tick error: {e}")
     if expired_tasks or stale_shards:
         log.info(f"🧹 GC: cleaned {len(expired_tasks)} tasks + {len(stale_shards)} shards")
     gc.collect(); _trim_heap()
@@ -8597,10 +8869,17 @@ def round_watchdog():
                         log.info(f"⏱️ Force-completing pool {p['pool_id']} ({len(p['deltas'])}/{len(p['clients'])} deltas)")
                         _complete_pool_sync(p)
                         _note_pool_end(p, p.get("outcome") or "failed", missing="roundEnded")
-                    with pool_lock:
-                        ready = list(ready_pools); ready_pools.clear()
-                        if ready:
-                            _protect_agg_deltas(ready)
+                    _bv_fl = globals().get("_broker_finalize_lock")
+                    if _bv_fl is not None: _bv_fl.acquire()
+                    try:
+                        _bv_drain = globals().get("_broker_verify_drain_round_end")
+                        if callable(_bv_drain): _bv_drain()
+                        with pool_lock:
+                            ready = list(ready_pools); ready_pools.clear()
+                            if ready:
+                                _protect_agg_deltas(ready)
+                    finally:
+                        if _bv_fl is not None: _bv_fl.release()
                     success = False; loss_rejected = False
                     if ready:
                         step_before = global_step
@@ -11482,7 +11761,8 @@ def get_round_status(request: Request):
         "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
         "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
-        "objectiveGate": objective_gate_state(), "anchor": anchor_state_now()}
+        "objectiveGate": objective_gate_state(), "anchor": anchor_state_now(),
+        **({"brokerVerify": globals()["BROKER_VERIFIER"].summary()} if "BROKER_VERIFIER" in globals() else {})}
 
 def _parse_client_batch_sizes(headers, model_version: str = "v1.6") -> Tuple[int, int]:
     """Return ``(bs, bs_declared)`` from client headers.
@@ -11687,6 +11967,49 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     # and weights so its partner is not stranded alone.
     _in_active_training = _reconcile_training_assignment(client_key, hw["deltanet_kernel"])
     _left = _round_time_left_s()
+    # Dispatch lightweight broker-GPU delta verification before matchmaking (and even
+    # during the late-round window where a full training task cannot start, since a
+    # forward-only verification finishes in seconds).
+    _bv_mgr = globals().get("BROKER_VERIFIER")
+    _bv_mod = globals().get("BROKER_VERIFY")
+    if (skip_weights and not _in_active_training and _left >= 60.0
+            and _bv_mgr is not None and _bv_mod is not None and _bv_mgr.cfg.enabled
+            and (request.headers.get("X-Client-Broker-Verify") or "").strip().lower() == _bv_mod.PROTOCOL):
+        _locked_check = globals().get("_client_locked_in_pool")
+        with pool_lock:
+            _is_locked = bool(_locked_check(client_key)) if callable(_locked_check) else False
+        if not _is_locked:
+            _buid = _user_id_from_key(client_key)
+            _bflags = 0
+            _bcontrib = 0
+            if _buid:
+                with users_lock:
+                    _bu = users_db["users"].get(_buid)
+                    if _bu:
+                        _bst = _bu.get("stats") or {}
+                        _bflags = int(_bst.get("byzantine_flags", 0) or 0)
+                        _bcontrib = int(_bst.get("contributions", 0) or 0)
+            _bv_task = _bv_mgr.lease_next(
+                broker_key=client_key,
+                broker_user=_buid,
+                broker_ip=client_ip,
+                backend=hw.get("backend") or "",
+                vram_gb=float(hw.get("vram_gb") or 0.0),
+                protocol_header=request.headers.get("X-Client-Broker-Verify") or "",
+                byzantine_flags=_bflags,
+                broker_contributions=_bcontrib,
+            )
+            if _bv_task is not None:
+                log.info(f"🔎 Dispatched broker-verify job {_bv_task['verifyJobId']} to {client_key} "
+                         f"(backend={hw.get('backend')}, vram={hw.get('vram_gb', 0.0):.1f}GB)")
+                return JSONResponse(
+                    _bv_task,
+                    headers={
+                        "X-Task-Type": "verify_delta",
+                        "X-Verify-Job-Id": _bv_task["verifyJobId"],
+                        "X-Round": str(round_state["current_round"]),
+                    },
+                )
     if not _in_active_training and _left < ROUND_END_MIN_TRAIN_S + ROUND_END_MARGIN_S:
         return Response(content=json.dumps({
             "status": "wait",
@@ -11774,6 +12097,116 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     _TASK_FLOW["streams"] += 1
     return StreamingResponse(_stream_task_weights(metadata, format, client_key, target_step=pool_base_step),
         media_type="application/octet-stream", headers=headers)
+
+
+@app.get("/fl/verify/delta/{job_id}")
+def verify_delta_download(job_id: str, request: Request):
+    """Stream an anonymized BVD1 sparse delta exclusively to its active broker lease holder."""
+    _reason = _banned_reason(request)
+    if _reason:
+        raise HTTPException(status_code=403, detail=_reason)
+    _gate = _version_gate(request)
+    if _gate is not None:
+        return _gate
+    client_key = get_client_key(request)
+    active_clients[client_key] = time.time()
+    job = BROKER_VERIFIER.authorize_delta_download(job_id, client_key)
+    if job is None:
+        raise HTTPException(status_code=403, detail="Active verification lease required")
+    if not job.delta_path or not os.path.exists(job.delta_path):
+        raise HTTPException(status_code=404, detail="Delta file no longer available")
+    stream = BROKER_VERIFY.iter_bvd1_chunks(
+        job.delta_path,
+        model_size=job.model_size,
+        engram_dim=int(job.delta_info.get("engramDim", 0)),
+        engram_buckets=int(job.delta_info.get("engramBuckets", 0)),
+    )
+    return StreamingResponse(
+        stream,
+        media_type="application/octet-stream",
+        headers={
+            "X-Verify-Job-Id": job.job_id,
+            "X-Delta-Sha256": job.delta_sha256,
+            "Content-Length": str(job.delta_info.get("totalBytes", 0)),
+        },
+    )
+
+
+@app.post("/fl/verify/submit")
+async def verify_delta_submit(request: Request):
+    """Receive per-window held-out (and optional train-shard) losses from a volunteer broker."""
+    _reason = _banned_reason(request)
+    if _reason:
+        raise HTTPException(status_code=403, detail=_reason)
+    _gate = _version_gate(request)
+    if _gate is not None:
+        return _gate
+    client_ip = get_client_ip(request)
+    client_key = get_client_key(request)
+    _capture_client_key(client_key, request)
+    active_clients[client_key] = time.time()
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object")
+    job_id = str(payload.get("verifyJobId") or "").strip()
+    if not job_id:
+        raise HTTPException(status_code=400, detail="Missing verifyJobId")
+    broker_uid = _user_id_from_key(client_key)
+    res = BROKER_VERIFIER.submit_result(
+        job_id=job_id,
+        broker_key=client_key,
+        broker_user=broker_uid,
+        broker_ip=client_ip,
+        payload=payload,
+    )
+    outcome = res["outcome"]
+    if outcome == "error":
+        raise HTTPException(status_code=int(res["httpStatus"]), detail=res["detail"])
+    if outcome == "canary_rejected":
+        log.warning(f"🚨 Broker canary mismatch from {client_key} on {job_id} "
+                    f"(maxDiff={res['canary']['maxDiff']}, mismatches={res['brokerMismatches']})")
+        PUB.event("broker_canary_mismatch", job=job_id, user=PUB.who(client_key),
+                  maxDiff=res["canary"]["maxDiff"], mismatches=res["brokerMismatches"])
+        return {"status": "rejected_canary", "verifyJobId": job_id, "outcome": outcome}
+    vote = res["vote"]
+    if outcome == "disputed":
+        log.info(f"⚖️ Broker-verify PENDING/DISPUTED {job_id} (votes={len(res['job'].votes)}, "
+                 f"dLoss={vote.mean_delta:+.5f}, margin={vote.margin:.5f}) — awaiting independent confirmation")
+        PUB.event("broker_verify_disputed", job=job_id, votes=len(res["job"].votes),
+                  meanDelta=round(vote.mean_delta, 6), margin=round(vote.margin, 6))
+        return {"status": "ok", "verifyJobId": job_id, "outcome": "disputed"}
+    for _c_uid in (res.get("creditedUsers") or ()):
+        _credit_broker_verification(_c_uid)
+    _finalize_broker_verify_job(res["job"], outcome, vote=vote)
+    return {
+        "status": "ok",
+        "verifyJobId": job_id,
+        "outcome": outcome,
+        "meanDelta": round(vote.mean_delta, 6),
+        "margin": round(vote.margin, 6),
+    }
+
+
+@app.post("/fl/verify/release")
+async def verify_delta_release(request: Request):
+    """Allow a broker to release an active verification lease cleanly on local error/stop."""
+    _reason = _banned_reason(request)
+    if _reason:
+        raise HTTPException(status_code=403, detail=_reason)
+    _gate = _version_gate(request)
+    if _gate is not None:
+        return _gate
+    client_key = get_client_key(request)
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    job_id = str((payload or {}).get("verifyJobId") or "").strip()
+    released = BROKER_VERIFIER.release_lease(job_id, client_key) if job_id else False
+    return {"status": "ok", "released": released, "verifyJobId": job_id}
 
 @app.put("/fl/object/{key:path}")
 async def object_put(request: Request, key: str, exp: int, sha256: str, sig: str):
@@ -13804,6 +14237,7 @@ def get_stats(request: Request):
             "banThreshold": CROSS_CHECK["BAN_THRESHOLD"]},
         "matchmaking": mm, "byzantineFlagCounts": _snapshot_byzantine_flag_counts(),
         "poolLag": _pool_lag_summary(),
+        **({"brokerVerify": globals()["BROKER_VERIFIER"].summary()} if "BROKER_VERIFIER" in globals() else {}),
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
             "uploadIntervalHours": HF_UPLOAD_INTERVAL_HOURS,
             "revision": current_hf_revision, "revisionStep": hf_revision_global_step,

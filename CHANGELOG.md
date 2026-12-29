@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.43 - 2026-12-29
+
+### New
+- Added opt-in Volunteer Broker-GPU sparse-delta verification (`src/crowdgpt_server/broker_verify.py`, `CROWDGPT_BROKER_VERIFY=1`, default off) implementing protocol `broker-verify-v1` across `/fl/task`, `GET /fl/verify/delta/{job_id}`, `POST /fl/verify/submit`, and `POST /fl/verify/release`. Eligible solo deltas that pass CPU statistical checks (`adaptive_replication.evaluate_solo_stats`) are queued without holding back the trainer and verified in seconds via forward-only `solo_check.judge_paired` evaluation on an independent online volunteer GPU using anonymized `BVD1` delta streams (trainer metadata stripped). Includes HMAC-salted per-revision held-out window selection (enabling broker base-loss caching), per-revision canary base-loss consensus against faking brokers, independent 2-broker dispute confirmation (with 3rd-broker tie-breaker) before discarding or penalising a trainer, optional post-upload train-shard probe windows (`ΔL_train` telemetry), graceful timeout fallback (`CROWDGPT_BROKER_VERIFY_FALLBACK=adaptive_stats`), and live summary metrics in `/fl/round_status` and `/api/stats`.
+
 ## 3.42 - 2026-12-28
 
 ### Fixed
