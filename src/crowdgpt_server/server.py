@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.42"
+SERVER_VERSION = "3.43"
 
 import numpy as np
 import torch
@@ -99,7 +99,7 @@ def read_exact(file_obj, num_bytes):
         data.extend(chunk)
     return bytes(data)
 
-from crowdgpt_server import checkpoint_diff, spk3
+from crowdgpt_server import checkpoint_diff, hf_maintenance, spk3
 from crowdgpt_server.krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
                           read_engram_tail, open_delta, streaming_pairwise_sq_l2,
                           _parse_sparse as _parse_sparse_block)
@@ -349,6 +349,7 @@ ADMIN_SECRET = ADMIN_SECRET or os.getenv("CROWDGPT_ADMIN_SECRET", "")
 os.environ.setdefault("CROWDGPT_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
 HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
 _HF_DIFF = checkpoint_diff.Publisher.from_env(MODEL_VERSION, HF_ENABLED)
+_HF_MAINT = hf_maintenance.MaintenanceManager.from_env(DATA_DIR / "hf_maintenance.json", enabled=HF_ENABLED)
 
 # ============ AGGREGATION MODE ============
 # "round"  : one update per round, the N deltas of the round are token-averaged into it
@@ -7737,6 +7738,8 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                     step_snap = int(global_step)
                     round_snap = int(round_state["current_round"])
                     wsd_snap = _wsd_metadata()
+                    _wsd_toks = int((wsd_snap.get("wsdProgress") or {}).get("tokens") or 0)
+                    tokens_snap = _wsd_toks if _wsd_toks > 0 else int(global_stats.get("totalTokens", 0))
                     _cur_ema_mode = weight_ema_mode()
                     _flush_ok = True
                     if _ema_due and EMA_WEIGHTS_FILE.exists() and _EMA.get("mode") == _cur_ema_mode:
@@ -7818,9 +7821,11 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                 if _audit_jsonl.exists(): shutil.copy2(_audit_jsonl, temp_dir / "rounds.jsonl")
                 _nutrition = DATA_DIR / "nutrition.json"
                 if _nutrition.exists(): shutil.copy2(_nutrition, temp_dir / "nutrition.json")
-                # Patch generation never holds _apply_lock. A retry or an archive always ships full weights.
+                # Patch generation never holds _apply_lock. A retry, archive, or scheduled squash ships clean full weights.
+                _maint = globals().get("_HF_MAINT")
+                _want_squash = (not intermediate) and _maint is not None and _maint.squash_due(intermediate=False)
                 diff = _HF_DIFF.prepare(temp_dir, step_snap, intermediate and not (_save_fp32 or _want_ema),
-                                        retry=attempt > 1)
+                                        retry=(attempt > 1 or _want_squash))
                 message = f"Update step {step_snap} round {round_snap}"
                 if diff and diff["patchOnly"]:
                     message = f"Checkpoint diff step {step_snap} from {diff['baseStep']}"
@@ -7828,6 +7833,28 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                 rev = _extract_commit_sha(commit)
                 if not diff and not rev and _HF_DIFF.mode == "off":
                     rev = _latest_hf_revision()
+                if rev and not intermediate and _maint is not None:
+                    rev, _squashed, _maint_info = _maint.run_after_full_upload(
+                        api, HF_REPO_ID, rev,
+                        step=step_snap, round_num=round_snap, total_tokens=tokens_snap,
+                        intermediate=False, status_lock=status_upload_lock,
+                        latest_rev_fn=_latest_hf_revision,
+                    )
+                    if _squashed:
+                        with hf_info_lock:
+                            _HF_REVISIONS.clear()
+                        _HF_DIFF.anchor = None
+                        _HF_DIFF.since_full = 0
+                        diff = None
+                    if _maint_info.get("milestoneCreated") or _squashed:
+                        PUB.event(
+                            "hf_maintenance",
+                            step=step_snap,
+                            tokens=tokens_snap,
+                            milestone=_maint_info.get("milestoneBranch") if _maint_info.get("milestoneCreated") else None,
+                            squashed=bool(_squashed),
+                            commitsBefore=_maint_info.get("commitsBefore"),
+                        )
                 if rev and _set_hf_revision(rev, step_snap, diff):
                     _HF_DIFF.remember(temp_dir, rev, step_snap, hf_files_info, diff)
                     last_hf_upload_time = time.time()
@@ -13807,7 +13834,8 @@ def get_stats(request: Request):
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
             "uploadIntervalHours": HF_UPLOAD_INTERVAL_HOURS,
             "revision": current_hf_revision, "revisionStep": hf_revision_global_step,
-            "directDownloads": bool(_build_hf_weights_metadata("bf16"))} if HF_ENABLED else {}}
+            "directDownloads": bool(_build_hf_weights_metadata("bf16")),
+            "maintenance": _HF_MAINT.status() if globals().get("_HF_MAINT") is not None else None} if HF_ENABLED else {}}
 
 @app.get("/api/admin/disk")
 async def admin_disk(request: Request = None, secret: str = ""):

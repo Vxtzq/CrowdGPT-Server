@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.43 - 2026-12-29
+
+### New
+- Added automatic Hugging Face milestone preservation and history squashing (`src/crowdgpt_server/hf_maintenance.py`, persisted in `data/hf_maintenance.json`) so long-running training repositories (e.g. `CrowdGPT/Crowd-v1.7`) never exhaust Hub LFS storage quotas again. After a successful round-end full upload (`intermediate=False`), the server archives every `CROWDGPT_HF_MILESTONE_TOKENS` crossing (default `5,000,000,000` = 5B tokens, `0` to disable) onto a verified single-commit orphan branch (`milestone-5b`, `milestone-10b`, ...) without mislabeling mid-interval restarts, and periodically squashes `main` back to a single commit every `CROWDGPT_HF_AUTO_SQUASH_HOURS` (default `24.0`, `0` to disable) once at least `CROWDGPT_HF_SQUASH_MIN_COMMITS` (default `8`) commits accumulate. Squashing runs strictly under `hf_upload_lock` + `status_upload_lock` before advertising the new commit SHA, forcing a clean full upload (`checkpoint_diff.json = "{}"`), resetting `_HF_REVISIONS` and `_HF_DIFF.anchor`, and catching any transient Hub error so checkpoint publishing is never disrupted.
+
 ## 3.42 - 2026-12-28
 
 ### Fixed
