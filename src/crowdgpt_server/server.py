@@ -338,6 +338,24 @@ HF_REPO_ID = os.getenv("CROWDGPT_HF_REPO_ID") or (
 DATASET_REPO_ID = os.getenv("CROWDGPT_DATASET_REPO_ID") or (
     "CrowdGPT/CrowdGPT-v2-600B" if MODEL_VERSION == "v1.7" else "Vxtzq/CrowdGPT"
 )
+
+def _parse_aux_pool_prob(raw: str) -> float:
+    s = (raw or "").strip()
+    if not s:
+        return 0.0
+    try:
+        v = float(s)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(v) or v <= 0.0:
+        return 0.0
+    return min(1.0, v)
+
+# Optional auxiliary binary dataset pool mixing (disabled by default when unset or prob=0).
+# Every peer in a pool assigned an auxiliary chunk receives the same repoId/chunkIdx/epoch
+# via datasetConfig so cross-check cohorts stay 100% deterministic with zero client changes.
+AUX_DATASET_REPO_ID = (os.getenv("CROWDGPT_AUX_DATASET_REPO_ID") or "").strip()
+AUX_POOL_PROB = _parse_aux_pool_prob(os.getenv("CROWDGPT_AUX_POOL_PROB", "0"))
 HF_UPLOAD_INTERVAL_HOURS = 2
 HF_ENABLED = HF_AVAILABLE and bool(HF_TOKEN)
 # The literal is the source of truth: an unset CROWDGPT_ADMIN_SECRET used to resolve this to
@@ -642,6 +660,10 @@ DATASET_CONFIG = {
 }
 # Periodic HF dataset refresh interval for growing datasets (default 30 min; 0 disables)
 DATASET_REFRESH_INTERVAL_S = int(os.getenv("CROWDGPT_DATASET_REFRESH_S", "1800") or "1800")
+AUX_DATASET_CONFIG = {
+    "repoId": AUX_DATASET_REPO_ID,
+    "poolProb": AUX_POOL_PROB,
+}
 
 
 def _v17_effective_layers(cfg: dict) -> int:
@@ -1809,6 +1831,13 @@ data_position = {"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
 current_data_shard = {"chunkIdx": 0, "assignedClients": [], "shardId": None,
     "createdAt": None, "round": None, "consumed": False}
 dataset_stats = {"totalShardsProcessed": 0, "epochsCompleted": 0, "samplesProcessed": 0, "lastUpdate": None}
+aux_dataset_info = {
+    "repoId": AUX_DATASET_CONFIG["repoId"], "totalChunks": 0, "validChunkIndices": [],
+    "initialized": False, "lastChecked": None,
+}
+aux_data_position = {"currentChunkIdx": 0, "epoch": 0,
+    "permutation": [], "permutationPos": 0, "consumed_through_pos": -1}
+aux_dataset_stats = {"totalShardsProcessed": 0, "epochsCompleted": 0, "lastUpdate": None}
 
 round_state = {"current_round": 1, "round_start_time": time.time(), "round_duration_hours": 4.0,
     "participating_clients": {}, "aggregations_this_round": 0,
@@ -1875,9 +1904,13 @@ def _persist_pool_activated(pool: dict):
     try:
         pool["network_tags"] = [_pool_network_tag(pool["pool_id"], _client_ip_for(c))
                                 for c in pool.get("clients", [])]
+        _recovery = {"version": 1, "network_tags": pool["network_tags"]}
+        for _dk in ("complete_s", "dataset_repo_id", "dataset_total_chunks", "dataset_epoch"):
+            if pool.get(_dk) is not None:
+                _recovery[_dk] = pool[_dk]
         ORCH.scheduling.activate_pool(
             pool["pool_id"], chunk_idx=pool.get("chunk_idx"), task_id=pool.get("task_id"),
-            recovery={"version": 1, **{k: pool[k] for k in ("network_tags", "complete_s") if k in pool}},
+            recovery=_recovery,
             target_seed=pool.get("target_seed"), target_autocast=pool.get("target_autocast"),
             target_optimizer=pool.get("target_optimizer"), target_steps=pool.get("target_steps"),
             target_lr=pool.get("target_lr"),
@@ -1902,7 +1935,8 @@ def _persist_rescue(pool: dict) -> bool:
     """Save both membership and the single-use seat under pool_lock."""
     if ORCH is None: return True
     if pool.get("restored") and not pool.get("recovery_known"): return False
-    state = {k: pool[k] for k in ("rescue", "left", "left_why", "network_tags", "complete_s") if k in pool}
+    state = {k: pool[k] for k in ("rescue", "left", "left_why", "network_tags", "complete_s",
+                                  "dataset_repo_id", "dataset_total_chunks", "dataset_epoch") if k in pool}
     try:
         ORCH.scheduling.save_recovery(pool["pool_id"], pool["clients"], {"version": 1, **state})
         return True
@@ -2191,7 +2225,8 @@ def _restore_orchestrator_state() -> bool:
                 recovery = pv.recovery or {}
                 if recovery.get("version") == 1:
                     p["recovery_known"] = True
-                    for k in ("left", "left_why", "network_tags", "rescue", "complete_s"):
+                    for k in ("left", "left_why", "network_tags", "rescue", "complete_s",
+                              "dataset_repo_id", "dataset_total_chunks", "dataset_epoch"):
                         if k in recovery: p[k] = recovery[k]
                     if pv.pinned_hf and pv.pinned_hf.get("step") == pv.weight_step:
                         p["pinned_hf"] = pv.pinned_hf
@@ -2216,6 +2251,8 @@ def _restore_orchestrator_state() -> bool:
                         "targetWarmupSteps": _restored_warmup,
                         **({"targetDeltaNetKernel": pv.target_deltanet_kernel}
                            if getattr(pv, "target_deltanet_kernel", None) is not None else {}),
+                        **({"datasetRepoId": p["dataset_repo_id"]}
+                           if p.get("dataset_repo_id") else {}),
                         "baseStep": pv.base_step,
                     }
         with shard_lock:
@@ -4001,12 +4038,19 @@ def _flag_byzantine_from_delta(path: str, reason: str):
 # ============ DATASET STATE ============
 def save_dataset_state():
     try:
-        _write_json_atomic(DATASET_CACHE_FILE, {"datasetInfo": dataset_info, "dataPosition": data_position,
-                                                "datasetStats": dataset_stats})
+        payload = {"datasetInfo": dataset_info, "dataPosition": data_position,
+                   "datasetStats": dataset_stats}
+        _aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
+        if (_aux_cfg.get("repoId") or "").strip():
+            payload["auxDatasetInfo"] = aux_dataset_info
+            payload["auxDataPosition"] = aux_data_position
+            payload["auxDatasetStats"] = aux_dataset_stats
+        _write_json_atomic(DATASET_CACHE_FILE, payload)
     except Exception as e: log.error(f"❌ save_dataset_state: {e}")
 
 def load_dataset_state():
     global dataset_info, data_position, dataset_stats
+    global aux_dataset_info, aux_data_position, aux_dataset_stats
     try:
         if DATASET_CACHE_FILE.exists():
             with open(DATASET_CACHE_FILE, 'r', encoding='utf-8') as f: state = json.load(f)
@@ -4014,23 +4058,33 @@ def load_dataset_state():
             data_position.update(state.get("dataPosition", {}))
             dataset_stats.update(state.get("datasetStats", {}))
             log.info(f"📂 dataset state: epoch={data_position.get('epoch')} pos={data_position.get('permutationPos')} chunk={data_position.get('currentChunkIdx')}")
+            _aux_repo = ((globals().get("AUX_DATASET_CONFIG") or {}).get("repoId") or "").strip()
+            _saved_aux = state.get("auxDatasetInfo") or {}
+            if _aux_repo and _saved_aux.get("repoId") == _aux_repo:
+                aux_dataset_info.update(_saved_aux)
+                aux_data_position.update(state.get("auxDataPosition", {}))
+                aux_dataset_stats.update(state.get("auxDatasetStats", {}))
+                log.info(f"📂 aux dataset state ({_aux_repo}): epoch={aux_data_position.get('epoch')} "
+                         f"pos={aux_data_position.get('permutationPos')} chunk={aux_data_position.get('currentChunkIdx')}")
     except Exception as e: log.error(f"❌ load_dataset_state: {e}")
 
 # ============ HF CHUNK DISCOVERY ============
-def _discover_hf_chunk_indices() -> Optional[List[int]]:
+def _discover_hf_chunk_indices(repo_id: Optional[str] = None) -> Optional[List[int]]:
     if not globals().get("HF_AVAILABLE", False): return None
+    target_repo = (repo_id or DATASET_REPO_ID).strip()
+    if not target_repo: return None
     try:
         api = HfApi(token=globals().get("HF_TOKEN") or None)
-        files = api.list_repo_files(DATASET_REPO_ID, repo_type="dataset")
+        files = api.list_repo_files(target_repo, repo_type="dataset")
         indices = set()
         for f in files:
             m = re.search(r'(?:^|/)chunk_(\d+)\.bin$', f)
             if m: indices.add(int(m.group(1)))
         if indices: return sorted(indices)
-        log.warning(f"⚠️ No chunk_*.bin files in HF dataset {DATASET_REPO_ID}")
+        log.warning(f"⚠️ No chunk_*.bin files in HF dataset {target_repo}")
         return None
     except Exception as e:
-        log.warning(f"⚠️ Could not query HF dataset: {e}"); return None
+        log.warning(f"⚠️ Could not query HF dataset {target_repo}: {e}"); return None
 
 def _discover_local_chunk_indices() -> Optional[List[int]]:
     chunks_dir = globals().get("STATE_DIR", BASE_DIR) / "chunks"
@@ -4104,16 +4158,95 @@ def _reconcile_chunk_indices(hf_indices=None, local_indices=None, *, pre_fetched
     dataset_info["lastChecked"] = datetime.now(timezone.utc).isoformat()
     save_dataset_state()
 
-def initialize_dataset(): _reconcile_chunk_indices()
+def _reconcile_aux_chunk_indices(hf_indices=None, *, pre_fetched: bool = False):
+    """Discover and reconcile valid chunk indices for the optional auxiliary dataset.
+
+    Never fabricates chunk indices and never blocks primary dataset training when
+    the auxiliary repository is unreachable or empty.
+    """
+    aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
+    repo_id = (aux_cfg.get("repoId") or "").strip()
+    if not repo_id:
+        aux_dataset_info["repoId"] = ""
+        aux_dataset_info["validChunkIndices"] = []
+        aux_dataset_info["totalChunks"] = 0
+        aux_dataset_info["initialized"] = False
+        return
+    if not pre_fetched:
+        hf_indices = _discover_hf_chunk_indices(repo_id)
+    prev_repo = (aux_dataset_info.get("repoId") or "").strip()
+    same_repo = (prev_repo == repo_id)
+    old_total = int(aux_dataset_info.get("totalChunks", 0) or 0) if same_repo else 0
+    old_indices = list(aux_dataset_info.get("validChunkIndices") or []) if same_repo else []
+    aux_dataset_info["repoId"] = repo_id
+    if hf_indices is not None:
+        source, indices = "HF", sorted(set(int(i) for i in hf_indices))
+    elif old_indices:
+        source, indices = "cached", sorted(set(int(i) for i in old_indices))
+        log.warning(f"⚠️ Live aux chunk discovery unavailable for {repo_id}; "
+                    f"preserving {len(indices)} cached chunk indices")
+    else:
+        source, indices = "unavailable", []
+        log.warning(f"⚠️ Aux dataset {repo_id} chunk discovery unavailable; "
+                    f"falling back to primary dataset until HF discovery succeeds")
+    aux_dataset_info["validChunkIndices"] = indices
+    aux_dataset_info["totalChunks"] = len(indices)
+    if not indices:
+        aux_dataset_info["initialized"] = False
+        aux_dataset_info["lastChecked"] = datetime.now(timezone.utc).isoformat()
+        save_dataset_state()
+        return
+    changed = (not same_repo) or old_total != len(indices) or (bool(old_indices) and old_indices != indices)
+    if changed:
+        old_perm = list(aux_data_position.get("permutation") or []) if same_repo else []
+        pos = int(aux_data_position.get("permutationPos", 0) or 0) if same_repo else 0
+        new_set = set(indices)
+        if old_perm and 0 <= pos < len(old_perm) and all(c in new_set for c in old_perm):
+            old_set = set(old_perm)
+            added = [c for c in indices if c not in old_set]
+            if added:
+                prefix = old_perm[:pos + 1]
+                tail = old_perm[pos + 1:] + added
+                if FL_CONFIG.get("SHUFFLE_CHUNKS", True):
+                    random.shuffle(tail)
+                aux_data_position["permutation"] = prefix + tail
+                aux_data_position["currentChunkIdx"] = aux_data_position["permutation"][pos]
+                log.info(f"📈 Aux dataset {repo_id} reconciled ({source}): {old_total} → {len(indices)} "
+                         f"(+{len(added)} new chunks spliced; preserved pos={pos})")
+        else:
+            log.info(f"📦 Aux dataset {repo_id} reconciled ({source}): {old_total} → {len(indices)} chunks")
+            aux_data_position["permutation"] = []
+            aux_data_position["permutationPos"] = 0
+            aux_data_position["consumed_through_pos"] = -1
+            aux_data_position["currentChunkIdx"] = indices[0]
+            if not same_repo:
+                aux_data_position["epoch"] = 0
+    else:
+        log.info(f"✅ Aux dataset {repo_id} chunks verified ({source}): count={len(indices)}")
+    aux_dataset_info["initialized"] = True
+    aux_dataset_info["lastChecked"] = datetime.now(timezone.utc).isoformat()
+    save_dataset_state()
+
+def initialize_dataset():
+    _reconcile_chunk_indices()
+    if ((globals().get("AUX_DATASET_CONFIG") or {}).get("repoId") or "").strip():
+        _reconcile_aux_chunk_indices()
 
 def _ensure_dataset_initialized() -> bool:
     """Initialize dataset chunk indices without holding ``shard_lock`` during
     HF network or disk discovery."""
+    _aux_repo = ((globals().get("AUX_DATASET_CONFIG") or {}).get("repoId") or "").strip()
+    _aux_info = globals().get("aux_dataset_info")
     with shard_lock:
-        if dataset_info["initialized"]:
+        primary_ready = bool(dataset_info["initialized"])
+        aux_needed = bool(_aux_repo and isinstance(_aux_info, dict) and not _aux_info.get("initialized"))
+        if primary_ready and not aux_needed:
             return True
-    hf_indices = _discover_hf_chunk_indices()
-    local_indices = _discover_local_chunk_indices()
+    hf_indices = local_indices = None
+    if not primary_ready:
+        hf_indices = _discover_hf_chunk_indices()
+        local_indices = _discover_local_chunk_indices()
+    aux_hf_indices = _discover_hf_chunk_indices(_aux_repo) if aux_needed else None
     with shard_lock:
         if not dataset_info["initialized"]:
             _reconcile_chunk_indices(
@@ -4121,6 +4254,8 @@ def _ensure_dataset_initialized() -> bool:
                 local_indices=local_indices,
                 pre_fetched=True,
             )
+        if aux_needed and not _aux_info.get("initialized"):
+            _reconcile_aux_chunk_indices(hf_indices=aux_hf_indices, pre_fetched=True)
         return bool(dataset_info["initialized"])
 
 def dataset_refresh_loop():
@@ -4145,6 +4280,14 @@ def dataset_refresh_loop():
                 _reconcile_chunk_indices(hf_indices=hf_indices, local_indices=local_indices, pre_fetched=True)
         except Exception as e:
             log.warning(f"⚠️ Periodic dataset refresh failed: {e}")
+        _aux_repo = ((globals().get("AUX_DATASET_CONFIG") or {}).get("repoId") or "").strip()
+        if _aux_repo:
+            try:
+                aux_hf_indices = _discover_hf_chunk_indices(_aux_repo)
+                with shard_lock:
+                    _reconcile_aux_chunk_indices(hf_indices=aux_hf_indices, pre_fetched=True)
+            except Exception as e:
+                log.warning(f"⚠️ Periodic aux dataset refresh failed ({_aux_repo}): {e}")
 
 # ============ CHUNK SCHEDULER ============
 def _generate_epoch_permutation(n: int) -> List[int]:
@@ -4206,6 +4349,104 @@ def _crash_recovery():
     data_position["currentChunkIdx"] = data_position["permutation"][data_position["permutationPos"]]
     log.info(f"🔄 Crash recovery: pos {old_pos} → {data_position['permutationPos']}")
     save_dataset_state()
+
+def _ensure_aux_permutation() -> bool:
+    valid = aux_dataset_info.get("validChunkIndices") or []
+    expected_len = len(valid)
+    if expected_len <= 0: return False
+    perm = aux_data_position.get("permutation") or []
+    needs_regen = len(perm) != expected_len
+    if not needs_regen:
+        valid_set = set(valid)
+        needs_regen = any(idx not in valid_set for idx in perm)
+    if not needs_regen: return False
+    new_perm = list(valid)
+    if FL_CONFIG.get("SHUFFLE_CHUNKS", True): random.shuffle(new_perm)
+    aux_data_position["permutation"] = new_perm
+    aux_data_position["permutationPos"] = 0
+    aux_data_position["consumed_through_pos"] = -1
+    aux_data_position["currentChunkIdx"] = new_perm[0]
+    log.info(f"🎲 New aux epoch permutation ({expected_len} chunks) → first chunk {aux_data_position['currentChunkIdx']}")
+    return True
+
+def _advance_aux_chunk_pointer():
+    if _ensure_aux_permutation():
+        aux_dataset_stats["totalShardsProcessed"] += 1
+        aux_dataset_stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
+        return
+    total = len(aux_data_position.get("permutation", []))
+    if total <= 0: return
+    aux_data_position["permutationPos"] += 1
+    if aux_data_position["permutationPos"] >= total:
+        aux_data_position["epoch"] += 1
+        aux_dataset_stats["epochsCompleted"] += 1
+        new_perm = list(aux_dataset_info.get("validChunkIndices") or range(total))
+        if FL_CONFIG.get("SHUFFLE_CHUNKS", True): random.shuffle(new_perm)
+        aux_data_position["permutation"] = new_perm
+        aux_data_position["permutationPos"] = 0
+        aux_data_position["consumed_through_pos"] = -1
+        log.info(f"🔄 Aux dataset epoch {aux_data_position['epoch']} started")
+    aux_data_position["currentChunkIdx"] = aux_data_position["permutation"][aux_data_position["permutationPos"]]
+    aux_dataset_stats["totalShardsProcessed"] += 1
+    aux_dataset_stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
+
+def _select_pool_dataset_assignment() -> Tuple[str, int, int, int, bool]:
+    """Choose primary vs. auxiliary dataset chunk for a newly activated pool.
+
+    Caller must hold ``shard_lock``. Advances ONLY the chosen dataset's pointer
+    so auxiliary pools never disturb primary ``data_position`` progress, and
+    gracefully falls back to primary when the auxiliary dataset is disabled,
+    uninitialized, or empty.
+    """
+    aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
+    aux_repo = (aux_cfg.get("repoId") or "").strip()
+    aux_prob = float(aux_cfg.get("poolProb") or 0.0)
+    aux_info = globals().get("aux_dataset_info") or {}
+    aux_ready = bool(
+        aux_repo
+        and aux_prob > 0.0
+        and aux_info.get("initialized")
+        and aux_info.get("validChunkIndices")
+    )
+    if aux_ready and random.random() < aux_prob:
+        _ensure_aux_permutation()
+        chunk_idx = aux_data_position["currentChunkIdx"]
+        epoch = aux_data_position["epoch"]
+        total_chunks = aux_info["totalChunks"]
+        _advance_aux_chunk_pointer()
+        return aux_repo, chunk_idx, total_chunks, epoch, True
+    _ensure_permutation()
+    chunk_idx = data_position["currentChunkIdx"]
+    epoch = data_position["epoch"]
+    total_chunks = dataset_info.get("totalChunks", 0)
+    _advance_chunk_pointer()
+    return (globals().get("DATASET_CONFIG") or {}).get("repoId", ""), chunk_idx, total_chunks, epoch, False
+
+def _aux_dataset_status() -> dict:
+    """Optional telemetry block included in /api/stats, status.json, and /api/admin/dataset
+    only when CROWDGPT_AUX_DATASET_REPO_ID is configured."""
+    aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
+    repo_id = (aux_cfg.get("repoId") or "").strip()
+    if not repo_id:
+        return {}
+    pool_prob = float(aux_cfg.get("poolProb") or 0.0)
+    info = globals().get("aux_dataset_info") or {}
+    pos = globals().get("aux_data_position") or {}
+    stats = globals().get("aux_dataset_stats") or {}
+    return {"auxDataset": {
+        "enabled": bool(repo_id and pool_prob > 0.0),
+        "repoId": repo_id,
+        "poolProb": pool_prob,
+        "initialized": bool(info.get("initialized")),
+        "totalChunks": int(info.get("totalChunks", 0) or 0),
+        "currentChunk": int(pos.get("currentChunkIdx", 0) or 0),
+        "currentEpoch": int(pos.get("epoch", 0) or 0),
+        "totalShardsProcessed": int(stats.get("totalShardsProcessed", 0) or 0),
+        "epochsCompleted": int(stats.get("epochsCompleted", 0) or 0),
+        "permutationProgress": int(pos.get("permutationPos", 0) or 0),
+        "permutationSize": len(pos.get("permutation") or []),
+        "lastChecked": info.get("lastChecked"),
+    }}
 
 def _active_client_count() -> int:
     now = time.time()
@@ -4849,9 +5090,17 @@ def _activate_pool(pool: dict):
             log.warning(f"⚠️ Pool {pool_id}: dataset chunks unavailable (HF discovery pending); "
                         f"not activating, clients stay waiting")
             return False
-        _ensure_permutation()
-        chunk_idx = data_position["currentChunkIdx"]
-        _advance_chunk_pointer()
+        _sel_fn = globals().get("_select_pool_dataset_assignment")
+        if callable(_sel_fn):
+            dataset_repo_id, chunk_idx, dataset_total_chunks, dataset_epoch, _is_aux_ds = _sel_fn()
+        else:
+            _ensure_permutation()
+            chunk_idx = data_position["currentChunkIdx"]
+            dataset_repo_id = (globals().get("DATASET_CONFIG") or {}).get("repoId", "")
+            dataset_total_chunks = dataset_info.get("totalChunks", 0)
+            dataset_epoch = data_position.get("epoch", 0)
+            _is_aux_ds = False
+            _advance_chunk_pointer()
         save_dataset_state()
     pool["target_steps"] = target_steps
     pool_optimizer = _pool_target_optimizer(pool)
@@ -4876,8 +5125,14 @@ def _activate_pool(pool: dict):
     log.info(f"⚙️ Pool {pool_id} pacing: Slowest VRAM={vram_gb:.1f}GB{step_note} → "
              f"targetLocalSteps={target_steps}; targetAutocast={pool_autocast}; "
              f"targetOptimizer={pool_optimizer}; targetLr={pool_lr:g}; warmup={pool_warmup}")
+    if _is_aux_ds:
+        log.info(f"📚 Pool {pool_id} assigned aux dataset {dataset_repo_id} "
+                 f"chunk={chunk_idx} (epoch={dataset_epoch}, totalChunks={dataset_total_chunks})")
     pool.update({"status": "training", "chunk_idx": chunk_idx, "task_id": task_id,
-        "target_seed": target_seed, "activated_at": time.time(), "target_steps": target_steps})
+        "target_seed": target_seed, "activated_at": time.time(), "target_steps": target_steps,
+        **({"dataset_repo_id": dataset_repo_id,
+            "dataset_total_chunks": dataset_total_chunks,
+            "dataset_epoch": dataset_epoch} if dataset_repo_id else {})})
     # When the 2-optimizer-step floor forces more work than a very slow peer can complete
     # inside POOL_COMPLETE_S (e.g. 16-26 tok/s needing 84-136 min for 16 micro-steps),
     # extend this pool's completion deadline (capped at POOL_TIMEOUT_S) instead of killing
@@ -4906,10 +5161,12 @@ def _activate_pool(pool: dict):
         "targetLr": pool_lr,
         "targetWarmupSteps": pool_warmup,
         **({"targetDeltaNetKernel": pool_dn_kernel} if pool_dn_kernel is not None else {}),
+        **({"datasetRepoId": dataset_repo_id} if dataset_repo_id else {}),
         **({"baseStep": int(_gs)} if _gs is not None else {}),
     }
     with shard_lock:
         current_data_shard.update({"chunkIdx": chunk_idx, "shardId": pool_id,
+            **({"datasetRepoId": dataset_repo_id} if dataset_repo_id else {}),
             "assignedClients": list(pool["clients"]), "createdAt": int(time.time() * 1000),
             "round": round_state["current_round"], "consumed": False})
     _persist_pool_activated(pool)
@@ -5940,6 +6197,13 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             _native_dn = str(_cli_hw.get("deltanet_kernel") or "").strip().lower()
             if _native_dn in ("fla", "torch"):
                 _cli_dn = _native_dn
+    _ds_repo = pool.get("dataset_repo_id") or _task_meta.get("datasetRepoId") or DATASET_CONFIG["repoId"]
+    _ds_total = pool.get("dataset_total_chunks")
+    if _ds_total is None:
+        _ds_total = dataset_info["totalChunks"]
+    _ds_epoch = pool.get("dataset_epoch")
+    if _ds_epoch is None:
+        _ds_epoch = data_position["epoch"]
     metadata = {
         "taskId": pool["task_id"], "globalStep": _reported_step,
         "currentRound": round_state["current_round"],
@@ -5947,9 +6211,9 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
         "modelVersion": globals().get("MODEL_VERSION", "v1.6"),
         "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS, "modelConfig": MODEL_CONFIG,
         "weightFormat": "bf16",
-        "datasetConfig": {"repoId": DATASET_CONFIG["repoId"], "chunkIdx": pool["chunk_idx"],
-            "totalChunks": dataset_info["totalChunks"], "subChunkSize": DATASET_CONFIG["subChunkMB"] * 1024 * 1024,
-            "epoch": data_position["epoch"], "tokensPerSample": DATASET_CONFIG["tokensPerSample"],
+        "datasetConfig": {"repoId": _ds_repo, "chunkIdx": pool["chunk_idx"],
+            "totalChunks": _ds_total, "subChunkSize": DATASET_CONFIG["subChunkMB"] * 1024 * 1024,
+            "epoch": _ds_epoch, "tokensPerSample": DATASET_CONFIG["tokensPerSample"],
             "tokenBytes": DATASET_CONFIG["tokenBytes"]},
         "shardConfig": {"shardId": pool["pool_id"], "slot": pool["clients"].index(client_key),
             "total": len(pool["clients"])},
@@ -8006,6 +8270,7 @@ def update_and_save_status(push_hf: bool = True):
         mm_snapshot["engines"] = _engine_counts(pools.values())
     status_data = {"totalParticipants": total_participants,
                    **_wsd_status(),
+                   **(_aux_dataset_status() if "_aux_dataset_status" in globals() else {}),
         "totalContributions": lora_stats.get("total_submissions", 0),
         "activeGpus": active_gpus, "totalTokens": total_tokens,
         "trainingLossChange": training_loss_change, "globalStep": global_step,
@@ -13042,7 +13307,8 @@ def chunk_state(request: Request = None, secret: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     with pool_lock:
         pool_snapshot = [{"poolId": p["pool_id"], "status": p["status"], "clients": list(p["clients"]),
-            "chunkIdx": p["chunk_idx"], "deltas": len(p["deltas"]),
+            "chunkIdx": p["chunk_idx"], "datasetRepoId": p.get("dataset_repo_id") or DATASET_CONFIG["repoId"],
+            "deltas": len(p["deltas"]),
             "ageS": int(time.time() - p["created_at"]),
             "targetAutocast": p.get("target_autocast"),
             "targetOptimizer": p.get("target_optimizer"),
@@ -13058,6 +13324,7 @@ def chunk_state(request: Request = None, secret: str = ""):
             "consumed": current_data_shard.get("consumed", False), "shardId": current_data_shard["shardId"],
             "assignedClients": list(current_data_shard.get("assignedClients", []))},
         **_wsd_status(),
+        **(_aux_dataset_status() if "_aux_dataset_status" in globals() else {}),
         "currentRound": round_state["current_round"], "globalStep": global_step,
         "totalChunks": dataset_info["totalChunks"],
         "validChunkRange": [min(dataset_info["validChunkIndices"]), max(dataset_info["validChunkIndices"])]
@@ -13511,6 +13778,13 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
                     data_position.update({"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
                                           "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
                     dataset_stats.update({"totalShardsProcessed": 0, "epochsCompleted": 0, "samplesProcessed": 0, "lastUpdate": None})
+                    _aux_pos = globals().get("aux_data_position")
+                    if isinstance(_aux_pos, dict):
+                        _aux_pos.update({"currentChunkIdx": 0, "epoch": 0,
+                                         "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
+                    _aux_st = globals().get("aux_dataset_stats")
+                    if isinstance(_aux_st, dict):
+                        _aux_st.update({"totalShardsProcessed": 0, "epochsCompleted": 0, "lastUpdate": None})
                     try: save_dataset_state()
                     except Exception as e: log.warning(f"save_dataset_state: {e}")
                     cleared.append("dataset_position")
@@ -13945,6 +14219,7 @@ def get_stats(request: Request):
         mm["poolTimes"] = _pool_times_summary()
     return {"serverVersion": SERVER_VERSION, "modelVersion": MODEL_VERSION,
         **_wsd_status(),
+        **(_aux_dataset_status() if "_aux_dataset_status" in globals() else {}),
         "totalParticipants": total_users, "totalContributions": lora_stats.get("total_submissions", 0),
         "activeGpus": active_gpus, "totalTokens": global_stats["totalTokens"],
         "throughput": PUB.hourly_throughput(), "sequenceLength": MODEL_CONFIG["maxSeqLen"],
@@ -14412,6 +14687,11 @@ async def startup():
     log.info(f"🎲 Shuffle: {FL_CONFIG['SHUFFLE_CHUNKS']} | epoch={data_position['epoch']} | "
              f"pos={data_position['permutationPos']}/{len(data_position['permutation'])}")
     log.info(f"📦 Dataset: {dataset_info['totalChunks']} chunks")
+    if AUX_DATASET_CONFIG.get("repoId"):
+        log.info(f"📚 Aux Dataset: {AUX_DATASET_CONFIG['repoId']} | "
+                 f"poolProb={AUX_DATASET_CONFIG['poolProb']:.2f} | "
+                 f"chunks={aux_dataset_info['totalChunks']} | "
+                 f"initialized={aux_dataset_info['initialized']}")
     log.info(f"🎚️ Delta codec: ask={CLIENT_CODEC} frac={CLIENT_SPARSE_FRAC}, "
              f"dense={DENSE_DELTA_POLICY}, engram={CLIENT_ENGRAM_CODEC} ({ENGRAM_CODEC_POLICY}), "
              f"min_client={_min_client_version or 'none'}, hf_patch_mode={_HF_DIFF.mode}")
