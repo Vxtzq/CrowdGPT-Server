@@ -65,6 +65,46 @@ def _pool(**over):
 OPEN = ("_rescue_deadline", "_open_rescue_seat")
 
 
+class AsyncPeerTests(unittest.TestCase):
+    def test_starts_with_immutable_base_and_leaves_old_clients_waiting(self):
+        calls = []
+        pin = {"revision": "immutable", "step": 98}
+        ns = _load(("_maybe_start_async_peer",), _ns(
+            ASYNC_PEER=True,
+            MODEL_VERSION="v1.7",
+            CROSS_CHECK={"ENABLED": True, "TARGET_BATCH_SIZE": 2},
+            client_hardware={"a": {"supports_async_peer": True}},
+            _build_hf_weights_metadata=lambda *args, **kwargs: pin,
+            _activate_pool=lambda pool, **kwargs: calls.append((pool, kwargs)),
+        ))
+        first = _pool(status="forming")
+        ns["_maybe_start_async_peer"](first, "a")
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][1]["async_pin"], pin)
+        self.assertGreater(calls[0][1]["async_deadline"], time.time())
+
+        ns["client_hardware"].clear()
+        ns["_maybe_start_async_peer"](first, "a")
+        self.assertEqual(len(calls), 1)
+
+    def test_first_submission_waits_for_second(self):
+        ns = _load(("_maybe_complete_pool",), _ns())
+        pool = _pool(rescue={"deadline": time.time() + 10}, deltas={"a": "first"})
+        self.assertFalse(ns["_maybe_complete_pool"](pool))
+        pool["deltas"]["b"] = "second"
+        self.assertTrue(ns["_maybe_complete_pool"](pool))
+
+    def test_flexible_submission_requires_matching_windows_and_total(self):
+        ns = _load(("_matches_flexible_microbatch",), _ns())
+        matches = ns["_matches_flexible_microbatch"]
+        task = dict(targetBatchSize=2, targetAccumSteps=8, targetLocalSteps=18, targetSeed=17)
+        body = dict(actualBatchSize=4, accum=4, actualSteps=9,
+                    localSteps=9, optimizerSteps=3, actualSeed=17)
+        self.assertTrue(matches(task, body))
+        for key, value in (("accum", 8), ("actualSteps", 18), ("optimizerSteps", 2), ("actualSeed", 18)):
+            self.assertFalse(matches(task, {**body, key: value}))
+
+
 class OpenSeatTests(unittest.TestCase):
     def test_opens_seat_with_deadline_capped_by_pool_window(self):
         ns = _load(OPEN, _ns())
@@ -260,6 +300,16 @@ class TakeSeatTests(unittest.TestCase):
     def test_refuses_unmeasured(self):
         self.ns["client_hardware"][C]["tok_s"] = None
         self._assert_not_taken()
+
+    def test_async_peer_accepts_an_unmeasured_capable_client_if_it_fits(self):
+        self.p1["async_peer_pin"] = {"revision": "immutable", "step": 100}
+        self.p1["rescue"]["reason"] = "async_peer"
+        _load(("_effective_tok_s",), self.ns)
+        self.ns["client_hardware"][C]["tok_s"] = None
+        self._assert_not_taken()
+        self.ns["client_hardware"][C]["supports_async_peer"] = True
+        self.assertIs(self._take(), self.p1)
+        self.assertEqual(self.p1["deltas"], {A: "pa"})
 
     def test_refuses_too_slow(self):
         # 232 steps x 2 x 2048 tokens at 100 tok/s is 9,503 s, plus 300 s: over 3,600 s.

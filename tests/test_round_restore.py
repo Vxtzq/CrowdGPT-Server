@@ -10,10 +10,13 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 import pytest
+import requests
 
+from crowdgpt_server import checkpoint_diff
 from crowdgpt_server.orchestrator import Orchestrator
 from server_source import SERVER_PY
 
@@ -22,7 +25,8 @@ FUNCS = ("_round_time_left_s", "_persist_rescue", "_pool_network_tag", "_client_
          "_take_rescue_seat", "_pool_contains_same_actor", "_user_id_from_key", "_persist_round_state", "_persist_pool_created", "_persist_pool_join", "_persist_pool_activated",
          "_persist_pool_weight_step", "_persist_pool_removed", "_persist_submission",
          "_restore_orchestrator_state", "_build_task_payload", "_maybe_complete_pool", "_pool_cleanup_tick",
-         "_task_alive_for", "_stale_pool_scale", "_after_member_left", "_open_rescue_seat", "_rescue_deadline")
+         "_task_alive_for", "_stale_pool_scale", "_after_member_left", "_open_rescue_seat", "_rescue_deadline",
+         "_async_checkpoint_available", "_hf_resolve_url", "_rematch_unavailable_async_pools")
 A, B, C = "user:a:dev:1", "user:b:dev:1", "user:c:dev:1"
 
 
@@ -293,6 +297,91 @@ def test_missing_original_checkpoint_blocks_restored_claim(tmp_path):
     assert new._take_rescue_seat(C, (), None) is None
 
 
+@pytest.mark.parametrize("status, rematch, enabled", [(302, False, True), (302, False, False),
+                                                     (404, True, True), (503, False, True)])
+def test_async_pool_checks_its_old_hf_commit_after_a_repo_change(tmp_path, monkeypatch, status, rematch, enabled):
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    p = old.train("p1", A, base_step=100)
+    pin = {"source": "huggingface", "repo": "owner/old-model", "revision": "a" * 40, "step": 100}
+    p.update(async_peer_pin=pin, pinned_hf=pin,
+             rescue={"reason": "async_peer", "open": True, "opened_at": time.time(),
+                     "deadline": time.time() + 4500})
+    old._persist_pool_activated(p)
+    new = restart(old, step=102)
+    _payload_ns(new, 102)
+    weight_files = ["model_bf16.safetensors", "engram_bf16.safetensors"]
+    new.ns.update(HF_ENABLED=enabled, HF_REPO_ID="owner/new-model", HF_WEIGHT_FILES=weight_files, requests=requests,
+                  _effective_tok_s=lambda *_: (3000, False))
+    calls = []
+
+    def head(url, **kwargs):
+        calls.append(url)
+        return SimpleNamespace(status_code=status)
+
+    monkeypatch.setattr(requests, "head", head)
+    new._rematch_unavailable_async_pools()
+    p = new.pools["p1"]
+    assert calls == [f"https://huggingface.co/{pin['repo']}/resolve/{pin['revision']}/{name}"
+                     for name in weight_files[:1 if rematch else 2]]
+
+    new.client_hardware[C]["supports_async_peer"] = True
+    if rematch:
+        assert A not in new.client_pool_map
+        assert p["closed_by"] == "hf_checkpoint_unavailable"
+        assert new.completed == [p]
+        assert new._take_rescue_seat(C, (), None) is None
+    else:
+        assert new.completed == []
+        assert new.client_pool_map[A] == "p1"
+        assert new._take_rescue_seat(C, (), None) is p
+        for client in (A, C):
+            payload = new._build_task_payload(p, client)
+            assert payload["weights"] == pin
+            assert payload["globalStep"] == 100
+
+
+def test_restored_async_pool_with_both_deltas_does_not_need_its_checkpoint(tmp_path):
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    p = old.train("p1", A, B, base_step=100)
+    p.update(async_peer_pin={"repo": "owner/old-model", "revision": "a" * 40, "step": 100},
+             rescue={"reason": "async_peer", "open": False, "deadline": time.time() + 4500})
+    old._persist_pool_activated(p)
+    old.deliver(p, A)
+    old.deliver(p, B)
+    new = restart(old, step=102)
+    new.ns["_async_checkpoint_available"] = lambda pin: pytest.fail("complete pool probed Hugging Face")
+
+    new._rematch_unavailable_async_pools()
+    assert not new.completed
+    new._pool_cleanup_tick()
+    assert len(new.completed) == 1
+    assert set(new.completed[0]["deltas"]) == {A, B}
+    assert "closed_by" not in new.completed[0]
+
+
+def test_patch_only_checkpoint_needs_its_original_anchor(tmp_path, monkeypatch):
+    server = Server(tmp_path, step=100)
+    server.ns.update(requests=requests, checkpoint_diff=checkpoint_diff,
+                     HF_WEIGHT_FILES=["model_bf16.safetensors", "engram_bf16.safetensors"])
+    rev = "a" * 40
+    anchor = "b" * 40
+    pin = {"repo": "owner/old-model", "revision": rev,
+           "checkpointDiff": {"patchOnly": True, "baseRevision": anchor}}
+    calls = []
+
+    def head(url, **kwargs):
+        calls.append(url)
+        return SimpleNamespace(status_code=404 if f"/{anchor}/" in url else 302)
+
+    monkeypatch.setattr(requests, "head", head)
+    assert server._async_checkpoint_available(pin) is False
+    assert calls == [f"https://huggingface.co/owner/old-model/resolve/{path}" for path in (
+        f"{rev}/model_bf16.xor.bin", f"{rev}/engram_bf16.xor.bin", f"{anchor}/model_bf16.safetensors",
+    )]
+
+
 def test_member_that_already_delivered_is_free_for_another_pool(tmp_path):
     """Submitting releases the client; mapping it again would hand it the task it just finished."""
     old = Server(tmp_path, step=100)
@@ -317,8 +406,12 @@ def test_client_in_two_pools_is_mapped_to_the_one_it_is_training_in(tmp_path):
 def _payload_ns(server: Server, hf_step: int) -> None:
     """What _build_task_payload reads besides the pool, with Hugging Face serving `hf_step`."""
     server.ns.update({
-        "_WEIGHT_SNAPSHOTS": {}, "MODEL_SIZE": 16, "ENG_PARAMS": 0, "MODEL_CONFIG": {},
+        "_WEIGHT_SNAPSHOTS": {}, "MODEL_SIZE": 16, "ENG_PARAMS": 0, "MODEL_CONFIG": {"maxSeqLen": 4096},
         "_build_hf_weights_metadata": lambda fmt, target_step=None: {"step": hf_step, "asked": target_step},
+        "DATASET_CONFIG": {"repoId": "data", "subChunkMB": 1, "tokensPerSample": 4097, "tokenBytes": 2},
+        "dataset_info": {"totalChunks": 12}, "data_position": {"epoch": 0},
+        "CLIENT_CODEC": "sparse", "CLIENT_SPARSE_FRAC": 0.02, "USE_SPK3": False, "CLIENT_ENGRAM_CODEC": "bf16",
+        "_pool_deadline": lambda pool, now: now + 4500, "_ticket_info": lambda *args: None,
     })
 
 
@@ -328,8 +421,7 @@ def _hand_out(server: Server, pool: dict, client: str, hf_step: int) -> None:
 
 
 def _hand_out_pinned(server, pool, client):
-    try: server._build_task_payload(pool, client)
-    except (KeyError, NameError): pass      # the rest of the payload does not matter here
+    server._build_task_payload(pool, client)
 
 
 def test_delta_trained_before_the_restart_is_still_damped_by_its_age(tmp_path):
