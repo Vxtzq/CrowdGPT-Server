@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.42"
+SERVER_VERSION = "3.43"
 
 import numpy as np
 import torch
@@ -7519,11 +7519,98 @@ WEIGHT_EMA_UPLOAD_HOURS = _env_float("CROWDGPT_WEIGHT_EMA_UPLOAD_HOURS", 6.0)
 # live weights between 3h round boundaries. Cooldown (default 25 min) caps commit rate.
 HF_UPLOAD_MAX_STEPS = max(0, _env_int("CROWDGPT_HF_UPLOAD_STEPS", 20))
 HF_UPLOAD_MIN_INTERVAL_S = max(60.0, _env_float("CROWDGPT_HF_UPLOAD_MIN_MINUTES", 25.0) * 60.0)
+HF_RETRY_BASE_S = max(60.0, _env_float("CROWDGPT_HF_RETRY_BASE_SECONDS", 300.0))
+HF_RETRY_MAX_S = max(HF_RETRY_BASE_S, _env_float("CROWDGPT_HF_RETRY_MAX_SECONDS", 1800.0))
 _last_periodic_hf_attempt = 0.0
 BLOCK_COORDINATOR_WEIGHT_STREAMS = os.getenv("CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS", "0") == "1"
 _HF_UPLOAD_TIMESTAMPS = {"fp32": 0.0, "ema": 0.0}
 _HF_PUBLISHED_EMA = {"step": 0, "updates": 0, "mode": None}
+_HF_UPLOAD_STATE = {
+    "consecutive_failures": 0,
+    "last_error": None,
+    "last_error_at": None,
+    "last_ok_at": None,
+    "last_attempt_at": None,
+    "last_step": None,
+}
 _TASK_FLOW = {"streams": 0, "metadata_only": 0}
+
+
+def _sanitize_hf_error(err: object, max_len: int = 240) -> str:
+    """Format an HF upload failure for logs, /fl/round_status, and admin APIs without leaking secrets."""
+    if isinstance(err, BaseException):
+        msg = f"{type(err).__name__}: {err}"
+    else:
+        msg = str(err or "unknown error")
+    for secret_name in ("HF_TOKEN", "ADMIN_SECRET"):
+        sec = globals().get(secret_name)
+        if isinstance(sec, str) and len(sec) >= 4:
+            msg = msg.replace(sec, "[redacted]")
+    msg = re.sub(r"\bhf_[A-Za-z0-9]{8,}\b", "hf_[redacted]", msg)
+    msg = re.sub(r"(?i)\b(bearer|basic)\s+[^\s,;'\"]+", r"\1 [redacted]", msg)
+    msg = re.sub(r"(?i)([?&](?:token|secret|key|auth|sig|signature|x-amz-[a-z0-9-]+)=)[^&\s]+", r"\1[redacted]", msg)
+    msg = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "[ip]", msg)
+    msg = re.sub(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", "[id]", msg)
+    msg = " ".join(msg.split())
+    if len(msg) > max_len:
+        msg = msg[: max_len - 1].rstrip() + "…"
+    return msg or "unknown error"
+
+
+def _hf_retry_backoff_s(failures: int) -> float:
+    """Exponential retry cooldown after failed HF uploads: 5m -> 10m -> 20m -> 30m cap."""
+    base = float(globals().get("HF_RETRY_BASE_S", 300.0))
+    cap = max(base, float(globals().get("HF_RETRY_MAX_S", 1800.0)))
+    if failures <= 1:
+        return base
+    return min(cap, base * (2 ** min(failures - 1, 6)))
+
+
+def _record_hf_upload_success(step: int, ts: Optional[float] = None) -> None:
+    now = time.time() if ts is None else float(ts)
+    _HF_UPLOAD_STATE.update({
+        "consecutive_failures": 0,
+        "last_error": None,
+        "last_error_at": None,
+        "last_ok_at": round(now, 1),
+        "last_attempt_at": round(now, 1),
+        "last_step": int(step),
+    })
+
+
+def _record_hf_upload_failure(err: object, step: Optional[int] = None, ts: Optional[float] = None) -> str:
+    now = time.time() if ts is None else float(ts)
+    clean = _sanitize_hf_error(err)
+    fails = int(_HF_UPLOAD_STATE.get("consecutive_failures") or 0) + 1
+    _HF_UPLOAD_STATE.update({
+        "consecutive_failures": fails,
+        "last_error": clean,
+        "last_error_at": round(now, 1),
+        "last_attempt_at": round(now, 1),
+        "last_step": int(global_step if step is None else step),
+    })
+    return clean
+
+
+def _hf_upload_status(now_ts: Optional[float] = None) -> dict:
+    """Compact, secret-free summary of HF checkpoint upload health."""
+    now = time.time() if now_ts is None else float(now_ts)
+    st = globals().get("_HF_UPLOAD_STATE") or {}
+    fails = int(st.get("consecutive_failures") or 0)
+    backoff = int(_hf_retry_backoff_s(fails))
+    last_attempt = max(
+        float(globals().get("_last_periodic_hf_attempt") or 0.0),
+        float(st.get("last_attempt_at") or 0.0),
+    )
+    next_in = max(0, int(round(backoff - (now - last_attempt)))) if fails > 0 and last_attempt > 0.0 else 0
+    return {
+        "consecutiveFailures": fails,
+        "lastError": st.get("last_error"),
+        "lastErrorAt": st.get("last_error_at"),
+        "lastOkAt": st.get("last_ok_at"),
+        "backoffSeconds": backoff,
+        "nextAttemptInSeconds": next_in,
+    }
 
 
 def _hf_upload_steps(published_step: int) -> int:
@@ -7548,7 +7635,15 @@ def _should_periodic_hf_upload(now_ts: Optional[float] = None) -> bool:
     if steps_behind <= 0:
         return False
     now = time.time() if now_ts is None else float(now_ts)
-    if _last_periodic_hf_attempt > 0.0 and (now - _last_periodic_hf_attempt) < 300.0:
+    _st = globals().get("_HF_UPLOAD_STATE")
+    _fails = int(_st.get("consecutive_failures") or 0) if isinstance(_st, dict) else 0
+    _bfn = globals().get("_hf_retry_backoff_s")
+    _cooldown = float(_bfn(_fails)) if callable(_bfn) else 300.0
+    _last_attempt = max(
+        float(_last_periodic_hf_attempt),
+        float(_st.get("last_attempt_at") or 0.0) if isinstance(_st, dict) else 0.0,
+    )
+    if _last_attempt > 0.0 and (now - _last_attempt) < _cooldown:
         return False
     since_s = max(0.0, now - float(last_hf_upload_time))
     threshold = _hf_upload_steps(published_step)
@@ -7699,6 +7794,8 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
     global last_hf_upload_time
     if not HF_ENABLED: return False
     with hf_upload_lock:
+        step_snap = int(global_step)
+        last_err_reason: Optional[object] = None
         for attempt in range(1, retries + 1):
             temp_dir = None
             try:
@@ -7835,15 +7932,31 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                     if _want_ema:
                         _HF_UPLOAD_TIMESTAMPS["ema"] = last_hf_upload_time
                         _HF_PUBLISHED_EMA.update({"step": ema_step_snap, "updates": ema_updates_snap, "mode": ema_mode_snap})
+                    _record_hf_upload_success(step_snap, last_hf_upload_time)
                     PUB.event("hf_upload", step=step_snap, fp32=bool(_save_fp32), ema=bool(_want_ema))
                     log.info(f"✅ Uploaded to HF at step {step_snap} (fp32={_save_fp32}, ema={_want_ema})")
                     return True
+                last_err_reason = (
+                    "HF commit returned no revision SHA"
+                    if not rev
+                    else f"HF file verification failed for revision {str(rev)[:12]}"
+                )
+                log.error(f"❌ HF upload incomplete (attempt {attempt}): {last_err_reason}")
+                if attempt < retries: time.sleep(5 * attempt)
             except Exception as e:
+                last_err_reason = e
                 log.error(f"❌ HF upload failed (attempt {attempt}): {e}")
                 if attempt < retries: time.sleep(5 * attempt)
             finally:
                 if temp_dir is not None and temp_dir.exists():
                     shutil.rmtree(temp_dir, ignore_errors=True)
+        err_msg = _record_hf_upload_failure(last_err_reason or "HF upload returned False", step=step_snap)
+        PUB.event(
+            "hf_upload_failed",
+            step=step_snap,
+            failures=int(_HF_UPLOAD_STATE.get("consecutive_failures") or 0),
+            error=err_msg,
+        )
         return False
 
 def sync_huggingface_state():
@@ -8316,6 +8429,31 @@ def _dir_size(p) -> int:
     except Exception: pass
     return total
 
+def _mount_usage(path: Path) -> Optional[dict]:
+    """Return disk free/total GiB for `path` (falling back to nearest existing parent)."""
+    probe = path
+    try:
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        if not probe.exists():
+            return None
+        du = shutil.disk_usage(str(probe))
+        return {
+            "path": str(path),
+            "freeGB": round(du.free / 1024**3, 2),
+            "totalGB": round(du.total / 1024**3, 2),
+        }
+    except Exception:
+        return None
+
+
+def _hf_system_cache_dir() -> Path:
+    raw = os.getenv("HF_XET_CACHE") or os.getenv("HF_HUB_CACHE") or os.getenv("HF_HOME")
+    if raw:
+        return Path(raw)
+    return Path.home() / ".cache" / "huggingface"
+
+
 def _disk_report() -> dict:
     gb = lambda n: round(n / 1024**3, 2)
     try: du = shutil.disk_usage(str(CHECKPOINT_DIR)); free, tot = du.free, du.total
@@ -8323,10 +8461,28 @@ def _disk_report() -> dict:
     parts = {"pending_deltas": _dir_size(DELTA_TEMP_DIR), "pending_uploads": _dir_size(UPLOAD_DIR),
              "work_tmp": _dir_size(WORK_TMP), "checkpoints": _dir_size(CHECKPOINT_DIR) - _dir_size(DELTA_TEMP_DIR),
              "hf_cache": _dir_size(CHECKPOINT_DIR / "hf_cache")}
+    hf_sys_dir = _hf_system_cache_dir()
+    try:
+        same_hf_dir = hf_sys_dir.resolve() == (CHECKPOINT_DIR / "hf_cache").resolve()
+    except Exception:
+        same_hf_dir = False
+    hf_sys_bytes = 0 if same_hf_dir or not hf_sys_dir.exists() else _dir_size(hf_sys_dir)
+    mounts = {}
+    root_anchor = Path(Path(CHECKPOINT_DIR).anchor or "/")
+    for label, target in (
+        ("checkpoints", Path(CHECKPOINT_DIR)),
+        ("tmp", Path(tempfile.gettempdir())),
+        ("hf_system_cache", hf_sys_dir),
+        ("root", root_anchor),
+    ):
+        u = _mount_usage(target)
+        if u is not None:
+            mounts[label] = u
     with uploads_lock: n_up = len(_active_uploads)
     with pool_lock:
         n_pd = sum(len(p.get("deltas", {})) for p in pools.values()); n_rp = sum(len(e.get("deltas", [])) for e in ready_pools)
     return {"freeGB": gb(free), "totalGB": gb(tot), **{k + "GB": gb(v) for k, v in parts.items()},
+            "hfSystemCacheGB": gb(hf_sys_bytes), "mounts": mounts, "hfUpload": _hf_upload_status(),
             "baseDirTotalGB": gb(_dir_size(BASE_DIR)), "openUploads": n_up, "deltasInPools": n_pd, "deltasReady": n_rp,
             "limits": {"maxOpenUploads": HARDEN["MAX_OPEN_UPLOADS"], "maxCheckpoints": FL_CONFIG["MAX_CHECKPOINTS"],
                        "minFreeUploadGB": gb(HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]), "minFreeTaskGB": gb(HARDEN["MIN_FREE_DISK_TASK_BYTES"])}}
@@ -8533,12 +8689,22 @@ def _cleanup_tick():
 def _bg_hf_upload_and_status(intermediate=False):
     if not _mem_guard(2.0, "HF weights upload"):
         log.warning("⚠️ Skipping HF weights upload — memory pressure.")
+        _record_hf_upload_failure(
+            f"memory guard skipped HF upload ({_avail_mem_gb():.1f} GB free < 2.0 GB)",
+            step=global_step,
+        )
         return
+    uploaded = False
     try:
-        if upload_to_huggingface(retries=3, intermediate=intermediate): log.info("✅ HF weights synced (bg)")
+        uploaded = bool(upload_to_huggingface(retries=3, intermediate=intermediate))
+        if uploaded: log.info("✅ HF weights synced (bg)")
         else: log.warning("❌ HF sync failed (bg)")
-    except Exception as e: log.error(f"❌ BG HF upload error: {e}")
-    try: update_and_save_status(push_hf=True)
+    except Exception as e:
+        _record_hf_upload_failure(e, step=global_step)
+        log.error(f"❌ BG HF upload error: {e}")
+    # Avoid piling extra HF status commits onto a failing periodic weight sync (status_writer_loop
+    # already pushes status.json every 5 min); always push after round-end or successful syncs.
+    try: update_and_save_status(push_hf=(uploaded or not intermediate))
     except Exception as e: log.error(f"❌ BG status update error: {e}")
 
 def round_watchdog():
@@ -11471,7 +11637,8 @@ def get_round_status(request: Request):
                       "minDt": weight_ema_min_dt(), "pendingDt": round(float(_EMA.get("pending_dt", 0.0)), 4),
                       "updates": int(_EMA.get("updates", 0)), "step": int(_EMA.get("step", 0))},
         "hfStaleSteps": HF_STALE_STEPS, "hfRevisionsCached": len(_HF_REVISIONS),
-        "hfUploadSteps": _hf_upload_steps(hf_revision_global_step), "staleDampHalfSteps": STALE_DAMP_HALF_STEPS,
+        "hfUploadSteps": _hf_upload_steps(hf_revision_global_step), "hfUpload": _hf_upload_status(),
+        "staleDampHalfSteps": STALE_DAMP_HALF_STEPS,
         "onlineQueueDepth": len(_online_agg_queue),
         "taskFlow": {"streams": _TASK_FLOW["streams"], "metadataOnly": _TASK_FLOW["metadata_only"],
                      "bytesPerStream": (MODEL_SIZE + ENG_PARAMS) * 2,
@@ -13029,7 +13196,7 @@ def force_hf_push(request: Request = None, secret: str = ""):
     last_hf_upload_time = 0
     ok = upload_to_huggingface()
     update_and_save_status(push_hf=True)
-    return {"status": "uploaded" if ok else "failed"}
+    return {"status": "uploaded" if ok else "failed", "step": int(global_step), "hfUpload": _hf_upload_status()}
 
 @app.post("/api/admin/promote_ema")
 def admin_promote_ema(request: Request = None, secret: str = "", push: int = 1):
@@ -13807,7 +13974,8 @@ def get_stats(request: Request):
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
             "uploadIntervalHours": HF_UPLOAD_INTERVAL_HOURS,
             "revision": current_hf_revision, "revisionStep": hf_revision_global_step,
-            "directDownloads": bool(_build_hf_weights_metadata("bf16"))} if HF_ENABLED else {}}
+            "directDownloads": bool(_build_hf_weights_metadata("bf16")),
+            "uploadHealth": _hf_upload_status()} if HF_ENABLED else {}}
 
 @app.get("/api/admin/disk")
 async def admin_disk(request: Request = None, secret: str = ""):
