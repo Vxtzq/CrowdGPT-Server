@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.43 - 2026-12-29
+
+### New
+- Added optional auxiliary binary dataset pool mixing via `CROWDGPT_AUX_DATASET_REPO_ID` and `CROWDGPT_AUX_POOL_PROB` (disabled by default when unset or `0.0`). When configured, the coordinator independently discovers and periodically refreshes `chunk_*.bin` indices from the auxiliary HF repository, maintains a separate epoch permutation and pointer (`aux_data_position`) without disturbing primary dataset progress, and probabilistically assigns a newly activated pool to an auxiliary chunk. Pool dataset metadata (`dataset_repo_id`, `dataset_total_chunks`, `dataset_epoch`) is persisted in pool recovery state across restarts and propagated identically via `datasetConfig` to every cohort member (zero client changes required), with graceful fallback to the primary dataset whenever the auxiliary repository is unavailable or empty and live `auxDataset` telemetry in `/api/stats`, `status.json`, and `/api/admin/dataset`.
+
 ## 3.42 - 2026-12-28
 
 ### Fixed
