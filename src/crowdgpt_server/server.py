@@ -2195,10 +2195,10 @@ def _restore_orchestrator_state() -> bool:
                     p["recovery_known"] = True
                     for k in ("left", "left_why", "network_tags", "rescue", "microbatch_contract", "async_peer_pin"):
                         if k in recovery: p[k] = recovery[k]
-                    if pv.pinned_hf and pv.pinned_hf.get("step") == pv.weight_step:
-                        p["pinned_hf"] = pv.pinned_hf
-                    elif p.get("async_peer_pin"):
+                    if p.get("async_peer_pin"):
                         p["pinned_hf"] = p["async_peer_pin"]
+                    elif pv.pinned_hf and pv.pinned_hf.get("step") == pv.weight_step:
+                        p["pinned_hf"] = pv.pinned_hf
                 pools[pv.pool_id] = p
                 for c in pv.clients:
                     # Nobody could poll while the server was down. Count the silence from now, or
@@ -5949,13 +5949,15 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     _base_step = pool.get("base_step")
     if _base_step is None:
         _base_step = _task_meta.get("baseStep")
-    # A newer upload can otherwise change the base for a late peer or a
-    # replacement after restart. Only pin immutable, server-generated HF metadata.
-    hf = pool.get("pinned_hf")
-    if hf is None or not HF_ENABLED or hf.get("repo") != HF_REPO_ID:
-        hf = _build_hf_weights_metadata("bf16", target_step=_base_step)
-    if hf and hf.get("revision") and pool.get("weight_step") is None:
-        hf = pool.setdefault("pinned_hf", hf)
+    # An async pool keeps its exact base even after the publication repository changes.
+    async_pin = pool.get("async_peer_pin")
+    hf = async_pin
+    if not async_pin:
+        hf = pool.get("pinned_hf")
+        if hf is None or not HF_ENABLED or hf.get("repo") != HF_REPO_ID:
+            hf = _build_hf_weights_metadata("bf16", target_step=_base_step)
+        if hf and hf.get("revision") and pool.get("weight_step") is None:
+            hf = pool.setdefault("pinned_hf", hf)
     if hf is not None and hf.get("step") is not None:
         _reported_step = int(hf["step"])
     elif _base_step is not None and int(_base_step) in _WEIGHT_SNAPSHOTS:
@@ -6011,7 +6013,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             "targetDurationHours": round_state["round_duration_hours"]},
         "crossCheck": {"enabled": True, "cohortSize": len(pool["clients"]),
             "cohortPosition": pool["clients"].index(client_key),
-            **({"isSolo": False} if pool.get("async_peer_pin") else {}),
+            **({"isSolo": False} if async_pin else {}),
             "targetSeed": pool["target_seed"],
             "targetLocalSteps": pool.get("target_steps", CROSS_CHECK["TARGET_LOCAL_STEPS"]),
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
@@ -6519,19 +6521,20 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float,
     if not pool["clients"]: return False
     if client_key in pool.get("left", ()) or client_key in pool["clients"]: return False
     if now >= rescue["deadline"]: return False
-    if pool.get("async_peer_pin"):
+    async_pin = pool.get("async_peer_pin")
+    if async_pin:
         hw = client_hardware.get(client_key) or {}
         if not hw.get("supports_async_peer"):
             return False
-        if (pool["async_peer_pin"].get("checkpointDiff") or {}).get("patchOnly") and not hw.get("checkpoint_diff"):
+        if (async_pin.get("checkpointDiff") or {}).get("patchOnly") and not hw.get("checkpoint_diff"):
             return False
     if pool.get("restored"):
-        if (((pool.get("pinned_hf") or {}).get("checkpointDiff") or {}).get("patchOnly")
-                and not client_hardware.get(client_key, {}).get("checkpoint_diff")):
-            return False
         if not pool.get("recovery_known") or not MATCHMAKING.get("RESCUE_ENABLED"): return False
-        pin = pool.get("pinned_hf")
-        if not pin or not HF_ENABLED or pin.get("repo") != HF_REPO_ID: return False
+        if not async_pin:
+            pin = pool.get("pinned_hf")
+            if not pin or not HF_ENABLED or pin.get("repo") != HF_REPO_ID: return False
+            if (pin.get("checkpointDiff") or {}).get("patchOnly") and not client_hardware.get(client_key, {}).get("checkpoint_diff"):
+                return False
         tags = pool.get("network_tags") or []
         tag = _pool_network_tag(pool["pool_id"], _client_ip_for(client_key))
         if not tag or not tags or not all(tags) or tag in tags: return False
@@ -7491,8 +7494,65 @@ current_hf_revision: Optional[str] = None
 hf_revision_global_step: int = -1
 hf_files_info: Dict[str, Dict] = {}
 
-def _hf_resolve_url(revision: str, filename: str) -> str:
-    return f"https://huggingface.co/{HF_REPO_ID}/resolve/{revision}/{filename}"
+def _hf_resolve_url(revision: str, filename: str, *, repo: Optional[str] = None) -> str:
+    return f"https://huggingface.co/{repo or HF_REPO_ID}/resolve/{revision}/{filename}"
+
+
+def _async_checkpoint_available(pin: dict) -> Optional[bool]:
+    """Probe the pinned files as a client would. None indicates a transient failure."""
+    repo, revision = pin.get("repo"), pin.get("revision")
+    if not repo or not revision:
+        return False
+    diff = pin.get("checkpointDiff") or {}
+    if diff.get("patchOnly"):
+        base = diff.get("baseRevision")
+        if not base:
+            return False
+        files = [(revision, checkpoint_diff.patch(role)) for role in checkpoint_diff.ROLES]
+        files.extend((base, name) for name in HF_WEIGHT_FILES)
+    else:
+        files = [(revision, name) for name in HF_WEIGHT_FILES]
+    available = True
+    for rev, name in files:
+        try:
+            status = requests.head(_hf_resolve_url(rev, name, repo=repo),
+                                   allow_redirects=False, timeout=3).status_code
+        except requests.RequestException:
+            available = None
+            continue
+        if status in (401, 403, 404, 410):
+            return False
+        if not 200 <= status < 400:
+            available = None
+    return available
+
+
+def _rematch_unavailable_async_pools() -> None:
+    """At startup, release restored pools whose old HF pin is no longer reachable."""
+    with pool_lock:
+        candidates = [pool for pool in pools.values()
+                      if pool.get("restored") and pool["status"] == "training"
+                      and pool.get("async_peer_pin") and len(pool["deltas"]) < 2]
+    availability = {}
+    for pool in candidates:
+        pin = pool["async_peer_pin"]
+        key = (pin.get("repo"), pin.get("revision"))
+        if key not in availability:
+            availability[key] = _async_checkpoint_available(pin)
+        if availability[key] is not False:
+            continue
+        with pool_lock:
+            pid = pool["pool_id"]
+            if pools.get(pid) is not pool or pool["status"] != "training" or len(pool["deltas"]) >= 2:
+                continue
+            pool.update(status="completing", closed_by="hf_checkpoint_unavailable")
+            for client_key in pool["clients"]:
+                if client_pool_map.get(client_key) == pid:
+                    client_pool_map.pop(client_key)
+        log.warning(f"Pool {pid}: pinned HF checkpoint unavailable; releasing clients for rematch")
+        _spawn_pool_completion(pool)
+
+
 def _extract_commit_sha(commit_info) -> Optional[str]:
     if commit_info is None: return None
     for attr in ("commit_oid", "oid", "commit_id", "sha"):
@@ -14334,6 +14394,8 @@ async def startup():
     except Exception: pass
     _load_weight_ema_meta()
     sync_huggingface_state(); update_and_save_status(push_hf=True)
+    if restored:
+        await run_in_threadpool(_rematch_unavailable_async_pools)
     log.info("=" * 60)
     log.info(f"🚀 CrowdGPT Coordinator on port {PORT} (v2.3 solo-rematch + optim-normalize)")
     log.info(f"⏱️  Round: {round_state['round_duration_hours']}h")
