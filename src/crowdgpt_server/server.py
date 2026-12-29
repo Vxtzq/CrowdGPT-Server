@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.42"
+SERVER_VERSION = "3.43"
 
 import numpy as np
 import torch
@@ -1877,7 +1877,7 @@ def _persist_pool_activated(pool: dict):
                                 for c in pool.get("clients", [])]
         ORCH.scheduling.activate_pool(
             pool["pool_id"], chunk_idx=pool.get("chunk_idx"), task_id=pool.get("task_id"),
-            recovery={"version": 1, "network_tags": pool["network_tags"]},
+            recovery={"version": 1, **{k: pool[k] for k in ("network_tags", "complete_s") if k in pool}},
             target_seed=pool.get("target_seed"), target_autocast=pool.get("target_autocast"),
             target_optimizer=pool.get("target_optimizer"), target_steps=pool.get("target_steps"),
             target_lr=pool.get("target_lr"),
@@ -1902,7 +1902,7 @@ def _persist_rescue(pool: dict) -> bool:
     """Save both membership and the single-use seat under pool_lock."""
     if ORCH is None: return True
     if pool.get("restored") and not pool.get("recovery_known"): return False
-    state = {k: pool[k] for k in ("rescue", "left", "left_why", "network_tags") if k in pool}
+    state = {k: pool[k] for k in ("rescue", "left", "left_why", "network_tags", "complete_s") if k in pool}
     try:
         ORCH.scheduling.save_recovery(pool["pool_id"], pool["clients"], {"version": 1, **state})
         return True
@@ -2191,7 +2191,7 @@ def _restore_orchestrator_state() -> bool:
                 recovery = pv.recovery or {}
                 if recovery.get("version") == 1:
                     p["recovery_known"] = True
-                    for k in ("left", "left_why", "network_tags", "rescue"):
+                    for k in ("left", "left_why", "network_tags", "rescue", "complete_s"):
                         if k in recovery: p[k] = recovery[k]
                     if pv.pinned_hf and pv.pinned_hf.get("step") == pv.weight_step:
                         p["pinned_hf"] = pv.pinned_hf
