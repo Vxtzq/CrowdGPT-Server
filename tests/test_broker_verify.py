@@ -1,10 +1,11 @@
-"""Stdlib-only unit and adversarial tests for volunteer broker-GPU verification."""
+"""Stdlib-only unit, adversarial, and integration tests for volunteer broker-GPU verification."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import random
 import struct
 import tempfile
 import unittest
@@ -13,9 +14,14 @@ from pathlib import Path
 from crowdgpt_server import broker_verify as bv
 
 
-def _write_fake_saved_delta(path: Path, *, base_payload: bytes, engram_tail: bytes,
-                            node_key: str = "secret_trainer_key",
-                            model_size: int = 1024) -> Path:
+def _write_fake_saved_delta(
+    path: Path,
+    *,
+    base_payload: bytes,
+    engram_tail: bytes,
+    node_key: str = "secret_trainer_key",
+    model_size: int = 1024,
+) -> Path:
     meta = {
         "nodeKey": node_key,
         "poolId": "p_secret_pool",
@@ -46,14 +52,19 @@ class _FakeClock:
 
 
 class TestBrokerVerifyConfig(unittest.TestCase):
-    def test_defaults_off_and_safe(self):
+    def test_defaults_off_and_hardened(self):
         cfg = bv.config_from_env({})
         self.assertFalse(cfg.enabled)
         self.assertEqual(cfg.scope, "adaptive_solo")
         self.assertEqual(cfg.eval_windows, 8)
         self.assertEqual(cfg.train_windows, 4)
         self.assertEqual(cfg.fallback, "adaptive_stats")
+        self.assertEqual(cfg.required_accepts, 2)
         self.assertTrue(cfg.require_dispute_confirm)
+        self.assertTrue(cfg.require_auth_broker)
+        self.assertEqual(cfg.min_broker_contributions, 5)
+        self.assertTrue(cfg.per_job_eval_windows)
+        self.assertEqual(cfg.max_jobs_per_trainer, 4)
 
     def test_env_parsing_and_clamping(self):
         cfg = bv.config_from_env({
@@ -64,6 +75,9 @@ class TestBrokerVerifyConfig(unittest.TestCase):
             "CROWDGPT_BROKER_VERIFY_FALLBACK": "reject",
             "CROWDGPT_BROKER_VERIFY_BF16_BAND": "0.01",
             "CROWDGPT_BROKER_VERIFY_ALLOW_CPU": "1",
+            "CROWDGPT_BROKER_VERIFY_REQUIRED_ACCEPTS": "1",
+            "CROWDGPT_BROKER_VERIFY_MIN_CONTRIB": "10",
+            "CROWDGPT_BROKER_VERIFY_PER_JOB_EVAL": "0",
         })
         self.assertTrue(cfg.enabled)
         self.assertEqual(cfg.scope, "all_solo")
@@ -72,6 +86,9 @@ class TestBrokerVerifyConfig(unittest.TestCase):
         self.assertEqual(cfg.fallback, "reject")
         self.assertAlmostEqual(cfg.bf16_band, 0.01)
         self.assertTrue(cfg.allow_cpu)
+        self.assertEqual(cfg.required_accepts, 1)
+        self.assertEqual(cfg.min_broker_contributions, 10)
+        self.assertFalse(cfg.per_job_eval_windows)
 
 
 class TestBvd1Framing(unittest.TestCase):
@@ -95,7 +112,6 @@ class TestBvd1Framing(unittest.TestCase):
             )
             self.assertEqual(len(streamed), info["totalBytes"])
             self.assertEqual(hashlib.sha256(streamed).hexdigest(), info["sha256"])
-            # Must NOT contain trainer PII anywhere in the wire stream.
             self.assertNotIn(b"alice_private_key_123", streamed)
             self.assertNotIn(b"p_secret_pool", streamed)
             hdr, payload_off = bv.parse_bvd1_prefix(streamed)
@@ -107,76 +123,31 @@ class TestBvd1Framing(unittest.TestCase):
 
 
 class TestEvalSpecDerivation(unittest.TestCase):
-    def test_per_revision_deterministic_and_excludes_train_chunk(self):
+    def test_per_job_salt_prevents_window_disclosure_and_excludes_train_chunk(self):
         key = b"0" * 32
-        s1 = bv.derive_eval_spec(
+        common = dict(
             secret_key=key,
             revision="rev_abc123",
             model_version="v1.7",
             repo_id="CrowdGPT/data",
-            valid_chunks=[10, 20, 30, 40],
-            total_chunks=4,
-            exclude_chunk_idx=None,
+            valid_chunks=[10, 20, 30, 40, 50, 60],
+            total_chunks=6,
             sub_chunk_size=10 * 1024 * 1024,
             tokens_per_sample=4097,
             token_bytes=2,
             seq_len=4096,
             window_count=8,
         )
-        s2 = bv.derive_eval_spec(
-            secret_key=key,
-            revision="rev_abc123",
-            model_version="v1.7",
-            repo_id="CrowdGPT/data",
-            valid_chunks=[10, 20, 30, 40],
-            total_chunks=4,
-            exclude_chunk_idx=999,
-            sub_chunk_size=10 * 1024 * 1024,
-            tokens_per_sample=4097,
-            token_bytes=2,
-            seq_len=4096,
-            window_count=8,
-        )
-        # Same revision -> exact same windows (100% broker base-loss cache hit).
-        self.assertEqual(s1, s2)
-        self.assertEqual(len(s1["windowIndices"]), 8)
-        self.assertEqual(s1["windowIndices"], sorted(set(s1["windowIndices"])))
+        s1 = bv.derive_eval_spec(**common, exclude_chunk_idx=None, job_salt="job_1:aaa")
+        s2 = bv.derive_eval_spec(**common, exclude_chunk_idx=None, job_salt="job_2:bbb")
+        self.assertNotEqual(s1["windowIndices"], s2["windowIndices"])
+        self.assertEqual(s1["sliceSlot"], s1["seed"])
 
-        # If train chunk collides with chosen eval chunk, steps away cleanly.
-        s3 = bv.derive_eval_spec(
-            secret_key=key,
-            revision="rev_abc123",
-            model_version="v1.7",
-            repo_id="CrowdGPT/data",
-            valid_chunks=[10, 20, 30, 40],
-            total_chunks=4,
-            exclude_chunk_idx=s1["chunkIdx"],
-            sub_chunk_size=10 * 1024 * 1024,
-            tokens_per_sample=4097,
-            token_bytes=2,
-            seq_len=4096,
-            window_count=8,
-        )
+        # Steps away if train chunk collides
+        s3 = bv.derive_eval_spec(**common, exclude_chunk_idx=s1["chunkIdx"], job_salt="job_1:aaa")
         self.assertNotEqual(s3["chunkIdx"], s1["chunkIdx"])
 
-        # Different secret key -> unpredictable windows.
-        s4 = bv.derive_eval_spec(
-            secret_key=b"1" * 32,
-            revision="rev_abc123",
-            model_version="v1.7",
-            repo_id="CrowdGPT/data",
-            valid_chunks=[10, 20, 30, 40],
-            total_chunks=4,
-            exclude_chunk_idx=None,
-            sub_chunk_size=10 * 1024 * 1024,
-            tokens_per_sample=4097,
-            token_bytes=2,
-            seq_len=4096,
-            window_count=8,
-        )
-        self.assertNotEqual(s4["windowIndices"], s1["windowIndices"])
-
-    def test_train_eval_spec_stratified(self):
+    def test_train_eval_spec_stratified_and_preserves_slice_target(self):
         spec = bv.derive_train_eval_spec(
             repo_id="CrowdGPT/data",
             chunk_idx=77,
@@ -186,445 +157,427 @@ class TestEvalSpecDerivation(unittest.TestCase):
             seq_len=4096,
             slot=42,
             cohort_mode=True,
-            steps=500,
+            steps=300,
             batch_size=2,
+            slice_steps=500,
+            slice_batch_size=2,
             window_count=4,
         )
         assert spec is not None
         self.assertEqual(spec["windowCount"], 4)
-        self.assertEqual(len(set(spec["windowIndices"])), 4)
-        self.assertTrue(all(0 <= i < 1000 for i in spec["windowIndices"]))
+        self.assertEqual(spec["steps"], 500)
+        self.assertEqual(spec["trainedSteps"], 300)
+        self.assertEqual(spec["sliceSlot"], 42)
+        self.assertTrue(all(0 <= i < 600 for i in spec["windowIndices"]))
+
+
+class TestCanaryStoreAntiWedging(unittest.TestCase):
+    def test_malicious_first_seed_cannot_wedge_honest_brokers(self):
+        """Regression test for FalconDD HIGH #3 (median-of-2 canary wedging)."""
+        store = bv.CanaryStore()
+        key = ("rev_x", 10, 42, (0, 1, 2, 3), "bf16")
+        fake = [9.50, 9.50, 9.50, 9.50]
+        honest1 = [2.70, 2.72, 2.68, 2.71]
+        honest2 = [2.71, 2.71, 2.69, 2.70]
+        honest3 = [2.69, 2.73, 2.67, 2.72]
+
+        # 1. Attacker seeds fake first
+        r1 = store.check_and_record(key, "u:evil", fake, tol=0.15)
+        self.assertTrue(r1["ok"])
+        # 2. Honest #1 submits real value -> disagrees with evil, must NOT be flagged!
+        r2 = store.check_and_record(key, "u:honest1", honest1, tol=0.15)
+        self.assertTrue(r2["ok"])
+        self.assertEqual(r2["status"], "collecting_no_consensus")
+        # 3. Honest #2 arrives -> agrees with honest #1, forms real cluster consensus!
+        r3 = store.check_and_record(key, "u:honest2", honest2, tol=0.15)
+        self.assertTrue(r3["ok"])
+        self.assertEqual(r3["status"], "consensus_formed")
+        # 4. Honest #3 passes cleanly against the honest cluster!
+        r4 = store.check_and_record(key, "u:honest3", honest3, tol=0.15)
+        self.assertTrue(r4["ok"])
+        self.assertEqual(r4["status"], "ok")
+        # 5. Another fake report is NOW decisively caught!
+        r5 = store.check_and_record(key, "u:evil2", fake, tol=0.15)
+        self.assertFalse(r5["ok"])
+        self.assertEqual(r5["status"], "canary_mismatch")
 
 
 class TestBrokerVerifyManager(unittest.TestCase):
     def setUp(self):
-        self.td = tempfile.TemporaryDirectory()
+        self._td = tempfile.TemporaryDirectory()
         self.clock = _FakeClock()
+        self.state_path = str(Path(self._td.name) / "bv_state.json")
         self.cfg = bv.BrokerVerifyConfig(
             enabled=True,
-            scope="adaptive_solo",
-            eval_windows=8,
-            train_windows=4,
+            eval_windows=4,
+            train_windows=2,
             lease_s=120,
             timeout_s=600,
             fallback="adaptive_stats",
             bf16_band=0.005,
             canary_tol=0.15,
             canary_max_mismatches=2,
-            broker_cooldown_s=30,
-            min_vram_gb=4.0,
-            allow_cpu=False,
-            max_jobs=16,
+            broker_cooldown_s=60,
+            release_cooldown_s=120,
+            dispatch_delay_min_s=0.0,
+            dispatch_delay_max_s=0.0,
+            min_vram_gb=3.5,
+            require_auth_broker=True,
+            min_broker_contributions=5,
+            required_accepts=2,
             require_dispute_confirm=True,
-            max_attempts=3,
+            max_attempts=4,
+            per_job_eval_windows=True,
         )
-        self.mgr = bv.BrokerVerifyManager(self.cfg, secret_key=b"k" * 32, clock=self.clock)
+        self.mgr = bv.BrokerVerifyManager(
+            self.cfg,
+            secret_key=b"k" * 32,
+            clock=self.clock,
+            rng=random.Random(123),
+            state_path=self.state_path,
+        )
 
     def tearDown(self):
-        self.td.cleanup()
+        self._td.cleanup()
 
-    def _enqueue_job(self, name: str = "d1.bin", trainer_key: str = "u:trainer1",
-                     trainer_user: str = "trainer1", trainer_ip: str = "10.0.0.1",
-                     rev: str = "rev_001"):
-        p = _write_fake_saved_delta(
-            Path(self.td.name) / name,
-            base_payload=b"SPK3" + os.urandom(256),
+    def _make_delta(self, name: str = "d1.bin") -> Path:
+        return _write_fake_saved_delta(
+            Path(self._td.name) / name,
+            base_payload=b"SPK3" + b"\x11" * 128,
             engram_tail=struct.pack("<I", 0),
-            node_key=trainer_key,
         )
-        pool = {
-            "pool_id": f"pool_{name}",
-            "clients": [trainer_key],
-            "adaptive_solo": True,
-            "chunk_idx": 5,
-            "target_seed": 12345,
-            "target_steps": 500,
-            "round": 60,
-            "weight_step": 6271,
-        }
+
+    def _enqueue(
+        self,
+        *,
+        pool_id: str = "p1",
+        trainer_key: str = "user:alice",
+        trainer_user: str = "alice",
+        trainer_ip: str = "10.0.0.1",
+        delta_path: Path | None = None,
+        revision: str = "rev_1",
+    ) -> bv.BrokerVerifyJob:
+        dp = delta_path or self._make_delta(f"{pool_id}.bin")
         job = self.mgr.enqueue(
-            pool=pool,
+            pool={"pool_id": pool_id, "adaptive_solo": True, "clients": [trainer_key], "chunk_idx": 1, "target_seed": 7},
             trainer_key=trainer_key,
             trainer_user=trainer_user,
             trainer_ip=trainer_ip,
-            delta_path=str(p),
+            delta_path=str(dp),
             delta_weight=1.0,
-            weights_meta={"source": "huggingface", "repo": "CrowdGPT/Crowd-v1.7", "revision": rev, "step": 6271},
+            weights_meta={"revision": revision, "step": 100},
             model_version="v1.7",
             model_size=1024,
             engram_params=0,
-            engram_dim=512,
+            engram_dim=64,
             engram_buckets=0,
-            model_config={"maxSeqLen": 4096},
-            round_num=60,
-            global_step=6271,
+            model_config={"maxSeqLen": 64},
+            round_num=5,
+            global_step=100,
             dataset_repo="CrowdGPT/data",
-            valid_chunks=[1, 2, 3, 4, 5, 6, 7, 8],
-            total_chunks=8,
-            sub_chunk_size=10 * 1024 * 1024,
-            tokens_per_sample=4097,
+            valid_chunks=[1, 2, 3, 4, 5],
+            total_chunks=5,
+            sub_chunk_size=1024 * 1024,
+            tokens_per_sample=65,
             token_bytes=2,
-            seq_len=4096,
-            train_steps=500,
+            seq_len=64,
+            train_steps=100,
             train_batch_size=2,
+            slice_steps=500,
+            slice_batch_size=2,
         )
-        self.assertIsNotNone(job)
+        assert job is not None
         return job
 
-    def test_actor_and_ip_isolation_and_capability_checks(self):
-        self._enqueue_job()
-        # Same trainer key -> refused
-        self.assertIsNone(self.mgr.lease_next(
-            broker_key="u:trainer1", broker_user="trainer1", broker_ip="10.0.0.99",
-            backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL,
-        ))
-        # Different key, same IP (Sybil on same NAT) -> refused
-        self.assertIsNone(self.mgr.lease_next(
-            broker_key="u:sybil", broker_user="sybil", broker_ip="10.0.0.1",
-            backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL,
-        ))
-        # Missing protocol header -> refused
-        self.assertIsNone(self.mgr.lease_next(
-            broker_key="u:honest", broker_user="honest", broker_ip="10.0.0.2",
-            backend="CUDA", vram_gb=16.0, protocol_header="",
-        ))
-        # CPU disallowed by config -> refused
-        self.assertIsNone(self.mgr.lease_next(
-            broker_key="u:honest", broker_user="honest", broker_ip="10.0.0.2",
-            backend="CPU", vram_gb=64.0, protocol_header=bv.PROTOCOL,
-        ))
-        # Byzantine-flagged broker -> refused
-        self.assertIsNone(self.mgr.lease_next(
-            broker_key="u:honest", broker_user="honest", broker_ip="10.0.0.2",
-            backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL, byzantine_flags=1,
-        ))
-        # Independent clean GPU broker -> leased!
-        task = self.mgr.lease_next(
-            broker_key="u:honest", broker_user="honest", broker_ip="10.0.0.2",
-            backend="ROCM", vram_gb=32.0, protocol_header=bv.PROTOCOL,
+    def _lease(
+        self,
+        broker_key: str,
+        broker_user: str | None,
+        broker_ip: str,
+        *,
+        backend: str = "CUDA",
+        vram_gb: float = 16.0,
+        contributions: int = 20,
+        byzantine_flags: int = 0,
+    ):
+        return self.mgr.lease_next(
+            broker_key=broker_key,
+            broker_user=broker_user,
+            broker_ip=broker_ip,
+            backend=backend,
+            vram_gb=vram_gb,
+            protocol_header=bv.PROTOCOL,
+            byzantine_flags=byzantine_flags,
+            broker_contributions=contributions,
         )
-        self.assertIsNotNone(task)
-        self.assertEqual(task["taskType"], "verify_delta")
-        self.assertEqual(task["protocol"], bv.PROTOCOL)
-        self.assertEqual(task["eval"]["windowCount"], 8)
-        self.assertEqual(task["trainEval"]["windowCount"], 4)
 
-    def test_fast_path_accept_and_cooldown(self):
-        job = self._enqueue_job("d_ok.bin")
-        task = self.mgr.lease_next(
-            broker_key="u:b1", broker_user="b1", broker_ip="10.0.0.2",
-            backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL,
+    def test_veteran_auth_isolation_and_release_anti_spin(self):
+        job = self._enqueue()
+        # Anonymous broker blocked
+        self.assertIsNone(self._lease("ip:10.0.0.9", None, "10.0.0.9", contributions=100))
+        # Brand-new account (< 5 contributions) blocked
+        self.assertIsNone(self._lease("user:newbie", "newbie", "10.0.0.8", contributions=2))
+        # Same user or same IP as trainer blocked
+        self.assertIsNone(self._lease("user:alice:dev2", "alice", "10.0.0.2"))
+        self.assertIsNone(self._lease("user:bob", "bob", "10.0.0.1"))
+        # Flagged broker blocked
+        self.assertIsNone(self._lease("user:bad", "bad", "10.0.0.7", byzantine_flags=1))
+
+        # Eligible veteran leases job, then releases it
+        t1 = self._lease("user:bob:dev1", "bob", "10.0.0.2")
+        self.assertIsNotNone(t1)
+        self.assertTrue(self.mgr.release_lease(job.job_id, "user:bob:dev1"))
+
+        # Bob cannot spin-lease on another device key OR same IP during release cooldown
+        self.assertIsNone(self._lease("user:bob:dev2", "bob", "10.0.0.99"))
+        self.assertIsNone(self._lease("user:charlie", "charlie", "10.0.0.2"))
+        # Even after cooldown expires, Bob's user and IP remain excluded from THAT job
+        self.clock.advance(200)
+        self.assertIsNone(self._lease("user:bob:dev2", "bob", "10.0.0.99"))
+        self.assertIsNone(self._lease("user:charlie", "charlie", "10.0.0.2"))
+        # Independent veteran Dave can lease it
+        t2 = self._lease("user:dave", "dave", "10.0.0.4")
+        self.assertIsNotNone(t2)
+
+    def test_randomized_leasing_and_dispatch_holdback(self):
+        cfg = bv.BrokerVerifyConfig(
+            enabled=True, eval_windows=4, train_windows=0,
+            dispatch_delay_min_s=10.0, dispatch_delay_max_s=10.0,
+            require_auth_broker=True, min_broker_contributions=5,
+            broker_cooldown_s=0,
         )
-        assert task is not None
-        # Only lease holder can download delta
-        self.assertIsNotNone(self.mgr.authorize_delta_download(job.job_id, "u:b1"))
-        self.assertIsNone(self.mgr.authorize_delta_download(job.job_id, "u:other"))
-
-        base = [2.70, 2.75, 2.68, 2.81, 2.64, 2.73, 2.69, 2.77]
-        cand = [x - 0.001 for x in base]
-        res = self.mgr.submit_result(
-            job_id=job.job_id,
-            broker_key="u:b1",
-            broker_user="b1",
-            broker_ip="10.0.0.2",
-            payload={
-                "verifyJobId": job.job_id,
-                "deltaSha256": job.delta_sha256,
-                "baseLosses": base,
-                "candLosses": cand,
-                "trainBaseLosses": [2.80, 2.85, 2.78, 2.90],
-                "trainCandLosses": [2.72, 2.76, 2.69, 2.78],
-                "evalSeconds": 3.2,
-                "backend": "CUDA",
-                "precision": "bf16",
-                "engine": "crowdgpt-v2/0.1.7",
-            },
-        )
-        self.assertEqual(res["outcome"], "accepted")
-        self.assertLess(res["vote"].train_delta, -0.05)
-        self.assertEqual(self.mgr.protected_paths(), set())
-
-        # Cooldown stops same broker from immediately getting a 2nd verify job.
-        self._enqueue_job("d_ok2.bin")
-        self.assertIsNone(self.mgr.lease_next(
-            broker_key="u:b1", broker_user="b1", broker_ip="10.0.0.2",
-            backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL,
+        mgr = bv.BrokerVerifyManager(cfg, secret_key=b"r" * 32, clock=self.clock, rng=random.Random(7))
+        ids = []
+        for i in range(6):
+            dp = self._make_delta(f"rand_{i}.bin")
+            j = mgr.enqueue(
+                pool={"pool_id": f"p{i}", "adaptive_solo": True, "clients": [f"u:t{i}"], "chunk_idx": 1},
+                trainer_key=f"u:t{i}", trainer_user=f"t{i}", trainer_ip=f"10.1.0.{i+1}",
+                delta_path=str(dp), delta_weight=1.0, weights_meta={"revision": "rev_r", "step": 10},
+                model_version="v1.7", model_size=1024, engram_params=0, engram_dim=64, engram_buckets=0,
+                model_config={"maxSeqLen": 64}, round_num=1, global_step=10, dataset_repo="d",
+                valid_chunks=[1, 2, 3, 4], total_chunks=4, sub_chunk_size=1024 * 1024,
+                tokens_per_sample=65, token_bytes=2, seq_len=64, train_steps=50, train_batch_size=2,
+            )
+            assert j is not None
+            ids.append(j.job_id)
+        # Immediately after enqueue: held back by dispatch_delay_min_s = 10s
+        self.assertIsNone(mgr.lease_next(
+            broker_key="u:b0", broker_user="b0", broker_ip="10.2.0.1",
+            backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL, broker_contributions=10,
         ))
-        self.clock.advance(31.0)
-        self.assertIsNotNone(self.mgr.lease_next(
-            broker_key="u:b1", broker_user="b1", broker_ip="10.0.0.2",
-            backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL,
-        ))
+        self.clock.advance(11.0)
+        picked = []
+        for i in range(6):
+            t = mgr.lease_next(
+                broker_key=f"u:b{i}", broker_user=f"b{i}", broker_ip=f"10.2.0.{i+1}",
+                backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL, broker_contributions=10,
+            )
+            assert t is not None
+            picked.append(t["verifyJobId"])
+        # Not FIFO order!
+        self.assertNotEqual(picked, ids)
+        self.assertEqual(set(picked), set(ids))
 
-    def test_poisoned_delta_requires_independent_2_broker_confirmation(self):
-        job = self._enqueue_job("d_poison.bin")
-        base = [2.70, 2.75, 2.68, 2.81, 2.64, 2.73, 2.69, 2.77]
-        poisoned = [x + 0.35 for x in base]
-
-        # Broker 1 rejects -> disputed (NOT discarded yet!)
-        t1 = self.mgr.lease_next(
-            broker_key="u:b1", broker_user="b1", broker_ip="10.0.0.2",
-            backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL,
-        )
+    def test_two_broker_accept_and_per_job_canary_outlier_resolution(self):
+        job = self._enqueue()
+        # Broker #1 (malicious) fabricates baseLosses = 9.0 and rubber-stamps cand = base
+        t1 = self._lease("user:evil", "evil", "10.0.0.2")
         assert t1 is not None
         r1 = self.mgr.submit_result(
-            job_id=job.job_id, broker_key="u:b1", broker_user="b1", broker_ip="10.0.0.2",
-            payload={"deltaSha256": job.delta_sha256, "baseLosses": base, "candLosses": poisoned, "evalSeconds": 2.5},
+            job_id=job.job_id, broker_key="user:evil", broker_user="evil", broker_ip="10.0.0.2",
+            payload={
+                "verifyJobId": job.job_id, "deltaSha256": job.delta_sha256,
+                "baseLosses": [9.0, 9.0, 9.0, 9.0], "candLosses": [9.0, 9.0, 9.0, 9.0],
+                "evalSeconds": 0.1, "backend": "CUDA", "precision": "bf16",
+            },
         )
+        # Single vote NEVER accepts under default required_accepts=2!
         self.assertEqual(r1["outcome"], "disputed")
-        self.assertIn(job.delta_path, self.mgr.protected_paths())
 
-        # Broker 1 cannot re-lease its own disputed job even after cooldown!
-        self.clock.advance(60.0)
-        self.assertIsNone(self.mgr.lease_next(
-            broker_key="u:b1", broker_user="b1", broker_ip="10.0.0.2",
-            backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL,
-        ))
-
-        # Independent Broker 2 confirms regression -> confirmed rejected!
-        t2 = self.mgr.lease_next(
-            broker_key="u:b2", broker_user="b2", broker_ip="10.0.0.3",
-            backend="VULKAN", vram_gb=12.0, protocol_header=bv.PROTOCOL,
-        )
+        # Broker #2 (honest) evaluates real base=2.80, cand=3.30 (poisoned -> reject!)
+        t2 = self._lease("user:bob", "bob", "10.0.0.3")
         assert t2 is not None
         r2 = self.mgr.submit_result(
-            job_id=job.job_id, broker_key="u:b2", broker_user="b2", broker_ip="10.0.0.3",
-            payload={"deltaSha256": job.delta_sha256, "baseLosses": base, "candLosses": poisoned, "evalSeconds": 4.0},
+            job_id=job.job_id, broker_key="user:bob", broker_user="bob", broker_ip="10.0.0.3",
+            payload={
+                "verifyJobId": job.job_id, "deltaSha256": job.delta_sha256,
+                "baseLosses": [2.80, 2.82, 2.79, 2.81], "candLosses": [3.30, 3.35, 3.28, 3.32],
+                "evalSeconds": 2.1, "backend": "CUDA", "precision": "bf16",
+            },
         )
-        self.assertEqual(r2["outcome"], "rejected")
-        self.assertEqual(len(r2["job"].votes), 2)
+        # baseLosses disagree (9.0 vs 2.8) -> canary dispute, zero strikes yet, escalate to #3!
+        self.assertEqual(r2["outcome"], "disputed")
+        self.assertEqual(r2.get("reason"), "canary_dispute")
+        self.assertEqual(self.mgr._broker_canary_mismatches.get("u:bob", 0), 0)
 
-    def test_malicious_broker_false_reject_overturned_by_tie_breaker(self):
-        job = self._enqueue_job("d_grief.bin")
-        base = [2.70, 2.75, 2.68, 2.81, 2.64, 2.73, 2.69, 2.77]
-        honest = [x - 0.002 for x in base]
-        fake_bad = [x + 0.50 for x in base]
+        # Broker #3 (honest) agrees with Bob on base=2.80 and cand=3.30 (poisoned!)
+        t3 = self._lease("user:carol", "carol", "10.0.0.4")
+        assert t3 is not None
+        r3 = self.mgr.submit_result(
+            job_id=job.job_id, broker_key="user:carol", broker_user="carol", broker_ip="10.0.0.4",
+            payload={
+                "verifyJobId": job.job_id, "deltaSha256": job.delta_sha256,
+                "baseLosses": [2.81, 2.81, 2.80, 2.82], "candLosses": [3.31, 3.34, 3.29, 3.33],
+                "evalSeconds": 1.9, "backend": "ROCM", "precision": "bf16",
+            },
+        )
+        # Confirmed rejected by 2 honest brokers; evil gets the ONLY canary strike; only bob+carol credited!
+        self.assertEqual(r3["outcome"], "rejected")
+        self.assertEqual(self.mgr._broker_canary_mismatches.get("u:evil", 0), 1)
+        self.assertEqual(self.mgr._broker_canary_mismatches.get("u:bob", 0), 0)
+        self.assertEqual(self.mgr._broker_canary_mismatches.get("u:carol", 0), 0)
+        self.assertEqual(set(r3["creditedUsers"]), {"bob", "carol"})
 
-        # Malicious Broker 1 falsely reports high cand loss
-        self.mgr.lease_next(broker_key="u:grief", broker_user="grief", broker_ip="10.0.0.9",
-                            backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL)
+    def test_single_griefer_reject_cannot_destroy_honest_delta_at_round_end(self):
+        """Regression test for FalconDD MEDIUM #6."""
+        job = self._enqueue()
+        t1 = self._lease("user:griefer", "griefer", "10.0.0.5")
+        assert t1 is not None
         r1 = self.mgr.submit_result(
-            job_id=job.job_id, broker_key="u:grief", broker_user="grief", broker_ip="10.0.0.9",
-            payload={"deltaSha256": job.delta_sha256, "baseLosses": base, "candLosses": fake_bad},
+            job_id=job.job_id, broker_key="user:griefer", broker_user="griefer", broker_ip="10.0.0.5",
+            payload={
+                "verifyJobId": job.job_id, "deltaSha256": job.delta_sha256,
+                "baseLosses": [2.80, 2.80, 2.80, 2.80], "candLosses": [3.50, 3.50, 3.50, 3.50],
+                "evalSeconds": 1.0, "backend": "CUDA", "precision": "bf16",
+            },
         )
         self.assertEqual(r1["outcome"], "disputed")
+        # Round ends before a 2nd broker can confirm -> unconfirmed 1-vote reject falls back safely!
+        drained = self.mgr.drain_round_end()
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["action"], "fallback_accept")
 
-        # Honest Broker 2 accepts -> 1-1 split -> disputed for 3rd tie-breaker
-        self.mgr.lease_next(broker_key="u:h2", broker_user="h2", broker_ip="10.0.0.10",
-                            backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL)
-        r2 = self.mgr.submit_result(
-            job_id=job.job_id, broker_key="u:h2", broker_user="h2", broker_ip="10.0.0.10",
-            payload={"deltaSha256": job.delta_sha256, "baseLosses": base, "candLosses": honest},
+    def test_trainer_queue_cap_and_state_persistence_across_restart(self):
+        # Trainer alice can queue up to max_jobs_per_trainer=4; 5th is capped and counted
+        for i in range(4):
+            self.assertIsNotNone(self._enqueue(pool_id=f"pa{i}"))
+        extra = self.mgr.enqueue(
+            pool={"pool_id": "pa4", "adaptive_solo": True, "clients": ["user:alice"], "chunk_idx": 1},
+            trainer_key="user:alice", trainer_user="alice", trainer_ip="10.0.0.1",
+            delta_path=str(self._make_delta("pa4.bin")), delta_weight=1.0,
+            weights_meta={"revision": "rev_1", "step": 100}, model_version="v1.7",
+            model_size=1024, engram_params=0, engram_dim=64, engram_buckets=0,
+            model_config={"maxSeqLen": 64}, round_num=5, global_step=100, dataset_repo="d",
+            valid_chunks=[1, 2, 3], total_chunks=3, sub_chunk_size=1024 * 1024,
+            tokens_per_sample=65, token_bytes=2, seq_len=64, train_steps=50, train_batch_size=2,
         )
-        self.assertEqual(r2["outcome"], "disputed")
+        self.assertIsNone(extra)
+        self.assertEqual(self.mgr.summary()["counters"]["skippedTrainerCap"], 1)
 
-        # Honest Broker 3 accepts -> 2/3 majority -> ACCEPTED!
-        self.mgr.lease_next(broker_key="u:h3", broker_user="h3", broker_ip="10.0.0.11",
-                            backend="ROCM", vram_gb=32.0, protocol_header=bv.PROTOCOL)
-        r3 = self.mgr.submit_result(
-            job_id=job.job_id, broker_key="u:h3", broker_user="h3", broker_ip="10.0.0.11",
-            payload={"deltaSha256": job.delta_sha256, "baseLosses": base, "candLosses": honest},
-        )
-        self.assertEqual(r3["outcome"], "accepted")
-
-    def test_canary_consensus_catches_and_suspends_faking_broker(self):
-        base = [2.70, 2.75, 2.68, 2.81, 2.64, 2.73, 2.69, 2.77]
-        cand = [x - 0.001 for x in base]
-        # Two honest brokers establish revision canary consensus.
-        for i, (bk, ip) in enumerate([("b1", "10.0.1.1"), ("b2", "10.0.1.2")]):
-            j = self._enqueue_job(f"c_{i}.bin", rev="rev_canary")
-            self.mgr.lease_next(broker_key=f"u:{bk}", broker_user=bk, broker_ip=ip,
-                                backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL)
-            r = self.mgr.submit_result(
-                job_id=j.job_id, broker_key=f"u:{bk}", broker_user=bk, broker_ip=ip,
-                payload={"deltaSha256": j.delta_sha256, "baseLosses": base, "candLosses": cand},
-            )
-            self.assertEqual(r["outcome"], "accepted")
-
-        # Lying broker fabricates baseLosses far from consensus -> caught!
-        for k in range(2):
-            j_bad = self._enqueue_job(f"c_bad_{k}.bin", rev="rev_canary")
-            t = self.mgr.lease_next(broker_key="u:liar", broker_user="liar", broker_ip="10.0.9.9",
-                                    backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL)
-            self.assertIsNotNone(t)
-            fake_base = [4.50] * 8
-            r_bad = self.mgr.submit_result(
-                job_id=j_bad.job_id, broker_key="u:liar", broker_user="liar", broker_ip="10.0.9.9",
-                payload={"deltaSha256": j_bad.delta_sha256, "baseLosses": fake_base, "candLosses": fake_base},
-            )
-            self.assertEqual(r_bad["outcome"], "canary_rejected")
-            # Re-queued so an honest broker can still verify it.
-            self.assertIn(j_bad.delta_path, self.mgr.protected_paths())
-
-        # After canary_max_mismatches=2, liar is suspended from receiving further broker jobs.
-        self.assertIsNone(self.mgr.lease_next(
-            broker_key="u:liar", broker_user="liar", broker_ip="10.0.9.9",
-            backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL,
-        ))
-
-    def test_lease_expiry_and_timeout_fallback_never_accepts_disputed_reject(self):
-        j1 = self._enqueue_job("t1.bin")
-        j2 = self._enqueue_job("t2.bin")
-
-        # Lease j1 and let broker die without submitting -> lease expires & re-queues.
-        t1 = self.mgr.lease_next(broker_key="u:dead", broker_user="dead", broker_ip="10.0.2.1",
-                                 backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL)
-        assert t1 is not None
-        self.clock.advance(125.0)
-        self.assertEqual(self.mgr.tick(), [])  # lease expired, job still within timeout_s=600
-        # Different broker can now pick up j1
-        t1b = self.mgr.lease_next(broker_key="u:b_ok", broker_user="b_ok", broker_ip="10.0.2.2",
-                                  backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL)
-        assert t1b is not None
-        self.assertEqual(t1b["verifyJobId"], j1.job_id)
-
-        # Broker rejects j1 -> disputed; j2 gets no broker at all.
-        base = [2.70] * 8
-        self.mgr.submit_result(
-            job_id=j1.job_id, broker_key="u:b_ok", broker_user="b_ok", broker_ip="10.0.2.2",
-            payload={"deltaSha256": j1.delta_sha256, "baseLosses": base, "candLosses": [3.50] * 8},
-        )
-        # Advance past timeout_s=600:
-        #   - j1 already has a reject vote -> MUST timeout_reject (never silently accept suspect delta!)
-        #   - j2 had 0 brokers available -> fallback_accept (adaptive_stats)
-        self.clock.advance(500.0)
-        actions = {a["job"].job_id: a["action"] for a in self.mgr.tick()}
-        self.assertEqual(actions[j1.job_id], "timeout_reject")
-        self.assertEqual(actions[j2.job_id], "fallback_accept")
-        self.assertEqual(self.mgr.protected_paths(), set())
+        # Simulate coordinator restart: new manager restores all 4 surviving jobs from disk!
+        mgr2 = bv.BrokerVerifyManager(self.cfg, clock=self.clock, state_path=self.state_path)
+        restored = mgr2.restore_state()
+        self.assertEqual(restored, 4)
+        self.assertEqual(mgr2.summary()["pendingJobs"], 4)
 
 
-class ServerBrokerVerifyIntegrationTests(unittest.TestCase):
-    """End-to-end integration tests wiring broker_verify into crowdgpt_server.server."""
+class ServerBrokerVerifyRouteTests(unittest.TestCase):
+    """Route-level HTTP tests against server.app (skipped in stdlib-only environments)."""
 
-    def test_server_adaptive_solo_queues_and_finalizes_via_broker(self):
+    @classmethod
+    def setUpClass(cls):
         try:
-            from unittest import mock
-            import torch
-            from crowdgpt_server import adaptive_replication as AR
+            from starlette.testclient import TestClient
             from crowdgpt_server import server
-        except ImportError as exc:
-            self.skipTest(f"full server dependencies unavailable: {exc}")
+        except Exception as exc:
+            raise unittest.SkipTest(f"FastAPI/server runtime unavailable: {exc}")
+        cls.TestClient = TestClient
+        cls.server = server
 
-        model_size = 64
-        vec = torch.zeros(model_size, dtype=torch.float32)
-        for b in range(16):
-            vec[b * 4] = 0.5 + 0.05 * b
-        nz = [i for i in range(model_size) if vec[i].item() != 0.0]
-        vals = [vec[i].item() for i in nz]
-        good_norm = float(torch.linalg.norm(vec.to(torch.bfloat16).float()).item())
-        good_bands = [
-            float(torch.linalg.norm(vec[b * 4:(b + 1) * 4].to(torch.bfloat16).float()).item())
-            for b in range(16)
-        ]
+    def test_verify_routes_delta_submit_release_and_ban_gate(self):
+        srv = self.server
+        client = self.TestClient(srv.app)
+        orig_mgr = srv.BROKER_VERIFIER
+        orig_finalize = srv._finalize_broker_verify_job
+        orig_credit = srv._credit_broker_verification
+        finalized: list[tuple[str, str]] = []
+        credited: list[str] = []
 
-        ref = AR.PairedRefStats(model_size=model_size, max_entries=16, profile_bands=16)
-        ref.record(norm=good_norm, opt_steps=100, band_norms=good_bands)
-        ref.record(norm=good_norm * 1.01, opt_steps=100, band_norms=good_bands)
-        ar_cfg = AR.AdaptiveConfig(
-            enabled=True, min_streak=5, min_rate=0.25, solo_weight=1.0,
-            max_norm_ratio=4.0, min_profile_cos=0.70, min_fleet_cos=-0.02,
-            max_fleet_cos=0.95, min_ref_pools=2,
-        )
-        bv_mgr = bv.BrokerVerifyManager(
-            bv.BrokerVerifyConfig(
-                enabled=True, scope="adaptive_solo", eval_windows=4, train_windows=2,
-                allow_cpu=True, min_vram_gb=0.0, require_dispute_confirm=True,
-            ),
-            secret_key=b"s" * 32,
-        )
-        fake_users = {
-            "users": {
-                "trainer-1": {
-                    "uuid": "trainer-1", "username": "trainer",
-                    "stats": {"contributions": 20, "byzantine_flags": 0},
-                },
-                "broker-1": {
-                    "uuid": "broker-1", "username": "broker",
-                    "stats": {"contributions": 10, "byzantine_flags": 0},
-                },
-            },
-            "tokens": {},
-        }
-
-        with tempfile.TemporaryDirectory() as tmp:
-            # Build a real SPK1 saved delta file.
-            import numpy as np
-            idx_np = np.asarray(nz, dtype=np.uint32)
-            val_np = torch.tensor(vals, dtype=torch.bfloat16).view(torch.int16).numpy().astype(np.uint16)
-            spk1_block = b"SPK1" + struct.pack("<II", len(nz), model_size) + idx_np.tobytes() + val_np.tobytes()
-            delta_path = Path(tmp) / "delta_bv_int.bin"
-            _write_fake_saved_delta(
-                delta_path,
-                base_payload=spk1_block,
+        with tempfile.TemporaryDirectory() as td:
+            dp = _write_fake_saved_delta(
+                Path(td) / "route_delta.bin",
+                base_payload=b"SPK3" + b"\x22" * 64,
                 engram_tail=struct.pack("<I", 0),
-                node_key="user:trainer-1",
-                model_size=model_size,
+                node_key="trainer_secret_id",
             )
-            pool = {
-                "pool_id": "p_bv_int",
-                "clients": ["user:trainer-1"],
-                "deltas": {"user:trainer-1": str(delta_path)},
-                "adaptive_solo": True,
-                "chunk_idx": 2,
-                "target_seed": 77,
-                "target_steps": 800,
-                "round": 1,
-                "weight_step": 10,
-                "pinned_hf": {"source": "huggingface", "repo": "CrowdGPT/Crowd-v1.7", "revision": "rev_int_1", "step": 10},
-            }
-            ready_sink = []
-            with (
-                mock.patch.object(server, "MODEL_SIZE", model_size),
-                mock.patch.object(server, "ADAPTIVE_CFG", ar_cfg),
-                mock.patch.object(server, "_ADAPTIVE_REF", ref),
-                mock.patch.object(server, "BROKER_VERIFIER", bv_mgr),
-                mock.patch.object(server, "users_db", fake_users),
-                mock.patch.object(server, "save_users_db", lambda: None),
-                mock.patch.object(server, "CROWDGPT_AGG_MODE", "round"),
-                mock.patch.object(server, "ready_pools", ready_sink),
-                mock.patch.object(server, "dataset_info", {"validChunkIndices": [1, 2, 3, 4], "totalChunks": 4}),
-                mock.patch.object(server, "_adaptive_fleet_ref", lambda: (None, 0, None)),
-                mock.patch.object(server, "_client_ip_for", lambda ck: "10.1.1.1" if "trainer" in ck else "10.1.1.2"),
-            ):
-                survivors = server._run_adaptive_solo_check(pool)
-                # Queued for broker verify instead of immediate apply/credit.
-                self.assertIsNone(survivors)
-                self.assertTrue(pool.get("broker_verify_pending"))
-                self.assertEqual(fake_users["users"]["trainer-1"]["stats"]["contributions"], 20)
-                self.assertTrue(delta_path.exists())
+            cfg = bv.BrokerVerifyConfig(
+                enabled=True, eval_windows=4, train_windows=0,
+                dispatch_delay_min_s=0.0, dispatch_delay_max_s=0.0,
+                require_auth_broker=False, min_broker_contributions=0,
+                broker_cooldown_s=0, release_cooldown_s=0,
+                required_accepts=2,
+            )
+            mgr = bv.BrokerVerifyManager(cfg, secret_key=b"s" * 32)
+            job = mgr.enqueue(
+                pool={"pool_id": "p_route", "adaptive_solo": True, "clients": ["u:trainer"], "chunk_idx": 1},
+                trainer_key="u:trainer", trainer_user="trainer", trainer_ip="10.9.0.1",
+                delta_path=str(dp), delta_weight=1.0, weights_meta={"revision": "rev_rt", "step": 5},
+                model_version="v1.7", model_size=1024, engram_params=0, engram_dim=64, engram_buckets=0,
+                model_config={"maxSeqLen": 64}, round_num=1, global_step=5, dataset_repo="d",
+                valid_chunks=[1, 2, 3], total_chunks=3, sub_chunk_size=1024 * 1024,
+                tokens_per_sample=65, token_bytes=2, seq_len=64, train_steps=10, train_batch_size=2,
+            )
+            assert job is not None
 
-                # Broker leases job and submits an honest passing verdict.
-                task = bv_mgr.lease_next(
-                    broker_key="user:broker-1", broker_user="broker-1", broker_ip="10.1.1.2",
-                    backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL,
+            srv.BROKER_VERIFIER = mgr
+            srv._finalize_broker_verify_job = lambda j, out, vote=None: finalized.append((j.job_id, out))
+            srv._credit_broker_verification = lambda u: credited.append(str(u))
+            orig_key_fn = srv.get_client_key
+            orig_uid_fn = srv._user_id_from_key
+            orig_ip_fn = srv.get_client_ip
+            active_actor = {"key": "user:b1", "uid": "b1", "ip": "10.9.0.2"}
+            srv.get_client_key = lambda req: active_actor["key"]
+            srv._user_id_from_key = lambda ck: active_actor["uid"]
+            srv.get_client_ip = lambda req: active_actor["ip"]
+            try:
+                # Unauthorized download without active lease -> 403
+                r_unauth = client.get(f"/fl/verify/delta/{job.job_id}")
+                self.assertEqual(r_unauth.status_code, 403)
+
+                # Lease #1 -> download anonymized BVD1 -> release cleanly
+                t1 = mgr.lease_next(
+                    broker_key="user:b1", broker_user="b1", broker_ip="10.9.0.2",
+                    backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL, broker_contributions=10,
                 )
-                self.assertIsNotNone(task)
-                res = bv_mgr.submit_result(
-                    job_id=task["verifyJobId"],
-                    broker_key="user:broker-1",
-                    broker_user="broker-1",
-                    broker_ip="10.1.1.2",
-                    payload={
-                        "deltaSha256": task["delta"]["sha256"],
-                        "baseLosses": [2.70, 2.71, 2.69, 2.72],
-                        "candLosses": [2.69, 2.70, 2.68, 2.71],
-                        "trainBaseLosses": [2.80, 2.81],
-                        "trainCandLosses": [2.71, 2.72],
-                        "evalSeconds": 2.1,
+                self.assertIsNotNone(t1)
+                r_dl = client.get(f"/fl/verify/delta/{job.job_id}")
+                self.assertEqual(r_dl.status_code, 200)
+                self.assertEqual(r_dl.headers.get("X-Delta-Sha256"), job.delta_sha256)
+                self.assertNotIn(b"trainer_secret_id", r_dl.content)
+
+                r_rel = client.post("/fl/verify/release", json={"verifyJobId": job.job_id})
+                self.assertEqual(r_rel.status_code, 200)
+                self.assertTrue(r_rel.json()["released"])
+
+                # Two independent brokers submit agreeing accepts -> finalized synchronously & credited!
+                for bkey, buid, bip in [("user:b2", "b2", "10.9.0.3"), ("user:b3", "b3", "10.9.0.4")]:
+                    active_actor.update({"key": bkey, "uid": buid, "ip": bip})
+                    tk = mgr.lease_next(
+                        broker_key=bkey, broker_user=buid, broker_ip=bip,
+                        backend="CUDA", vram_gb=16.0, protocol_header=bv.PROTOCOL, broker_contributions=10,
+                    )
+                    self.assertIsNotNone(tk)
+                    r_sub = client.post("/fl/verify/submit", json={
+                        "verifyJobId": job.job_id,
+                        "deltaSha256": job.delta_sha256,
+                        "baseLosses": [2.80, 2.81, 2.79, 2.80],
+                        "candLosses": [2.79, 2.80, 2.78, 2.79],
+                        "evalSeconds": 1.5,
                         "backend": "CUDA",
                         "precision": "bf16",
-                        "engine": "crowdgpt-v2/0.1.7",
-                    },
-                )
-                self.assertEqual(res["outcome"], "accepted")
-                server._credit_broker_verification("broker-1")
-                server._finalize_broker_verify_job(res["job"], "accepted", vote=res["vote"])
+                    })
+                    self.assertEqual(r_sub.status_code, 200)
 
-                self.assertEqual(fake_users["users"]["trainer-1"]["stats"]["contributions"], 21)
-                self.assertEqual(fake_users["users"]["broker-1"]["stats"]["brokerVerifications"], 1)
-                self.assertEqual(len(ready_sink), 1)
-                self.assertEqual(ready_sink[0]["pool_id"], "p_bv_int")
+                self.assertEqual(finalized, [(job.job_id, "accepted")])
+                self.assertEqual(set(credited), {"b2", "b3"})
+            finally:
+                srv.BROKER_VERIFIER = orig_mgr
+                srv._finalize_broker_verify_job = orig_finalize
+                srv._credit_broker_verification = orig_credit
+                srv.get_client_key = orig_key_fn
+                srv._user_id_from_key = orig_uid_fn
+                srv.get_client_ip = orig_ip_fn
 
 
 if __name__ == "__main__":

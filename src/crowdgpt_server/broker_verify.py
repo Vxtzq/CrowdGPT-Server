@@ -1,27 +1,32 @@
 """Volunteer Broker-GPU sparse-delta verification (broker-verify-v1).
 
 Replaces unmeasured CPU-only acceptance on solo pools with fast forward-only
-held-out loss verification executed on a randomly selected volunteer GPU:
+held-out loss verification executed on independent veteran volunteer GPUs:
 
-  1. A trainer finishes its task immediately with zero matchmaking wait and
-     uploads its compact SPK3 (~90 MiB) + engram delta.
+  1. A trainer finishes its task with zero matchmaking wait and uploads its
+     compact SPK3 (~90 MiB) + engram delta.
   2. CPU statistical guardrails (`adaptive_replication.evaluate_solo_stats`)
      reject obvious NaN/norm/profile faults immediately at zero egress cost.
-  3. Eligible deltas are queued here while the trainer is immediately released
-     to start its next task.
-  4. When an independent, capable online volunteer polls `/fl/task`, the
-     coordinator leases a lightweight `taskType="verify_delta"` job (~2-4 s of
-     GPU forward-only compute, zero backward/optimizer state, ~2.5 GiB VRAM).
+  3. Eligible deltas are queued (and persisted atomically to disk) while the
+     trainer is immediately released to start its next task. Each job receives
+     fresh, unpredictable per-job held-out eval windows (no shared per-revision
+     window disclosure) and a randomized dispatch hold-back delay.
+  4. When an independent, authenticated veteran volunteer (`contributions >= N`,
+     `byzantine_flags == 0`, GPU VRAM >= 3.5 GiB) polls `/fl/task`, the
+     coordinator randomly assigns an eligible `taskType="verify_delta"` job
+     and enforces cooldowns across user, IP, and client key on lease, release,
+     and expiry.
   5. The broker downloads the anonymized `BVD1` binary stream (trainer metadata
-     stripped), evaluates the pinned HF base weights and the candidate weights
-     (`base + delta`) on the exact same server-chosen held-out windows (plus
-     optional random windows from the trainer's own shard as `ΔL_train`
-     telemetry), and submits per-window losses to `/fl/verify/submit`.
-  6. The coordinator checks the broker's `baseLosses` against a per-revision
-     canary consensus (catching faking brokers), evaluates the candidate via
-     `solo_check.judge_paired` (hardware-agnostic paired difference on the same
-     broker GPU), and requires independent 2-broker confirmation before
-     discarding or penalising a trainer on a rejection.
+     stripped), evaluates the pinned HF base weights and candidate weights
+     (`base + delta`) on the server-chosen windows (plus optional post-upload
+     probe windows from the trainer's shard as `ΔL_train` telemetry), and
+     submits per-window losses to `/fl/verify/submit`.
+  6. By default (`required_accepts = 2`), two independent veteran brokers
+     evaluate each job. Their `baseLosses` are cross-checked directly against
+     each other (and against cluster-verified canary references); any
+     base-loss disagreement or 1-1 accept/reject split escalates to an
+     independent 3rd broker, and ONLY a confirmed 2-vs-1 outlier receives a
+     canary strike. Broker credit is awarded only after consensus.
 
 Pure Python standard library (+ `solo_check`) so both the coordinator and the
 stdlib-only CI test suite can import and test it without Torch or FastAPI.
@@ -54,6 +59,7 @@ GPU_BACKENDS = frozenset({"CUDA", "ROCM", "VULKAN", "METAL", "MPS", "XPU", "DIRE
 
 MIN_LOSS_SANE = 0.01
 MAX_LOSS_SANE = 50.0
+STATE_SCHEMA_VERSION = 2
 
 
 def _parse_bool(raw: Any, default: bool) -> bool:
@@ -99,11 +105,19 @@ class BrokerVerifyConfig:
     canary_tol: float = 0.15
     canary_max_mismatches: int = 3
     broker_cooldown_s: int = 60
+    release_cooldown_s: int = 120
+    dispatch_delay_min_s: float = 5.0
+    dispatch_delay_max_s: float = 20.0
     min_vram_gb: float = 3.5
     allow_cpu: bool = False
+    require_auth_broker: bool = True
+    min_broker_contributions: int = 5
     max_jobs: int = 64
+    max_jobs_per_trainer: int = 4
+    required_accepts: int = 2
     require_dispute_confirm: bool = True
-    max_attempts: int = 3
+    max_attempts: int = 4
+    per_job_eval_windows: bool = True
 
     def describe(self) -> dict:
         return {
@@ -119,9 +133,17 @@ class BrokerVerifyConfig:
             "sigmas": self.sigmas,
             "canaryTol": self.canary_tol,
             "brokerCooldownSeconds": self.broker_cooldown_s,
+            "releaseCooldownSeconds": self.release_cooldown_s,
+            "dispatchDelayMinSeconds": self.dispatch_delay_min_s,
+            "dispatchDelayMaxSeconds": self.dispatch_delay_max_s,
             "minVramGb": self.min_vram_gb,
+            "requireAuthBroker": self.require_auth_broker,
+            "minBrokerContributions": self.min_broker_contributions,
             "maxJobs": self.max_jobs,
+            "maxJobsPerTrainer": self.max_jobs_per_trainer,
+            "requiredAccepts": self.required_accepts,
             "requireDisputeConfirm": self.require_dispute_confirm,
+            "perJobEvalWindows": self.per_job_eval_windows,
         }
 
 
@@ -133,6 +155,8 @@ def config_from_env(env: Optional[dict] = None) -> BrokerVerifyConfig:
     fallback = str(src.get("CROWDGPT_BROKER_VERIFY_FALLBACK") or "adaptive_stats").strip().lower()
     if fallback not in VALID_FALLBACKS:
         fallback = "adaptive_stats"
+    d_min = _parse_float(src.get("CROWDGPT_BROKER_VERIFY_DELAY_MIN_S"), 5.0, lo=0.0, hi=120.0)
+    d_max = _parse_float(src.get("CROWDGPT_BROKER_VERIFY_DELAY_MAX_S"), 20.0, lo=d_min, hi=180.0)
     return BrokerVerifyConfig(
         enabled=_parse_bool(src.get("CROWDGPT_BROKER_VERIFY"), False),
         scope=scope,
@@ -147,11 +171,19 @@ def config_from_env(env: Optional[dict] = None) -> BrokerVerifyConfig:
         canary_tol=_parse_float(src.get("CROWDGPT_BROKER_VERIFY_CANARY_TOL"), 0.15, lo=0.01, hi=2.0),
         canary_max_mismatches=_parse_int(src.get("CROWDGPT_BROKER_VERIFY_CANARY_BAN"), 3, lo=1, hi=50),
         broker_cooldown_s=_parse_int(src.get("CROWDGPT_BROKER_VERIFY_COOLDOWN_S"), 60, lo=0, hi=3600),
+        release_cooldown_s=_parse_int(src.get("CROWDGPT_BROKER_VERIFY_RELEASE_COOLDOWN_S"), 120, lo=0, hi=3600),
+        dispatch_delay_min_s=d_min,
+        dispatch_delay_max_s=d_max,
         min_vram_gb=_parse_float(src.get("CROWDGPT_BROKER_VERIFY_MIN_VRAM_GB"), 3.5, lo=0.0, hi=256.0),
         allow_cpu=_parse_bool(src.get("CROWDGPT_BROKER_VERIFY_ALLOW_CPU"), False),
+        require_auth_broker=_parse_bool(src.get("CROWDGPT_BROKER_VERIFY_REQUIRE_AUTH"), True),
+        min_broker_contributions=_parse_int(src.get("CROWDGPT_BROKER_VERIFY_MIN_CONTRIB"), 5, lo=0, hi=10000),
         max_jobs=_parse_int(src.get("CROWDGPT_BROKER_VERIFY_MAX_JOBS"), 64, lo=1, hi=512),
+        max_jobs_per_trainer=_parse_int(src.get("CROWDGPT_BROKER_VERIFY_MAX_PER_TRAINER"), 4, lo=1, hi=64),
+        required_accepts=_parse_int(src.get("CROWDGPT_BROKER_VERIFY_REQUIRED_ACCEPTS"), 2, lo=1, hi=3),
         require_dispute_confirm=_parse_bool(src.get("CROWDGPT_BROKER_VERIFY_DISPUTE_CONFIRM"), True),
-        max_attempts=_parse_int(src.get("CROWDGPT_BROKER_VERIFY_MAX_ATTEMPTS"), 3, lo=1, hi=5),
+        max_attempts=_parse_int(src.get("CROWDGPT_BROKER_VERIFY_MAX_ATTEMPTS"), 4, lo=1, hi=6),
+        per_job_eval_windows=_parse_bool(src.get("CROWDGPT_BROKER_VERIFY_PER_JOB_EVAL"), True),
     )
 
 
@@ -185,25 +217,28 @@ def read_saved_delta_layout(delta_path: str, model_size: int) -> dict:
     }
 
 
-def build_bvd1_prefix(
+def build_bvd1_header(
     *,
     model_size: int,
     base_codec: str,
     base_bytes: int,
+    engram_tail_bytes: int,
     engram_dim: int,
     engram_buckets: int,
 ) -> bytes:
-    """Construct the anonymized BVD1 prefix (`b'BVD1' + <I hdr_len + hdr_json`)."""
-    header = {
+    """Build the anonymized BVD1 prefix (trainer identity/IP/pool stripped)."""
+    hdr = {
         "protocol": PROTOCOL,
+        "version": 1,
         "modelSize": int(model_size),
         "baseCodec": str(base_codec),
         "baseBytes": int(base_bytes),
+        "engramTailBytes": int(engram_tail_bytes),
         "engramDim": int(engram_dim),
         "engramBuckets": int(engram_buckets),
     }
-    hb = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    return BVD1_MAGIC + struct.pack("<I", len(hb)) + hb
+    raw_hdr = json.dumps(hdr, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return BVD1_MAGIC + struct.pack("<I", len(raw_hdr)) + raw_hdr
 
 
 def iter_bvd1_chunks(
@@ -214,21 +249,25 @@ def iter_bvd1_chunks(
     engram_buckets: int,
     chunk_size: int = 1024 * 1024,
 ) -> Iterator[bytes]:
-    """Stream an anonymized BVD1 blob directly from a saved delta file."""
+    """Stream an anonymized BVD1 payload straight from a saved coordinator delta."""
     layout = read_saved_delta_layout(delta_path, model_size)
-    yield build_bvd1_prefix(
+    prefix = build_bvd1_header(
         model_size=model_size,
         base_codec=layout["baseCodec"],
         base_bytes=layout["baseBytes"],
+        engram_tail_bytes=layout["engramTailBytes"],
         engram_dim=engram_dim,
         engram_buckets=engram_buckets,
     )
+    yield prefix
+    remaining = layout["baseBytes"] + layout["engramTailBytes"]
     with open(delta_path, "rb") as f:
         f.seek(layout["baseOffset"])
-        while True:
-            buf = f.read(chunk_size)
+        while remaining > 0:
+            buf = f.read(min(chunk_size, remaining))
             if not buf:
                 break
+            remaining -= len(buf)
             yield buf
 
 
@@ -239,24 +278,27 @@ def describe_bvd1_stream(
     engram_dim: int,
     engram_buckets: int,
 ) -> dict:
-    """Compute exact byte length and SHA-256 of the anonymized BVD1 stream."""
+    """Compute SHA-256 and exact byte length of the anonymized BVD1 stream."""
     layout = read_saved_delta_layout(delta_path, model_size)
-    prefix = build_bvd1_prefix(
+    prefix = build_bvd1_header(
         model_size=model_size,
         base_codec=layout["baseCodec"],
         base_bytes=layout["baseBytes"],
+        engram_tail_bytes=layout["engramTailBytes"],
         engram_dim=engram_dim,
         engram_buckets=engram_buckets,
     )
     h = hashlib.sha256()
     h.update(prefix)
     total_bytes = len(prefix)
+    remaining = layout["baseBytes"] + layout["engramTailBytes"]
     with open(delta_path, "rb") as f:
         f.seek(layout["baseOffset"])
-        while True:
-            buf = f.read(1024 * 1024)
+        while remaining > 0:
+            buf = f.read(min(1024 * 1024, remaining))
             if not buf:
                 break
+            remaining -= len(buf)
             h.update(buf)
             total_bytes += len(buf)
     return {
@@ -301,18 +343,21 @@ def derive_eval_spec(
     token_bytes: int,
     seq_len: int,
     window_count: int,
+    job_salt: Optional[str] = None,
 ) -> dict:
-    """Derive a secret-salted, per-revision deterministic held-out eval spec.
+    """Derive secret-salted held-out eval windows.
 
-    Because the derivation depends only on ``(secret_key, revision, model_version)``
-    (stepping to the next chunk only when colliding with ``exclude_chunk_idx``),
-    every broker verifying deltas on the same HF revision evaluates the exact
-    same held-out windows and gets a ~100% cache hit on ``baseLosses`` while
-    trainers cannot predict the windows ahead of time.
+    When ``job_salt`` is supplied (default in ``BrokerVerifyManager`` with
+    ``per_job_eval_windows=True``), every verification job gets its own
+    unpredictable held-out chunk, slice slot, and window indices so disclosing
+    ``eval`` to a broker on job #1 reveals nothing about future jobs on the
+    same revision. When ``job_salt`` is ``None``, windows remain per-revision
+    deterministic for explicit cache-shared deployments.
     """
+    scope_tag = f"{model_version}:{revision}:{job_salt}" if job_salt else f"{model_version}:{revision}"
     digest = hmac.new(
         secret_key,
-        f"broker-eval:{model_version}:{revision}".encode("utf-8"),
+        f"broker-eval:{scope_tag}".encode("utf-8"),
         hashlib.sha256,
     ).digest()
     chunks = [int(c) for c in valid_chunks] if valid_chunks else list(range(max(1, int(total_chunks or 1))))
@@ -327,7 +372,6 @@ def derive_eval_spec(
     tb = 2 if int(token_bytes or 2) == 2 else 4
     tps = max(2, int(tokens_per_sample or (seq_len + 1)))
     approx_n = max(window_count, int(sub_chunk_size) // (tps * tb))
-    # Deterministic sorted distinct window indices within the slice.
     window_count = max(1, min(int(window_count), approx_n))
     chosen: list[int] = []
     seen: set[int] = set()
@@ -335,7 +379,7 @@ def derive_eval_spec(
     while len(chosen) < window_count and ctr < window_count * 16:
         b = hmac.new(
             secret_key,
-            f"broker-win:{model_version}:{revision}:{ctr}".encode("utf-8"),
+            f"broker-win:{scope_tag}:{chunk_idx}:{ctr}".encode("utf-8"),
             hashlib.sha256,
         ).digest()
         idx = int.from_bytes(b[:4], "little") % approx_n
@@ -358,6 +402,7 @@ def derive_eval_spec(
         "tokenBytes": int(tb),
         "seqLen": int(seq_len),
         "seed": int(eval_seed),
+        "sliceSlot": int(eval_seed),
         "windowCount": len(chosen),
         "windowIndices": chosen,
     }
@@ -376,13 +421,17 @@ def derive_train_eval_spec(
     steps: int,
     batch_size: int,
     window_count: int,
+    slice_steps: Optional[int] = None,
+    slice_batch_size: Optional[int] = None,
     rng: Optional[Any] = None,
 ) -> Optional[dict]:
     """Select random post-upload probe windows from the trainer's own shard.
 
-    Stratified across the trainer's trajectory (early, middle, late steps) so
-    the server can measure ``ΔL_train`` without exposing the probed windows
-    before submission.
+    ``steps`` and ``batch_size`` bound the windows the trainer actually visited,
+    while ``slice_steps`` / ``slice_batch_size`` record the exact cohort slice
+    sizing parameters (``target_steps``, ``target_bs``) used by
+    ``StreamingShardDataset.cohort_slice_bytes`` so the broker opens the exact
+    same byte slice even when actual steps differ from target steps.
     """
     k = max(0, int(window_count))
     if k <= 0:
@@ -395,8 +444,6 @@ def derive_train_eval_spec(
     else:
         indices = []
         seen: set[int] = set()
-        # Pick one random window from each equal stratum so both early and late
-        # training batches are represented.
         for s in range(k):
             lo = (s * total_windows) // k
             hi = max(lo + 1, ((s + 1) * total_windows) // k)
@@ -406,6 +453,8 @@ def derive_train_eval_spec(
             seen.add(cand)
             indices.append(cand)
         indices.sort()
+    eff_slice_steps = int(max(1, (slice_steps if slice_steps is not None else steps) or 1))
+    eff_slice_bs = int(max(1, (slice_batch_size if slice_batch_size is not None else batch_size) or 1))
     return {
         "repoId": str(repo_id),
         "chunkIdx": int(chunk_idx),
@@ -414,34 +463,69 @@ def derive_train_eval_spec(
         "tokenBytes": 2 if int(token_bytes or 2) == 2 else 4,
         "seqLen": int(seq_len),
         "slot": int(slot),
+        "sliceSlot": int(slot),
         "cohortMode": bool(cohort_mode),
-        "steps": int(max(1, steps or 1)),
-        "batchSize": int(max(1, batch_size or 1)),
+        "steps": eff_slice_steps,
+        "batchSize": eff_slice_bs,
+        "trainedSteps": int(max(1, steps or 1)),
+        "trainedBatchSize": int(max(1, batch_size or 1)),
         "windowCount": len(indices),
         "windowIndices": indices,
     }
 
 
 # ---------------------------------------------------------------------------
-# Canary consensus store (catches lazy / lying brokers)
+# Cluster-consensus CanaryStore (zero trust-on-first-use / median-of-2 wedging)
 # ---------------------------------------------------------------------------
 
-class CanaryStore:
-    """Per-revision base-loss consensus cache to detect fabricated broker reports."""
+def _vec_max_diff(a: Sequence[float], b: Sequence[float]) -> float:
+    return max(abs(float(x) - float(y)) for x, y in zip(a, b))
 
-    def __init__(self, max_keys: int = 16, max_obs_per_key: int = 16):
+
+def _largest_agreeing_cluster(
+    obs: Sequence[tuple[str, tuple[float, ...]]],
+    tol: float,
+) -> list[tuple[str, tuple[float, ...]]]:
+    """Find the largest cluster of distinct-actor vectors mutually within ``tol``."""
+    best: list[tuple[str, tuple[float, ...]]] = []
+    for i, (_, vi) in enumerate(obs):
+        cluster = [
+            (a, v) for a, v in obs
+            if len(v) == len(vi) and _vec_max_diff(vi, v) <= tol
+        ]
+        # Deduplicate by actor
+        seen_a: set[str] = set()
+        uniq = []
+        for a, v in cluster:
+            if a not in seen_a:
+                seen_a.add(a)
+                uniq.append((a, v))
+        if len(uniq) > len(best):
+            best = uniq
+    return best
+
+
+class CanaryStore:
+    """Cluster-consensus base-loss store that never penalizes on n < 2 agreeing refs.
+
+    Unlike naive median-of-all, a single malicious actor seeding observation #1
+    cannot poison the reference or wedge honest brokers: a reference median is
+    only established once >= 2 distinct actors agree within ``tol``.
+    """
+
+    def __init__(self, max_keys: int = 32, max_obs_per_key: int = 16):
         self.max_keys = max(2, int(max_keys))
         self.max_obs_per_key = max(3, int(max_obs_per_key))
-        # key -> list of (actor_id, tuple[float, ...])
         self._obs: OrderedDict[tuple, list[tuple[str, tuple[float, ...]]]] = OrderedDict()
 
     @staticmethod
-    def make_key(revision: str, eval_spec: dict) -> tuple:
+    def make_key(revision: str, eval_spec: dict, precision: str = "") -> tuple:
         return (
             str(revision),
             int(eval_spec["chunkIdx"]),
             int(eval_spec["seed"]),
             tuple(int(i) for i in eval_spec["windowIndices"]),
+            str(precision or "").strip().lower(),
         )
 
     def check_and_record(
@@ -462,34 +546,47 @@ class CanaryStore:
             return {"ok": True, "status": "seeded", "maxDiff": 0.0, "refs": 0}
 
         self._obs.move_to_end(key)
-        # Compute per-window median over distinct prior actors.
-        prior_vecs = [v for _, v in existing if len(v) == len(vals)]
-        if not prior_vecs:
-            existing.append((broker_actor, vals))
-            return {"ok": True, "status": "seeded", "maxDiff": 0.0, "refs": 0}
+        prior = [(a, v) for a, v in existing if len(v) == len(vals)]
+        cluster = _largest_agreeing_cluster(prior, float(tol))
 
+        # No >=2 agreeing reference cluster yet: record observation without
+        # falsely flagging anyone, then check whether this observation just
+        # formed a valid agreeing pair with an earlier honest observation.
+        if len(cluster) < 2:
+            if not any(a == broker_actor for a, _ in existing):
+                existing.append((broker_actor, vals))
+                if len(existing) > self.max_obs_per_key:
+                    del existing[:-self.max_obs_per_key]
+            new_cluster = _largest_agreeing_cluster(
+                [(a, v) for a, v in existing if len(v) == len(vals)],
+                float(tol),
+            )
+            if len(new_cluster) >= 2:
+                med = [
+                    float(statistics.median(v[i] for _, v in new_cluster))
+                    for i in range(len(vals))
+                ]
+                diff = _vec_max_diff(vals, med)
+                return {"ok": True, "status": "consensus_formed", "maxDiff": round(diff, 6), "refs": len(new_cluster)}
+            # Still no agreeing pair (e.g. 1 fake + 1 honest): never penalize!
+            diff = min((_vec_max_diff(vals, v) for _, v in prior), default=0.0)
+            return {"ok": True, "status": "collecting_no_consensus", "maxDiff": round(diff, 6), "refs": len(prior)}
+
+        # >= 2 distinct prior actors agree within `tol`: compare strictly against
+        # the agreeing cluster median (immune to any lone earlier fake seed!).
         med = [
-            float(statistics.median(v[i] for v in prior_vecs))
+            float(statistics.median(v[i] for _, v in cluster))
             for i in range(len(vals))
         ]
-        max_diff = max(abs(vals[i] - med[i]) for i in range(len(vals)))
-        n_refs = len(prior_vecs)
+        max_diff = _vec_max_diff(vals, med)
         if max_diff <= float(tol):
             if not any(a == broker_actor for a, _ in existing):
                 existing.append((broker_actor, vals))
                 if len(existing) > self.max_obs_per_key:
                     del existing[:-self.max_obs_per_key]
-            return {"ok": True, "status": "ok", "maxDiff": round(max_diff, 6), "refs": n_refs}
+            return {"ok": True, "status": "ok", "maxDiff": round(max_diff, 6), "refs": len(cluster)}
 
-        if n_refs == 1:
-            # Only 1 prior broker existed: record this second observation too so a
-            # 3rd broker breaks the tie instead of falsely flagging the 2nd broker.
-            if not any(a == broker_actor for a, _ in existing):
-                existing.append((broker_actor, vals))
-            return {"ok": True, "status": "ambiguous_first_pair", "maxDiff": round(max_diff, 6), "refs": n_refs}
-
-        # >= 2 independent prior brokers agreed on the median; this broker disagrees.
-        return {"ok": False, "status": "canary_mismatch", "maxDiff": round(max_diff, 6), "refs": n_refs}
+        return {"ok": False, "status": "canary_mismatch", "maxDiff": round(max_diff, 6), "refs": len(cluster)}
 
 
 # ---------------------------------------------------------------------------
@@ -527,6 +624,8 @@ class BrokerVote:
     engine: str
     canary_status: str
     submitted_at: float
+    base_losses: tuple[float, ...] = ()
+    cand_losses: tuple[float, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -542,6 +641,49 @@ class BrokerVote:
             "engine": self.engine,
             "canary": self.canary_status,
         }
+
+    def serialize(self) -> dict:
+        return {
+            "broker_key": self.broker_key,
+            "broker_user": self.broker_user,
+            "broker_ip": self.broker_ip,
+            "accepted": self.accepted,
+            "mean_delta": self.mean_delta,
+            "margin": self.margin,
+            "base_mean": self.base_mean,
+            "cand_mean": self.cand_mean,
+            "train_delta": self.train_delta,
+            "eval_seconds": self.eval_seconds,
+            "backend": self.backend,
+            "precision": self.precision,
+            "engine": self.engine,
+            "canary_status": self.canary_status,
+            "submitted_at": self.submitted_at,
+            "base_losses": list(self.base_losses),
+            "cand_losses": list(self.cand_losses),
+        }
+
+    @classmethod
+    def deserialize(cls, d: dict) -> "BrokerVote":
+        return cls(
+            broker_key=str(d["broker_key"]),
+            broker_user=d.get("broker_user"),
+            broker_ip=str(d.get("broker_ip") or ""),
+            accepted=bool(d["accepted"]),
+            mean_delta=float(d["mean_delta"]),
+            margin=float(d["margin"]),
+            base_mean=float(d["base_mean"]),
+            cand_mean=float(d["cand_mean"]),
+            train_delta=float(d["train_delta"]) if d.get("train_delta") is not None else None,
+            eval_seconds=float(d.get("eval_seconds") or 0.0),
+            backend=str(d.get("backend") or ""),
+            precision=str(d.get("precision") or ""),
+            engine=str(d.get("engine") or ""),
+            canary_status=str(d.get("canary_status") or "ok"),
+            submitted_at=float(d.get("submitted_at") or 0.0),
+            base_losses=tuple(float(x) for x in (d.get("base_losses") or ())),
+            cand_losses=tuple(float(x) for x in (d.get("cand_losses") or ())),
+        )
 
 
 @dataclass
@@ -567,6 +709,7 @@ class BrokerVerifyJob:
     train_eval_spec: Optional[dict]
     cpu_stats_metrics: dict
     created_at: float
+    eligible_at: float = 0.0
     status: str = "pending"   # pending | leased | accepted | rejected | timed_out
     leased_to: Optional[str] = None
     leased_user: Optional[str] = None
@@ -579,6 +722,8 @@ class BrokerVerifyJob:
     votes: list[BrokerVote] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        if self.eligible_at <= 0.0:
+            self.eligible_at = self.created_at
         if self.trainer_key:
             self.excluded_clients.add(self.trainer_key)
         if self.trainer_user:
@@ -589,6 +734,13 @@ class BrokerVerifyJob:
     @property
     def revision(self) -> str:
         return str((self.weights_meta or {}).get("revision") or "")
+
+    def trainer_identity(self) -> str:
+        if self.trainer_user:
+            return f"u:{self.trainer_user}"
+        if self.trainer_ip:
+            return f"ip:{self.trainer_ip}"
+        return f"k:{self.trainer_key}"
 
     def build_task_payload(self, lease_s: int) -> dict:
         return {
@@ -617,9 +769,74 @@ class BrokerVerifyJob:
             **({"trainEval": self.train_eval_spec} if self.train_eval_spec is not None else {}),
         }
 
+    def serialize(self) -> dict:
+        return {
+            "job_id": self.job_id,
+            "pool_id": self.pool_id,
+            "pool_snapshot": self.pool_snapshot,
+            "trainer_key": self.trainer_key,
+            "trainer_user": self.trainer_user,
+            "trainer_ip": self.trainer_ip,
+            "delta_path": self.delta_path,
+            "delta_weight": self.delta_weight,
+            "delta_sha256": self.delta_sha256,
+            "delta_info": self.delta_info,
+            "weights_meta": self.weights_meta,
+            "model_version": self.model_version,
+            "model_size": self.model_size,
+            "engram_params": self.engram_params,
+            "model_config": self.model_config,
+            "round_num": self.round_num,
+            "global_step": self.global_step,
+            "eval_spec": self.eval_spec,
+            "train_eval_spec": self.train_eval_spec,
+            "cpu_stats_metrics": self.cpu_stats_metrics,
+            "created_at": self.created_at,
+            "eligible_at": self.eligible_at,
+            "attempts": self.attempts,
+            "excluded_clients": sorted(self.excluded_clients),
+            "excluded_users": sorted(self.excluded_users),
+            "excluded_ips": sorted(self.excluded_ips),
+            "votes": [v.serialize() for v in self.votes],
+        }
+
+    @classmethod
+    def deserialize(cls, d: dict) -> "BrokerVerifyJob":
+        job = cls(
+            job_id=str(d["job_id"]),
+            pool_id=str(d.get("pool_id") or ""),
+            pool_snapshot=dict(d.get("pool_snapshot") or {}),
+            trainer_key=str(d.get("trainer_key") or ""),
+            trainer_user=d.get("trainer_user"),
+            trainer_ip=str(d.get("trainer_ip") or ""),
+            delta_path=str(d["delta_path"]),
+            delta_weight=float(d.get("delta_weight", 1.0)),
+            delta_sha256=str(d["delta_sha256"]),
+            delta_info=dict(d.get("delta_info") or {}),
+            weights_meta=dict(d.get("weights_meta") or {}),
+            model_version=str(d.get("model_version") or "v1.7"),
+            model_size=int(d["model_size"]),
+            engram_params=int(d.get("engram_params") or 0),
+            model_config=dict(d.get("model_config") or {}),
+            round_num=int(d.get("round_num") or 0),
+            global_step=int(d.get("global_step") or 0),
+            eval_spec=dict(d["eval_spec"]),
+            train_eval_spec=dict(d["train_eval_spec"]) if d.get("train_eval_spec") else None,
+            cpu_stats_metrics=dict(d.get("cpu_stats_metrics") or {}),
+            created_at=float(d.get("created_at") or 0.0),
+            eligible_at=float(d.get("eligible_at") or d.get("created_at") or 0.0),
+            status="pending",
+            attempts=int(d.get("attempts") or 0),
+            excluded_clients=set(d.get("excluded_clients") or ()),
+            excluded_users=set(d.get("excluded_users") or ()),
+            excluded_ips=set(d.get("excluded_ips") or ()),
+            votes=[BrokerVote.deserialize(v) for v in (d.get("votes") or ())],
+        )
+        return job
+
 
 class BrokerVerifyManager:
-    """In-memory queue, lease tracker, canary consensus, and verdict engine."""
+    """Persistent queue, randomized veteran-broker leasing, canary consensus, and verdict engine."""
 
     def __init__(
         self,
@@ -627,36 +844,122 @@ class BrokerVerifyManager:
         *,
         secret_key: Optional[bytes] = None,
         clock: Optional[Any] = None,
+        rng: Optional[Any] = None,
+        state_path: Optional[str] = None,
     ):
         self.cfg = cfg if cfg is not None else config_from_env()
         self._secret_key = secret_key if secret_key is not None else secrets.token_bytes(32)
         self._clock = clock if clock is not None else time.time
+        self._rng = rng if rng is not None else secrets.SystemRandom()
+        self._state_path = str(state_path) if state_path else None
         self._lock = threading.RLock()
         self._jobs: OrderedDict[str, BrokerVerifyJob] = OrderedDict()
         self._canary = CanaryStore()
-        self._broker_last_done: dict[str, float] = {}
+        # Cooldown expiry timestamps keyed across all 3 axes: u:<user>, ip:<ip>, k:<key>
+        self._cooldown_until: dict[str, float] = {}
         self._broker_canary_mismatches: dict[str, int] = {}
-        # Counters & rolling telemetry
         self._stats = {
             "enqueued": 0,
             "accepted": 0,
             "rejected": 0,
             "disputed": 0,
+            "canaryDisputes": 0,
             "timedOutFallback": 0,
             "timedOutRejected": 0,
             "canaryMismatches": 0,
             "leasesExpired": 0,
+            "leasesReleased": 0,
+            "skippedQueueFull": 0,
+            "skippedTrainerCap": 0,
+            "skippedUnpinned": 0,
+            "skippedCodec": 0,
+            "skippedError": 0,
         }
         self._recent_eval_s: list[float] = []
         self._recent_heldout_deltas: list[float] = []
         self._recent_train_deltas: list[float] = []
+
+    def set_state_path(self, state_path: Optional[str]) -> None:
+        with self._lock:
+            self._state_path = str(state_path) if state_path else None
+
+    def _persist_locked(self) -> None:
+        if not self._state_path:
+            return
+        try:
+            parent = os.path.dirname(self._state_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            data = {
+                "schemaVersion": STATE_SCHEMA_VERSION,
+                "secretKeyHex": self._secret_key.hex(),
+                "jobs": [j.serialize() for j in self._jobs.values()],
+                "brokerCanaryMismatches": dict(self._broker_canary_mismatches),
+                "stats": dict(self._stats),
+            }
+            tmp = f"{self._state_path}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, separators=(",", ":"))
+            os.replace(tmp, self._state_path)
+        except Exception:
+            pass
+
+    def restore_state(self) -> int:
+        """Restore surviving verify jobs (whose delta file still exists) after restart."""
+        if not self._state_path or not os.path.exists(self._state_path):
+            return 0
+        with self._lock:
+            try:
+                with open(self._state_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                return 0
+            if not isinstance(data, dict) or data.get("schemaVersion") != STATE_SCHEMA_VERSION:
+                return 0
+            sk_hex = data.get("secretKeyHex")
+            if isinstance(sk_hex, str) and len(sk_hex) >= 32:
+                try:
+                    self._secret_key = bytes.fromhex(sk_hex)
+                except ValueError:
+                    pass
+            mism = data.get("brokerCanaryMismatches")
+            if isinstance(mism, dict):
+                for k, v in mism.items():
+                    try:
+                        self._broker_canary_mismatches[str(k)] = int(v)
+                    except (TypeError, ValueError):
+                        pass
+            restored = 0
+            for raw_j in data.get("jobs") or ():
+                try:
+                    job = BrokerVerifyJob.deserialize(raw_j)
+                except Exception:
+                    continue
+                if not job.delta_path or not os.path.exists(job.delta_path):
+                    continue
+                if job.job_id not in self._jobs and len(self._jobs) < self.cfg.max_jobs:
+                    self._jobs[job.job_id] = job
+                    restored += 1
+            return restored
+
+    def record_skip(self, reason: str) -> None:
+        key_map = {
+            "queue_full": "skippedQueueFull",
+            "trainer_cap": "skippedTrainerCap",
+            "unpinned": "skippedUnpinned",
+            "codec": "skippedCodec",
+            "error": "skippedError",
+        }
+        stat_key = key_map.get(reason)
+        if stat_key:
+            with self._lock:
+                self._stats[stat_key] = self._stats.get(stat_key, 0) + 1
 
     def update_config(self, cfg: BrokerVerifyConfig) -> None:
         with self._lock:
             self.cfg = cfg
 
     def protected_paths(self) -> set[str]:
-        """Delta paths currently held in pending/leased verification jobs."""
         with self._lock:
             return {j.delta_path for j in self._jobs.values() if j.delta_path}
 
@@ -665,7 +968,6 @@ class BrokerVerifyManager:
             return self.cfg.enabled and len(self._jobs) < self.cfg.max_jobs
 
     def should_verify_pool(self, pool: dict) -> bool:
-        """Whether this pool falls under the configured broker-verification scope."""
         with self._lock:
             if not self.cfg.enabled:
                 return False
@@ -679,6 +981,67 @@ class BrokerVerifyManager:
         if scope == "all":
             return True
         return False
+
+    def _actor_axes(self, broker_key: str, broker_user: Optional[str], broker_ip: str) -> list[str]:
+        axes: list[str] = []
+        if broker_user:
+            axes.append(f"u:{broker_user}")
+        if broker_ip:
+            axes.append(f"ip:{broker_ip}")
+        if broker_key:
+            axes.append(f"k:{broker_key}")
+        return axes
+
+    def _broker_actor_id(self, broker_key: str, broker_user: Optional[str], broker_ip: str) -> str:
+        if broker_user:
+            return f"u:{broker_user}"
+        if broker_ip:
+            return f"ip:{broker_ip}"
+        return f"k:{broker_key}"
+
+    def _set_cooldown_locked(
+        self,
+        broker_key: str,
+        broker_user: Optional[str],
+        broker_ip: str,
+        until: float,
+    ) -> None:
+        for ax in self._actor_axes(broker_key, broker_user, broker_ip):
+            prev = self._cooldown_until.get(ax, 0.0)
+            if until > prev:
+                self._cooldown_until[ax] = until
+
+    def _is_on_cooldown_locked(
+        self,
+        broker_key: str,
+        broker_user: Optional[str],
+        broker_ip: str,
+        now: float,
+    ) -> bool:
+        return any(self._cooldown_until.get(ax, 0.0) > now for ax in self._actor_axes(broker_key, broker_user, broker_ip))
+
+    def _is_canary_banned_locked(
+        self,
+        broker_key: str,
+        broker_user: Optional[str],
+        broker_ip: str,
+    ) -> bool:
+        limit = self.cfg.canary_max_mismatches
+        return any(
+            self._broker_canary_mismatches.get(ax, 0) >= limit
+            for ax in self._actor_axes(broker_key, broker_user, broker_ip)
+        )
+
+    def _add_canary_strike_locked(
+        self,
+        broker_key: str,
+        broker_user: Optional[str],
+        broker_ip: str,
+    ) -> int:
+        actor = self._broker_actor_id(broker_key, broker_user, broker_ip)
+        self._broker_canary_mismatches[actor] = self._broker_canary_mismatches.get(actor, 0) + 1
+        self._stats["canaryMismatches"] += 1
+        return self._broker_canary_mismatches[actor]
 
     def enqueue(
         self,
@@ -707,14 +1070,27 @@ class BrokerVerifyManager:
         seq_len: int,
         train_steps: int,
         train_batch_size: int,
+        slice_steps: Optional[int] = None,
+        slice_batch_size: Optional[int] = None,
         cpu_stats_metrics: Optional[dict] = None,
     ) -> Optional[BrokerVerifyJob]:
         with self._lock:
-            if not self.cfg.enabled or len(self._jobs) >= self.cfg.max_jobs:
+            if not self.cfg.enabled:
+                return None
+            if len(self._jobs) >= self.cfg.max_jobs:
+                self._stats["skippedQueueFull"] += 1
+                return None
+            trainer_id = (
+                f"u:{trainer_user}" if trainer_user else (f"ip:{trainer_ip}" if trainer_ip else f"k:{trainer_key}")
+            )
+            trainer_pending = sum(1 for j in self._jobs.values() if j.trainer_identity() == trainer_id)
+            if trainer_pending >= self.cfg.max_jobs_per_trainer:
+                self._stats["skippedTrainerCap"] += 1
                 return None
             cfg = self.cfg
         revision = str((weights_meta or {}).get("revision") or "")
         if not revision:
+            self.record_skip("unpinned")
             return None
         delta_info = describe_bvd1_stream(
             delta_path,
@@ -722,7 +1098,10 @@ class BrokerVerifyManager:
             engram_dim=engram_dim,
             engram_buckets=engram_buckets,
         )
+        now = float(self._clock())
+        job_id = f"bv_{int(now * 1000)}_{secrets.token_hex(4)}"
         train_chunk_idx = pool.get("chunk_idx")
+        job_salt = f"{job_id}:{secrets.token_hex(8)}" if cfg.per_job_eval_windows else None
         eval_spec = derive_eval_spec(
             secret_key=self._secret_key,
             revision=revision,
@@ -736,6 +1115,7 @@ class BrokerVerifyManager:
             token_bytes=token_bytes,
             seq_len=seq_len,
             window_count=cfg.eval_windows,
+            job_salt=job_salt,
         )
         train_eval_spec = None
         if cfg.train_windows > 0 and train_chunk_idx is not None:
@@ -752,9 +1132,15 @@ class BrokerVerifyManager:
                 steps=train_steps,
                 batch_size=train_batch_size,
                 window_count=cfg.train_windows,
+                slice_steps=slice_steps,
+                slice_batch_size=slice_batch_size,
+                rng=self._rng,
             )
-        now = float(self._clock())
-        job_id = f"bv_{int(now * 1000)}_{secrets.token_hex(4)}"
+        if cfg.dispatch_delay_max_s > 0.0:
+            span = max(0.0, cfg.dispatch_delay_max_s - cfg.dispatch_delay_min_s)
+            delay = cfg.dispatch_delay_min_s + (self._rng.random() * span if span > 0.0 else 0.0)
+        else:
+            delay = 0.0
         job = BrokerVerifyJob(
             job_id=job_id,
             pool_id=str(pool.get("pool_id") or ""),
@@ -777,20 +1163,16 @@ class BrokerVerifyManager:
             train_eval_spec=train_eval_spec,
             cpu_stats_metrics=dict(cpu_stats_metrics or {}),
             created_at=now,
+            eligible_at=now + delay,
         )
         with self._lock:
             if len(self._jobs) >= self.cfg.max_jobs:
+                self._stats["skippedQueueFull"] += 1
                 return None
             self._jobs[job_id] = job
             self._stats["enqueued"] += 1
+            self._persist_locked()
         return job
-
-    def _broker_actor_id(self, broker_key: str, broker_user: Optional[str], broker_ip: str) -> str:
-        if broker_user:
-            return f"u:{broker_user}"
-        if broker_ip:
-            return f"ip:{broker_ip}"
-        return f"k:{broker_key}"
 
     def broker_eligible(
         self,
@@ -802,6 +1184,7 @@ class BrokerVerifyManager:
         vram_gb: float,
         protocol_header: str,
         byzantine_flags: int = 0,
+        broker_contributions: Optional[int] = None,
     ) -> bool:
         with self._lock:
             cfg = self.cfg
@@ -809,10 +1192,14 @@ class BrokerVerifyManager:
                 return False
             if str(protocol_header or "").strip().lower() != PROTOCOL:
                 return False
+            if cfg.require_auth_broker and not broker_user:
+                return False
+            if cfg.min_broker_contributions > 0:
+                if broker_contributions is None or int(broker_contributions) < cfg.min_broker_contributions:
+                    return False
             if int(byzantine_flags or 0) > 0:
                 return False
-            actor = self._broker_actor_id(broker_key, broker_user, broker_ip)
-            if self._broker_canary_mismatches.get(actor, 0) >= cfg.canary_max_mismatches:
+            if self._is_canary_banned_locked(broker_key, broker_user, broker_ip):
                 return False
             be = str(backend or "").strip().upper()
             if be == "CPU":
@@ -823,8 +1210,7 @@ class BrokerVerifyManager:
             elif float(vram_gb or 0.0) < cfg.min_vram_gb:
                 return False
             now = float(self._clock())
-            last_done = self._broker_last_done.get(actor, 0.0)
-            if cfg.broker_cooldown_s > 0 and (now - last_done) < cfg.broker_cooldown_s:
+            if self._is_on_cooldown_locked(broker_key, broker_user, broker_ip, now):
                 return False
             return True
 
@@ -838,8 +1224,9 @@ class BrokerVerifyManager:
         vram_gb: float,
         protocol_header: str,
         byzantine_flags: int = 0,
+        broker_contributions: Optional[int] = None,
     ) -> Optional[dict]:
-        """Claim the oldest eligible pending job for this volunteer broker."""
+        """Randomly assign an eligible pending job to this veteran volunteer broker."""
         with self._lock:
             if not self.broker_eligible(
                 broker_key=broker_key,
@@ -849,17 +1236,17 @@ class BrokerVerifyManager:
                 vram_gb=vram_gb,
                 protocol_header=protocol_header,
                 byzantine_flags=byzantine_flags,
+                broker_contributions=broker_contributions,
             ):
                 return None
             now = float(self._clock())
             self._expire_leases_locked(now)
-            # Disputed jobs (waiting for 2nd/3rd broker) get priority over fresh jobs.
-            ordered = sorted(
-                self._jobs.values(),
-                key=lambda j: (0 if j.votes else 1, j.created_at),
-            )
-            for job in ordered:
+            priority_pool: list[BrokerVerifyJob] = []
+            fresh_pool: list[BrokerVerifyJob] = []
+            for job in self._jobs.values():
                 if job.status != "pending":
+                    continue
+                if now < job.eligible_at and not job.votes:
                     continue
                 if broker_key in job.excluded_clients:
                     continue
@@ -867,14 +1254,26 @@ class BrokerVerifyManager:
                     continue
                 if broker_ip and broker_ip in job.excluded_ips:
                     continue
-                job.status = "leased"
-                job.leased_to = broker_key
-                job.leased_user = broker_user
-                job.leased_ip = broker_ip
-                job.lease_expires_at = now + self.cfg.lease_s
-                job.attempts += 1
-                return job.build_task_payload(self.cfg.lease_s)
-            return None
+                if job.votes:
+                    priority_pool.append(job)
+                else:
+                    fresh_pool.append(job)
+            candidates = priority_pool if priority_pool else fresh_pool
+            if not candidates:
+                return None
+            job = self._rng.choice(candidates)
+            job.status = "leased"
+            job.leased_to = broker_key
+            job.leased_user = broker_user
+            job.leased_ip = broker_ip
+            job.lease_expires_at = now + self.cfg.lease_s
+            job.attempts += 1
+            # Anti-spin: rate-limit across all 3 axes immediately on lease acquisition.
+            if self.cfg.broker_cooldown_s > 0:
+                self._set_cooldown_locked(
+                    broker_key, broker_user, broker_ip, now + self.cfg.broker_cooldown_s
+                )
+            return job.build_task_payload(self.cfg.lease_s)
 
     def authorize_delta_download(self, job_id: str, broker_key: str) -> Optional[BrokerVerifyJob]:
         with self._lock:
@@ -890,14 +1289,141 @@ class BrokerVerifyManager:
             job = self._jobs.get(job_id)
             if job is None or job.status != "leased" or job.leased_to != broker_key:
                 return False
+            now = float(self._clock())
+            l_user = job.leased_user
+            l_ip = job.leased_ip or ""
             job.status = "pending"
             job.leased_to = None
             job.leased_user = None
             job.leased_ip = None
             job.lease_expires_at = 0.0
-            # Exclude this client from re-grabbing the exact same job if it failed locally.
+            # Exclude ALL identity axes (key + user + IP) and enforce release cooldown
+            # so a malicious actor cannot spin lease/release to fish for its own delta.
             job.excluded_clients.add(broker_key)
+            if l_user:
+                job.excluded_users.add(l_user)
+            if l_ip:
+                job.excluded_ips.add(l_ip)
+            cd = max(self.cfg.broker_cooldown_s, self.cfg.release_cooldown_s)
+            if cd > 0:
+                self._set_cooldown_locked(broker_key, l_user, l_ip, now + cd)
+            self._stats["leasesReleased"] += 1
             return True
+
+    def _resolve_job_votes_locked(self, job: BrokerVerifyJob, last_vote: BrokerVote) -> dict:
+        """Evaluate cross-broker canary consistency and accept/reject consensus."""
+        tol = float(self.cfg.canary_tol)
+        req_acc = max(1, int(self.cfg.required_accepts))
+        req_rej = 2 if (self.cfg.require_dispute_confirm and self.cfg.max_attempts >= 2) else 1
+
+        # Cross-broker base-loss consistency across independent brokers on THIS job.
+        # Only once >= 2 brokers agree within `tol` can any third vote be flagged as a
+        # confirmed canary outlier (eliminating median-of-2 false strikes).
+        valid_votes = list(job.votes)
+        canary_outliers: list[BrokerVote] = []
+        if len(job.votes) >= 2:
+            obs = [
+                (self._broker_actor_id(v.broker_key, v.broker_user, v.broker_ip), v.base_losses)
+                for v in job.votes
+                if v.base_losses
+            ]
+            if len(obs) >= 2:
+                cluster = _largest_agreeing_cluster(obs, tol)
+                if len(cluster) < 2:
+                    # 2 (or more) brokers disagree on baseLosses -> need tie-breaker!
+                    if len(job.votes) < self.cfg.max_attempts:
+                        job.status = "pending"
+                        job.leased_to = None
+                        job.leased_user = None
+                        job.leased_ip = None
+                        job.lease_expires_at = 0.0
+                        self._stats["canaryDisputes"] += 1
+                        self._persist_locked()
+                        return {"outcome": "disputed", "job": job, "vote": last_vote, "reason": "canary_dispute"}
+                else:
+                    agreeing_actors = {a for a, _ in cluster}
+                    valid_votes = [
+                        v for v in job.votes
+                        if self._broker_actor_id(v.broker_key, v.broker_user, v.broker_ip) in agreeing_actors
+                    ]
+                    canary_outliers = [
+                        v for v in job.votes
+                        if self._broker_actor_id(v.broker_key, v.broker_user, v.broker_ip) not in agreeing_actors
+                    ]
+                    for out_v in canary_outliers:
+                        self._add_canary_strike_locked(out_v.broker_key, out_v.broker_user, out_v.broker_ip)
+
+        n_acc = sum(1 for v in valid_votes if v.accepted)
+        n_rej = sum(1 for v in valid_votes if not v.accepted)
+
+        # Confirmed accept: reached required independent agreeing accepts.
+        if n_acc >= req_acc and n_rej == 0:
+            job.status = "accepted"
+            self._jobs.pop(job.job_id, None)
+            self._stats["accepted"] += 1
+            self._persist_locked()
+            credited = [v.broker_user for v in valid_votes if v.accepted and v.broker_user]
+            return {
+                "outcome": "accepted",
+                "job": job,
+                "vote": valid_votes[-1],
+                "creditedUsers": credited,
+                "canaryOutliers": [v.broker_key for v in canary_outliers],
+            }
+
+        # Confirmed reject: reached required independent agreeing rejects.
+        if n_rej >= req_rej and (n_acc == 0 or n_rej > n_acc):
+            job.status = "rejected"
+            self._jobs.pop(job.job_id, None)
+            self._stats["rejected"] += 1
+            self._persist_locked()
+            credited = [v.broker_user for v in valid_votes if not v.accepted and v.broker_user]
+            return {
+                "outcome": "rejected",
+                "job": job,
+                "vote": valid_votes[-1],
+                "creditedUsers": credited,
+                "canaryOutliers": [v.broker_key for v in canary_outliers],
+            }
+
+        # Still need another independent broker (2nd accept, 2nd reject, or 3rd tie-breaker).
+        if len(job.votes) < self.cfg.max_attempts:
+            job.status = "pending"
+            job.leased_to = None
+            job.leased_user = None
+            job.leased_ip = None
+            job.lease_expires_at = 0.0
+            if n_rej > 0:
+                self._stats["disputed"] += 1
+            self._persist_locked()
+            return {"outcome": "disputed", "job": job, "vote": last_vote}
+
+        # Reached max_attempts: majority decides (ties give benefit of doubt to trainer).
+        if n_acc >= n_rej:
+            job.status = "accepted"
+            self._jobs.pop(job.job_id, None)
+            self._stats["accepted"] += 1
+            self._persist_locked()
+            credited = [v.broker_user for v in valid_votes if v.accepted and v.broker_user]
+            return {
+                "outcome": "accepted",
+                "job": job,
+                "vote": valid_votes[-1] if valid_votes else last_vote,
+                "creditedUsers": credited,
+                "canaryOutliers": [v.broker_key for v in canary_outliers],
+            }
+        job.status = "rejected"
+        self._jobs.pop(job.job_id, None)
+        self._stats["rejected"] += 1
+        self._persist_locked()
+        credited = [v.broker_user for v in valid_votes if not v.accepted and v.broker_user]
+        return {
+            "outcome": "rejected",
+            "job": job,
+            "vote": valid_votes[-1] if valid_votes else last_vote,
+            "creditedUsers": credited,
+            "canaryOutliers": [v.broker_key for v in canary_outliers],
+        }
 
     def submit_result(
         self,
@@ -908,15 +1434,7 @@ class BrokerVerifyManager:
         broker_ip: str,
         payload: dict,
     ) -> dict:
-        """Process a broker's evaluation report and decide next state.
-
-        Returns a dict with ``outcome`` in:
-          - ``"accepted"``  (job finalized & removed; caller applies delta)
-          - ``"rejected"``  (job finalized & removed; caller discards delta & penalizes)
-          - ``"disputed"``  (job re-queued for independent confirmation broker)
-          - ``"canary_rejected"`` (broker failed canary; job re-queued for honest broker)
-          - ``"error"``     (invalid request / unauthorized lease; caller returns HTTP 400/403/404)
-        """
+        """Process a broker's evaluation report and decide next state."""
         with self._lock:
             now = float(self._clock())
             self._expire_leases_locked(now)
@@ -934,8 +1452,11 @@ class BrokerVerifyManager:
             base_losses = _validate_losses(payload.get("baseLosses"), n_win)
             cand_losses = _validate_losses(payload.get("candLosses"), n_win)
             if base_losses is None or cand_losses is None:
-                return {"outcome": "error", "httpStatus": 400,
-                        "detail": f"baseLosses and candLosses must be finite arrays of length {n_win}"}
+                return {
+                    "outcome": "error",
+                    "httpStatus": 400,
+                    "detail": f"baseLosses and candLosses must be finite arrays of length {n_win}",
+                }
 
             train_delta: Optional[float] = None
             if job.train_eval_spec is not None:
@@ -951,14 +1472,12 @@ class BrokerVerifyManager:
             engine = str(payload.get("engine") or "").strip()[:64]
 
             actor = self._broker_actor_id(broker_key, broker_user, broker_ip)
-            canary_key = CanaryStore.make_key(job.revision, job.eval_spec)
+            canary_key = CanaryStore.make_key(job.revision, job.eval_spec, precision=precision)
             canary = self._canary.check_and_record(
                 canary_key, actor, base_losses, tol=self.cfg.canary_tol
             )
             if not canary["ok"]:
-                self._stats["canaryMismatches"] += 1
-                self._broker_canary_mismatches[actor] = self._broker_canary_mismatches.get(actor, 0) + 1
-                # Exclude this broker and re-queue for an honest broker.
+                mism = self._add_canary_strike_locked(broker_key, broker_user, broker_ip)
                 job.status = "pending"
                 job.leased_to = None
                 job.leased_user = None
@@ -969,11 +1488,15 @@ class BrokerVerifyManager:
                     job.excluded_users.add(broker_user)
                 if broker_ip:
                     job.excluded_ips.add(broker_ip)
+                cd = max(self.cfg.broker_cooldown_s, self.cfg.release_cooldown_s)
+                if cd > 0:
+                    self._set_cooldown_locked(broker_key, broker_user, broker_ip, now + cd)
+                self._persist_locked()
                 return {
                     "outcome": "canary_rejected",
                     "job": job,
                     "canary": canary,
-                    "brokerMismatches": self._broker_canary_mismatches[actor],
+                    "brokerMismatches": mism,
                 }
 
             accepted, mean_delta, margin = solo_check.judge_paired(
@@ -999,6 +1522,8 @@ class BrokerVerifyManager:
                 engine=engine,
                 canary_status=str(canary["status"]),
                 submitted_at=now,
+                base_losses=tuple(base_losses),
+                cand_losses=tuple(cand_losses),
             )
             job.votes.append(vote)
             job.excluded_clients.add(broker_key)
@@ -1006,7 +1531,8 @@ class BrokerVerifyManager:
                 job.excluded_users.add(broker_user)
             if broker_ip:
                 job.excluded_ips.add(broker_ip)
-            self._broker_last_done[actor] = now
+            if self.cfg.broker_cooldown_s > 0:
+                self._set_cooldown_locked(broker_key, broker_user, broker_ip, now + self.cfg.broker_cooldown_s)
 
             if eval_s > 0.0:
                 self._recent_eval_s.append(eval_s)
@@ -1020,58 +1546,24 @@ class BrokerVerifyManager:
                 if len(self._recent_train_deltas) > 100:
                     del self._recent_train_deltas[:-100]
 
-            n_acc = sum(1 for v in job.votes if v.accepted)
-            n_rej = sum(1 for v in job.votes if not v.accepted)
-
-            # Fast path: first vote accepts -> finalize immediately.
-            if n_acc == 1 and n_rej == 0:
-                job.status = "accepted"
-                self._jobs.pop(job_id, None)
-                self._stats["accepted"] += 1
-                return {"outcome": "accepted", "job": job, "vote": vote}
-
-            # Single reject with dispute confirmation enabled -> ask independent 2nd broker.
-            if n_rej == 1 and n_acc == 0 and self.cfg.require_dispute_confirm and self.cfg.max_attempts >= 2:
-                job.status = "pending"
-                job.leased_to = None
-                job.leased_user = None
-                job.leased_ip = None
-                job.lease_expires_at = 0.0
-                self._stats["disputed"] += 1
-                return {"outcome": "disputed", "job": job, "vote": vote}
-
-            # 2 independent rejects -> confirmed rejection.
-            if n_rej >= 2 or (n_rej == 1 and not self.cfg.require_dispute_confirm):
-                job.status = "rejected"
-                self._jobs.pop(job_id, None)
-                self._stats["rejected"] += 1
-                return {"outcome": "rejected", "job": job, "vote": vote}
-
-            # Split 1-1 -> ask independent 3rd broker if allowed; otherwise accept (benefit of doubt).
-            if n_acc == 1 and n_rej == 1 and len(job.votes) < self.cfg.max_attempts:
-                job.status = "pending"
-                job.leased_to = None
-                job.leased_user = None
-                job.leased_ip = None
-                job.lease_expires_at = 0.0
-                return {"outcome": "disputed", "job": job, "vote": vote}
-
-            if n_acc >= n_rej:
-                job.status = "accepted"
-                self._jobs.pop(job_id, None)
-                self._stats["accepted"] += 1
-                return {"outcome": "accepted", "job": job, "vote": vote}
-            job.status = "rejected"
-            self._jobs.pop(job_id, None)
-            self._stats["rejected"] += 1
-            return {"outcome": "rejected", "job": job, "vote": vote}
+            return self._resolve_job_votes_locked(job, vote)
 
     def _expire_leases_locked(self, now: float) -> int:
         expired = 0
         for job in self._jobs.values():
             if job.status == "leased" and now >= job.lease_expires_at:
-                if job.leased_to:
-                    job.excluded_clients.add(job.leased_to)
+                l_key = job.leased_to
+                l_user = job.leased_user
+                l_ip = job.leased_ip or ""
+                if l_key:
+                    job.excluded_clients.add(l_key)
+                if l_user:
+                    job.excluded_users.add(l_user)
+                if l_ip:
+                    job.excluded_ips.add(l_ip)
+                cd = max(self.cfg.broker_cooldown_s, self.cfg.release_cooldown_s)
+                if cd > 0 and (l_key or l_user or l_ip):
+                    self._set_cooldown_locked(l_key or "", l_user, l_ip, now + cd)
                 job.status = "pending"
                 job.leased_to = None
                 job.leased_user = None
@@ -1081,46 +1573,48 @@ class BrokerVerifyManager:
                 self._stats["leasesExpired"] += 1
         return expired
 
-    def tick(self) -> list[dict]:
-        """Expire stale leases and resolve timed-out pending jobs.
+    def _timeout_action_for_job(self, job: BrokerVerifyJob) -> str:
+        """Never allow a single unconfirmed reject to grief an honest delta at timeout/round-end."""
+        n_rej = sum(1 for v in job.votes if not v.accepted)
+        confirmed_rej = n_rej >= 2 or (n_rej == 1 and not self.cfg.require_dispute_confirm)
+        if self.cfg.fallback == "adaptive_stats" and not confirmed_rej:
+            self._stats["timedOutFallback"] += 1
+            return "fallback_accept"
+        self._stats["timedOutRejected"] += 1
+        return "timeout_reject"
 
-        Returns a list of ``{"action": "fallback_accept"|"timeout_reject", "job": job}``.
-        """
+    def tick(self) -> list[dict]:
+        """Expire stale leases and resolve timed-out pending jobs."""
         actions: list[dict] = []
         with self._lock:
             now = float(self._clock())
             self._expire_leases_locked(now)
+            changed = False
             for job_id in list(self._jobs.keys()):
                 job = self._jobs[job_id]
                 if (now - job.created_at) < self.cfg.timeout_s:
                     continue
-                # If a job already received a reject vote and timed out waiting for
-                # confirmation, never silently accept a suspect delta.
-                has_reject = any(not v.accepted for v in job.votes)
                 self._jobs.pop(job_id, None)
                 job.status = "timed_out"
-                if self.cfg.fallback == "adaptive_stats" and not has_reject:
-                    self._stats["timedOutFallback"] += 1
-                    actions.append({"action": "fallback_accept", "job": job})
-                else:
-                    self._stats["timedOutRejected"] += 1
-                    actions.append({"action": "timeout_reject", "job": job})
+                act = self._timeout_action_for_job(job)
+                actions.append({"action": act, "job": job})
+                changed = True
+            if changed:
+                self._persist_locked()
         return actions
 
     def drain_round_end(self) -> list[dict]:
         """Resolve all outstanding jobs cleanly at round boundary."""
         actions: list[dict] = []
         with self._lock:
+            changed = bool(self._jobs)
             for job_id in list(self._jobs.keys()):
                 job = self._jobs.pop(job_id)
-                has_reject = any(not v.accepted for v in job.votes)
                 job.status = "timed_out"
-                if self.cfg.fallback == "adaptive_stats" and not has_reject:
-                    self._stats["timedOutFallback"] += 1
-                    actions.append({"action": "fallback_accept", "job": job})
-                else:
-                    self._stats["timedOutRejected"] += 1
-                    actions.append({"action": "timeout_reject", "job": job})
+                act = self._timeout_action_for_job(job)
+                actions.append({"action": act, "job": job})
+            if changed:
+                self._persist_locked()
         return actions
 
     def summary(self) -> dict:
