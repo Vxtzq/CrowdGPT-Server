@@ -8763,7 +8763,9 @@ def _cleanup_tick():
     except Exception as e: log.error(f"orphan sweep error: {e}")
     try: _pool_cleanup_tick()
     except Exception as e: log.error(f"pool cleanup error: {e}")
-    try: _broker_verify_tick()
+    try:
+        _bv_tick = globals().get("_broker_verify_tick")
+        if callable(_bv_tick): _bv_tick()
     except Exception as e: log.error(f"broker verify tick error: {e}")
     if expired_tasks or stale_shards:
         log.info(f"🧹 GC: cleaned {len(expired_tasks)} tasks + {len(stale_shards)} shards")
@@ -8836,7 +8838,8 @@ def round_watchdog():
                         log.info(f"⏱️ Force-completing pool {p['pool_id']} ({len(p['deltas'])}/{len(p['clients'])} deltas)")
                         _complete_pool_sync(p)
                         _note_pool_end(p, p.get("outcome") or "failed", missing="roundEnded")
-                    _broker_verify_drain_round_end()
+                    _bv_drain = globals().get("_broker_verify_drain_round_end")
+                    if callable(_bv_drain): _bv_drain()
                     with pool_lock:
                         ready = list(ready_pools); ready_pools.clear()
                         if ready:
@@ -11723,7 +11726,7 @@ def get_round_status(request: Request):
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
         "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
         "objectiveGate": objective_gate_state(), "anchor": anchor_state_now(),
-        "brokerVerify": BROKER_VERIFIER.summary()}
+        **({"brokerVerify": globals()["BROKER_VERIFIER"].summary()} if "BROKER_VERIFIER" in globals() else {})}
 
 def _parse_client_batch_sizes(headers, model_version: str = "v1.6") -> Tuple[int, int]:
     """Return ``(bs, bs_declared)`` from client headers.
@@ -11931,9 +11934,11 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     # Dispatch lightweight broker-GPU delta verification before matchmaking (and even
     # during the late-round window where a full training task cannot start, since a
     # forward-only verification finishes in seconds).
+    _bv_mgr = globals().get("BROKER_VERIFIER")
+    _bv_mod = globals().get("BROKER_VERIFY")
     if (skip_weights and not _in_active_training and _left >= 60.0
-            and BROKER_VERIFIER.cfg.enabled
-            and (request.headers.get("X-Client-Broker-Verify") or "").strip().lower() == BROKER_VERIFY.PROTOCOL):
+            and _bv_mgr is not None and _bv_mod is not None and _bv_mgr.cfg.enabled
+            and (request.headers.get("X-Client-Broker-Verify") or "").strip().lower() == _bv_mod.PROTOCOL):
         _locked_check = globals().get("_client_locked_in_pool")
         with pool_lock:
             _is_locked = bool(_locked_check(client_key)) if callable(_locked_check) else False
@@ -11945,7 +11950,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
                     _bu = users_db["users"].get(_buid)
                     if _bu:
                         _bflags = int((_bu.get("stats") or {}).get("byzantine_flags", 0) or 0)
-            _bv_task = BROKER_VERIFIER.lease_next(
+            _bv_task = _bv_mgr.lease_next(
                 broker_key=client_key,
                 broker_user=_buid,
                 broker_ip=client_ip,
@@ -14185,7 +14190,7 @@ def get_stats(request: Request):
             "banThreshold": CROSS_CHECK["BAN_THRESHOLD"]},
         "matchmaking": mm, "byzantineFlagCounts": _snapshot_byzantine_flag_counts(),
         "poolLag": _pool_lag_summary(),
-        "brokerVerify": BROKER_VERIFIER.summary(),
+        **({"brokerVerify": globals()["BROKER_VERIFIER"].summary()} if "BROKER_VERIFIER" in globals() else {}),
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
             "uploadIntervalHours": HF_UPLOAD_INTERVAL_HOURS,
             "revision": current_hf_revision, "revisionStep": hf_revision_global_step,
