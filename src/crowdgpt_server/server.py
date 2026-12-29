@@ -14687,9 +14687,9 @@ async def startup():
     log.info(f"🎲 Shuffle: {FL_CONFIG['SHUFFLE_CHUNKS']} | epoch={data_position['epoch']} | "
              f"pos={data_position['permutationPos']}/{len(data_position['permutation'])}")
     log.info(f"📦 Dataset: {dataset_info['totalChunks']} chunks")
-    if AUX_DATASET_CONFIG.get("repoId"):
+    if isinstance(AUX_DATASET_CONFIG, dict) and AUX_DATASET_CONFIG.get("repoId"):
         log.info(f"📚 Aux Dataset: {AUX_DATASET_CONFIG['repoId']} | "
-                 f"poolProb={AUX_DATASET_CONFIG['poolProb']:.2f} | "
+                 f"poolProb={AUX_DATASET_CONFIG['poolProb']} | "
                  f"chunks={aux_dataset_info['totalChunks']} | "
                  f"initialized={aux_dataset_info['initialized']}")
     log.info(f"🎚️ Delta codec: ask={CLIENT_CODEC} frac={CLIENT_SPARSE_FRAC}, "
