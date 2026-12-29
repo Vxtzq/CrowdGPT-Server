@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.42"
+SERVER_VERSION = "3.43"
 
 import numpy as np
 import torch
@@ -1877,7 +1877,8 @@ def _persist_pool_activated(pool: dict):
                                 for c in pool.get("clients", [])]
         ORCH.scheduling.activate_pool(
             pool["pool_id"], chunk_idx=pool.get("chunk_idx"), task_id=pool.get("task_id"),
-            recovery={"version": 1, "network_tags": pool["network_tags"]},
+            recovery={"version": 1, **{key: pool[key] for key in (
+                "network_tags", "microbatch_contract", "rescue", "async_peer_pin") if key in pool}},
             target_seed=pool.get("target_seed"), target_autocast=pool.get("target_autocast"),
             target_optimizer=pool.get("target_optimizer"), target_steps=pool.get("target_steps"),
             target_lr=pool.get("target_lr"),
@@ -1902,7 +1903,8 @@ def _persist_rescue(pool: dict) -> bool:
     """Save both membership and the single-use seat under pool_lock."""
     if ORCH is None: return True
     if pool.get("restored") and not pool.get("recovery_known"): return False
-    state = {k: pool[k] for k in ("rescue", "left", "left_why", "network_tags") if k in pool}
+    state = {k: pool[k] for k in ("rescue", "left", "left_why", "network_tags",
+                                  "microbatch_contract", "async_peer_pin") if k in pool}
     try:
         ORCH.scheduling.save_recovery(pool["pool_id"], pool["clients"], {"version": 1, **state})
         return True
@@ -2191,10 +2193,12 @@ def _restore_orchestrator_state() -> bool:
                 recovery = pv.recovery or {}
                 if recovery.get("version") == 1:
                     p["recovery_known"] = True
-                    for k in ("left", "left_why", "network_tags", "rescue"):
+                    for k in ("left", "left_why", "network_tags", "rescue", "microbatch_contract", "async_peer_pin"):
                         if k in recovery: p[k] = recovery[k]
                     if pv.pinned_hf and pv.pinned_hf.get("step") == pv.weight_step:
                         p["pinned_hf"] = pv.pinned_hf
+                    elif p.get("async_peer_pin"):
+                        p["pinned_hf"] = p["async_peer_pin"]
                 pools[pv.pool_id] = p
                 for c in pv.clients:
                     # Nobody could poll while the server was down. Count the silence from now, or
@@ -2217,6 +2221,7 @@ def _restore_orchestrator_state() -> bool:
                         **({"targetDeltaNetKernel": pv.target_deltanet_kernel}
                            if getattr(pv, "target_deltanet_kernel", None) is not None else {}),
                         "baseStep": pv.base_step,
+                        **p.get("microbatch_contract", {}),
                     }
         with shard_lock:
             task_tickets.clear()
@@ -2412,6 +2417,8 @@ CROSS_CHECK = {
     "DISTANCE_THRESHOLD_RATIO": _env_float("CROWDGPT_CROSS_CHECK_THRESHOLD", 5.0),
     "BAN_THRESHOLD": _env_int("CROWDGPT_BYZANTINE_BAN_THRESHOLD", 3),
 }
+FLEXIBLE_MICROBATCH = os.getenv("CROWDGPT_FLEXIBLE_MICROBATCH", "0") == "1"
+ASYNC_PEER = os.getenv("CROWDGPT_ASYNC_PEER", "0") == "1"
 if CROSS_CHECK["COHORT_SIZE"] < 2: CROSS_CHECK["COHORT_SIZE"] = 3
 
 # Two-delta pools have no core pair to calibrate a 5x threshold against, so judge the two
@@ -4813,7 +4820,7 @@ def _round_step_cap(pool_id: str, clients: list, steps: int, precision: Optional
     if rate_assumed: note += f" (unmeasured assumed {rate:,.0f} tok/s)"
     return fit, note
 
-def _activate_pool(pool: dict):
+def _activate_pool(pool: dict, *, async_pin=None, async_deadline=None):
     global current_data_shard
     pool_id = pool["pool_id"]
     task_id = f"round_{round_state['current_round']}_{pool_id}"
@@ -4838,6 +4845,14 @@ def _activate_pool(pool: dict):
     target_steps, round_note = _round_step_cap(pool_id, pool["clients"], target_steps, precision=pool_autocast)
     step_note += round_note
     accum = max(1, CROSS_CHECK["TARGET_ACCUM_STEPS"])
+    if async_pin is not None:
+        rate, _ = _effective_tok_s(hw, pool_autocast)
+        # Leave time for a later request and its download before the shared deadline.
+        time_budget = max(0.0, (async_deadline - time.time() - MATCHMAKING["RESCUE_DL_MARGIN_S"]) / 2)
+        tokens_per_microstep = CROSS_CHECK["TARGET_BATCH_SIZE"] * MODEL_CONFIG["maxSeqLen"]
+        fit = int(time_budget * (rate or 0.0) // tokens_per_microstep)
+        target_steps = min(target_steps, fit // accum * accum)
+        step_note += f", async peer budget caps to {target_steps} micro-steps"
     if target_steps <= 0 or (target_steps < pre_round_steps and target_steps < 2 * accum):
         log.info(f"⏳ Pool {pool_id} leaves {_round_time_left_s() / 60:.0f} min in round "
                  f"{round_state['current_round']}: not activating, clients stay waiting")
@@ -4866,9 +4881,11 @@ def _activate_pool(pool: dict):
     if pool_dn_kernel is not None:
         pool["target_deltanet_kernel"] = pool_dn_kernel
     _gs = globals().get("global_step")
+    if async_pin is not None:
+        _gs = int(async_pin["step"])
     if _gs is not None:
         pool["base_step"] = int(_gs)
-        if int(globals().get("SNAPSHOT_RING_MAX", 1)) > 1:
+        if async_pin is None and int(globals().get("SNAPSHOT_RING_MAX", 1)) > 1:
             _snap_fn = globals().get("_weight_snapshot_for")
             if callable(_snap_fn):
                 try: _snap_fn("bf16", target_step=int(_gs))
@@ -4878,6 +4895,17 @@ def _activate_pool(pool: dict):
              f"targetOptimizer={pool_optimizer}; targetLr={pool_lr:g}; warmup={pool_warmup}")
     pool.update({"status": "training", "chunk_idx": chunk_idx, "task_id": task_id,
         "target_seed": target_seed, "activated_at": time.time(), "target_steps": target_steps})
+    if async_pin is not None:
+        pool["async_peer_pin"] = pool["pinned_hf"] = async_pin
+        pool["rescue"] = {"reason": "async_peer", "opened_at": pool["activated_at"],
+                          "deadline": async_deadline, "open": True, "by": None, "taken_at": None}
+    flexible_microbatch = globals().get("FLEXIBLE_MICROBATCH", False)
+    if async_pin is not None or (flexible_microbatch and CROSS_CHECK["TARGET_BATCH_SIZE"] > 0):
+        pool["microbatch_contract"] = {
+            "flexibleMicrobatch": flexible_microbatch,
+            "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
+            "targetAccumSteps": accum,
+        }
     # When the 2-optimizer-step floor forces more work than a very slow peer can complete
     # inside POOL_COMPLETE_S (e.g. 16-26 tok/s needing 84-136 min for 16 micro-steps),
     # extend this pool's completion deadline (capped at POOL_TIMEOUT_S) instead of killing
@@ -4907,6 +4935,7 @@ def _activate_pool(pool: dict):
         "targetWarmupSteps": pool_warmup,
         **({"targetDeltaNetKernel": pool_dn_kernel} if pool_dn_kernel is not None else {}),
         **({"baseStep": int(_gs)} if _gs is not None else {}),
+        **pool.get("microbatch_contract", {}),
     }
     with shard_lock:
         current_data_shard.update({"chunkIdx": chunk_idx, "shardId": pool_id,
@@ -5886,6 +5915,31 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                  f"(backend={hw_sig[0]}, autocast={hw_sig[2]}, optim={hw_sig[3]})")
         return new_pool
 
+def _maybe_start_async_peer(pool: dict, client_key: str) -> None:
+    """Start the first replica and reserve its second slot for a later request."""
+    if (not ASYNC_PEER or MODEL_VERSION != "v1.7" or not MATCHMAKING["RESCUE_ENABLED"]
+            or MATCHMAKING["POOL_SIZE"] != 2 or not CROSS_CHECK["ENABLED"]
+            or CROSS_CHECK["TARGET_BATCH_SIZE"] <= 0
+            or pool["status"] != "forming" or pool["clients"] != [client_key]):
+        return
+    hw = client_hardware.get(client_key) or {}
+    if not hw.get("supports_async_peer"):
+        return
+    now = time.time()
+    left = _round_time_left_s() - ROUND_END_MARGIN_S
+    if left < MATCHMAKING["RESCUE_MIN_LEFT_S"]:
+        return
+    pin = _build_hf_weights_metadata("bf16", target_step=global_step)
+    if not pin or not pin.get("revision") or pin.get("step") is None:
+        return
+    lag = global_step - int(pin["step"])
+    if lag < 0 or lag > CROWDGPT_MAX_STALE_STEPS // 2:
+        return
+    if (pin.get("checkpointDiff") or {}).get("patchOnly") and not hw.get("checkpoint_diff"):
+        return
+    _activate_pool(pool, async_pin=pin, async_deadline=now + min(left, MATCHMAKING["POOL_COMPLETE_S"]))
+
+
 def _build_task_payload(pool: dict, client_key: str) -> dict:
     _task_meta = db["tasks"].get(pool["task_id"]) or {}
     # Server-side pool creation time. Every member of the pool gets the same value, which is
@@ -5957,10 +6011,12 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             "targetDurationHours": round_state["round_duration_hours"]},
         "crossCheck": {"enabled": True, "cohortSize": len(pool["clients"]),
             "cohortPosition": pool["clients"].index(client_key),
+            **({"isSolo": False} if pool.get("async_peer_pin") else {}),
             "targetSeed": pool["target_seed"],
             "targetLocalSteps": pool.get("target_steps", CROSS_CHECK["TARGET_LOCAL_STEPS"]),
             "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
             "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
+            **pool.get("microbatch_contract", {}),
             "targetAutocast": _cli_ac,
             "targetOptimizer": pool.get("target_optimizer") or CROSS_CHECK["TARGET_OPTIMIZER"],
             "targetLr": pool.get("target_lr") if pool.get("target_lr") is not None else LEGACY_CLIENT_LR,
@@ -5977,12 +6033,12 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
             **({"controlCodec": spk3.TAG} if USE_SPK3 else {}),
             "targetEngramCodec": CLIENT_ENGRAM_CODEC,
             "harmonizeMode": "strict" if CROSS_CHECK["TARGET_BATCH_SIZE"] > 0 else "per_client_bs",
-            "instruction": ("Train on the assigned shard with EXACTLY: "
-                "seed=targetSeed, micro_steps=targetLocalSteps, "
-                "batch_size=min(your_max_bs, targetBatchSize), autocast=targetAutocast, "
-                "lr=targetLr. "
-                "Use accum_steps=targetAccumSteps; report the actual optimizerSteps and accum in "
-                "the submit body. "
+            "instruction": ("Train the assigned shard in targetSeed order with targetAutocast and targetLr. "
+                + ("Preserve targetBatchSize * targetAccumSteps samples per optimizer update and "
+                   "targetBatchSize * targetLocalSteps samples in total. "
+                   if (pool.get("microbatch_contract") or {}).get("flexibleMicrobatch") else
+                   "Use targetLocalSteps, targetBatchSize and targetAccumSteps. ")
+                + "Report the actual optimizerSteps and accum in the submit body. "
                 "If targetOptimizer is set (adamw_fp32/adamw8bit), use that optimizer. "
                 "Report actualOptimizer in submit body. "
                 + ("Send SPK3 with all v1.7 control deltas as FP32 and apply targetSparseFrac "
@@ -6463,6 +6519,12 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float,
     if not pool["clients"]: return False
     if client_key in pool.get("left", ()) or client_key in pool["clients"]: return False
     if now >= rescue["deadline"]: return False
+    if pool.get("async_peer_pin"):
+        hw = client_hardware.get(client_key) or {}
+        if not hw.get("supports_async_peer"):
+            return False
+        if (pool["async_peer_pin"].get("checkpointDiff") or {}).get("patchOnly") and not hw.get("checkpoint_diff"):
+            return False
     if pool.get("restored"):
         if (((pool.get("pinned_hf") or {}).get("checkpointDiff") or {}).get("patchOnly")
                 and not client_hardware.get(client_key, {}).get("checkpoint_diff")):
@@ -6519,9 +6581,13 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float,
     _lr = pool.get("target_lr")
     if _lr is not None and abs(float(_lr) - LEGACY_CLIENT_LR) > 1e-12 and not hw.get("supports_target_lr"):
         return False
-    tok_s = _measured_tok_s(hw, pool.get("target_autocast"))
-    if not tok_s: return False   # unmeasured: no way to tell whether it makes the deadline
-    bs = CROSS_CHECK["TARGET_BATCH_SIZE"] or max(1, int(hw.get("bs") or 1))
+    if pool.get("async_peer_pin"):
+        tok_s, _ = _effective_tok_s(hw, pool.get("target_autocast"))
+    else:
+        tok_s = _measured_tok_s(hw, pool.get("target_autocast"))
+    if not tok_s: return False
+    bs = (pool.get("microbatch_contract") or {}).get("targetBatchSize", CROSS_CHECK["TARGET_BATCH_SIZE"])
+    bs = bs or max(1, int(hw.get("bs") or 1))
     _raw_rf = MATCHMAKING.get("RESCUE_BUDGET_FRACTION", 0.75)
     r_frac = (float(_raw_rf) if (isinstance(_raw_rf, (int, float))
                                  and not isinstance(_raw_rf, bool)
@@ -7032,7 +7098,8 @@ def _complete_pool_sync(pool: dict):
             merged = _merge_pool_deltas(pool_id, survivors)
         with pool_lock:
             _sig = pool.get("hardware_sig")
-            _target_bs = int(CROSS_CHECK.get("TARGET_BATCH_SIZE") or 0)
+            _target_bs = int((pool.get("microbatch_contract") or {}).get(
+                "targetBatchSize", CROSS_CHECK.get("TARGET_BATCH_SIZE")) or 0)
             # Strict mode (TARGET_BATCH_SIZE > 0) trains every member at TARGET_BATCH_SIZE;
             # only per_client_bs mode (TARGET_BATCH_SIZE == 0) uses the pool's hardware batch bucket.
             if _target_bs > 0:
@@ -9094,6 +9161,11 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                         and tgt_seed is not None and cc_actual_seed is not None and int(cc_actual_seed) == int(tgt_seed)
                     )
                 except (TypeError, ValueError): cc_matches_ticket = False
+            if (task_meta.get("flexibleMicrobatch") and cc_used and not cc_matches_ticket
+                    and cc_actual_bs is not None and cc_actual_steps is not None):
+                cc_matches_ticket = _matches_flexible_microbatch(task_meta, body)
+                if not cc_matches_ticket:
+                    raise HTTPException(status_code=400, detail="Submission does not match the task's optimizer windows")
             if HARDEN["MIN_TRAIN_TIME_S"] > 0 and not cc_matches_ticket:
                 t = task_tickets.get(client_key)
                 if t and t.get("taskId") == task_id:
@@ -9126,6 +9198,9 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             if 0 < assigned_steps < local_steps:
                 log.warning(f"⚠️ {client_key}: localSteps {local_steps} clamped to assigned {assigned_steps}")
                 local_steps = assigned_steps
+            if cc_matches_ticket and task_meta.get("flexibleMicrobatch"):
+                # The accounting limits are expressed in the task's reference layout.
+                local_steps = min(assigned_steps, HARDEN["MAX_LOCAL_STEPS"])
             # A3: the client reports the optimizer steps it actually took (and its accum), so the
             # aggregate can be normalised by steps instead of by an assumed trajectory length.
             # Absent fields mean a legacy client; they are stored as absent, never guessed.
@@ -9437,6 +9512,21 @@ def _issue_ticket(client_key: str, task_id: str):
         if len(task_tickets) > 20000:
             for k in sorted(task_tickets, key=lambda k: task_tickets[k]["createdAt"])[:5000]:
                 task_tickets.pop(k, None)
+def _matches_flexible_microbatch(task: dict, body: dict) -> bool:
+    batch, accum, steps = (task.get(key) for key in ("targetBatchSize", "targetAccumSteps", "targetLocalSteps"))
+    actual_batch, actual_accum, actual_steps = (body.get(key) for key in ("actualBatchSize", "accum", "actualSteps"))
+    sizes = (batch, accum, steps, actual_batch, actual_accum, actual_steps)
+    if any(type(size) is not int or size <= 0 for size in sizes):
+        return False
+    return (
+        body.get("actualSeed") == task.get("targetSeed")
+        and body.get("localSteps") == actual_steps
+        and body.get("optimizerSteps") == (steps + accum - 1) // accum
+        and actual_batch * actual_accum == batch * accum
+        and actual_batch * actual_steps == batch * steps
+    )
+
+
 def _bounded_tokens(body: dict, client_key: str, local_steps: int) -> int:
     try: claimed = max(0, int(body.get("tokensProcessed", 0) or 0))
     except Exception: claimed = 0
@@ -11638,6 +11728,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "checkpoint_diff": supports_patches,
         "supports_target_lr": _parse_bool_header(request.headers.get("X-Client-Target-Lr")) is True,
         "supports_target_warmup": _parse_bool_header(request.headers.get("X-Client-Target-Warmup")) is True,
+        "supports_async_peer": _parse_bool_header(request.headers.get("X-Client-Async-Peer")) is True,
         "model_versions": sorted(_parse_client_model_versions(request.headers.get("X-Client-Model-Versions"))),
         "deltanet_kernel": ((request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower()
                             if (request.headers.get("X-Client-DeltaNet-Kernel") or "").strip().lower() in ("fla", "torch")
@@ -11718,7 +11809,10 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
             if _asolo_activated:
                 _adaptive_consume_solo_grant(client_key)
         else:
-            pool = _matchmake(client_key)
+            with pool_lock:
+                pool = _matchmake(client_key)
+                if globals().get("ASYNC_PEER", False):
+                    _maybe_start_async_peer(pool, client_key)
     with pool_lock:
         if pool["status"] == "forming":
             _fill = len(pool["clients"])
@@ -11740,6 +11834,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         pool_id = pool["pool_id"]
         pool_size = len(pool["clients"])
         pool_base_step = pool.get("base_step")
+        if pool.get("async_peer_pin") and not skip_weights:
+            raise HTTPException(status_code=409, detail="This task requires its pinned Hugging Face weights")
         # A restored pool may pin a patch-only commit even after periodic mode is disabled.
         if not supports_patches and ((pool.get("pinned_hf") or {}).get("checkpointDiff") or {}).get("patchOnly"):
             raise HTTPException(status_code=426, detail="This task requires verified HF checkpoint diffs")
