@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.53"
+SERVER_VERSION = "3.54"
 
 import numpy as np
 import torch
@@ -117,6 +117,8 @@ from crowdgpt_server.outer_step import nesterov_update as _outer_nesterov_update
     streaming_scales as _outer_scales, buffer_bytes as _outer_buffer_bytes
 from crowdgpt_server import pool_policy as POOL_POLICY
 from crowdgpt_server import adaptive_replication as ADAPTIVE_POLICY
+from crowdgpt_server import canary as CANARY_POLICY
+from crowdgpt_server import canary_runtime as CANARY_RUNTIME
 from crowdgpt_server import token_wsd
 from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_round_modules,
                         check_round_paradigms, gate_state, select_by_objective,
@@ -196,11 +198,28 @@ MODEL_VERSION = _normalize_model_version(os.getenv("CROWDGPT_MODEL_VERSION"))
 DATA_ROOT = (os.getenv("CROWDGPT_DATA_ROOT", "") or "").strip()
 
 # ============ CONFIGURATION ============
-PORT = 5006
+PORT = int(os.getenv("CROWDGPT_PORT", "5006") or "5006")
 # Checkpoints, users.json, logs and the orchestrator files: CROWDGPT_HOME, else the working directory
 # (crowdgpt_server.paths). Never beside this source file.
 BASE_DIR = _home()
+CANARY_ROOT = (Path(DATA_ROOT) / "runs" / "canary") if DATA_ROOT else (BASE_DIR / "runs" / "canary")
+_BOOT_CANONICAL_OVERRIDE = (
+    None
+    if os.getenv("CROWDGPT_IGNORE_CANONICAL_PROMOTION", "0") == "1"
+    else CANARY_POLICY.load_canonical_override(CANARY_ROOT)
+)
+
+
+def _apply_boot_canonical_override_paths() -> None:
+    ov = _BOOT_CANONICAL_OVERRIDE
+    if ov is None:
+        return
+    globals()["MODEL_VERSION"] = ov.model_version
+    globals()["STATE_DIR"] = Path(ov.state_dir)
+
+
 STATE_DIR = _resolve_state_dir(BASE_DIR, MODEL_VERSION, os.getenv("CROWDGPT_STATE_DIR", ""), DATA_ROOT)
+_apply_boot_canonical_override_paths()
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 if STATE_DIR.resolve() != BASE_DIR.resolve():
     PUB = PublicLog(STATE_DIR)
@@ -396,6 +415,19 @@ POWER_SOLO_MATHMIX_MAX_TOKENS = _parse_aux_max_tokens(
 )
 AUX_DATASET_REPO_ID = _resolve_aux_dataset_repo(os.getenv("CROWDGPT_AUX_DATASET_REPO_ID") or "", POWER_SOLO_MATHMIX)
 AUX_POOL_PROB = _parse_aux_pool_prob(os.getenv("CROWDGPT_AUX_POOL_PROB", "0"))
+
+
+def _apply_boot_canonical_override_repos() -> None:
+    ov = _BOOT_CANONICAL_OVERRIDE
+    if ov is None:
+        return
+    if ov.hf_repo_id:
+        globals()["HF_REPO_ID"] = ov.hf_repo_id
+    if ov.dataset_repo_id:
+        globals()["DATASET_REPO_ID"] = ov.dataset_repo_id
+
+
+_apply_boot_canonical_override_repos()
 HF_UPLOAD_INTERVAL_HOURS = 2
 HF_ENABLED = HF_AVAILABLE and bool(HF_TOKEN)
 # The literal is the source of truth: an unset CROWDGPT_ADMIN_SECRET used to resolve this to
@@ -643,7 +675,9 @@ if ENGRAM_CODEC_POLICY not in ("prefer", "reject"): ENGRAM_CODEC_POLICY = "prefe
 def _is_v17_config(cfg: Optional[dict]) -> bool:
     if not cfg:
         return False
-    return str(cfg.get("architecture") or "") == "CrowdV17" or str(cfg.get("modelVersion") or "").lower() == "v1.7"
+    arch = str(cfg.get("architecture") or "")
+    mv = str(cfg.get("modelVersion") or "").lower()
+    return arch in ("CrowdV17", "CrowdV18") or mv.startswith(("v1.7", "v1.8")) or "numCoreLayers" in cfg
 
 MODEL_PRESETS = {
     "v1.6": {
@@ -677,7 +711,11 @@ MODEL_PRESETS = {
         },
     },
 }
-MODEL_CONFIG = dict(MODEL_PRESETS[MODEL_VERSION])
+MODEL_CONFIG = dict(
+    _BOOT_CANONICAL_OVERRIDE.model_config
+    if _BOOT_CANONICAL_OVERRIDE is not None
+    else MODEL_PRESETS[MODEL_VERSION]
+)
 LORA_CONFIG = {
     "FULL_RANK": MODEL_CONFIG["dim"],
     "RANK_TIERS": {"minimal": 32, "low": 64, "medium": 128, "high": 256,
@@ -687,17 +725,17 @@ LORA_CONFIG = {
 _FALLBACK_CHUNKS_RAW = (os.getenv("CROWDGPT_FALLBACK_CHUNKS", "") or "").strip()
 _DEFAULT_FALLBACK_CHUNKS = (
     int(_FALLBACK_CHUNKS_RAW) if _FALLBACK_CHUNKS_RAW.isdigit()
-    else (0 if MODEL_VERSION == "v1.7" else 5659)
+    else (0 if MODEL_VERSION != "v1.6" else 5659)
 )
 DATASET_CONFIG = {
     "repoId": DATASET_REPO_ID,
     # Offline fallback only when HF discovery, local chunks/, and cached dataset_info.json are all
-    # unavailable. For v1.7 (growing dataset), defaults to 0 so the server never fabricates guessed
+    # unavailable. For v1.7+ (growing dataset), defaults to 0 so the server never fabricates guessed
     # chunk IDs unless CROWDGPT_FALLBACK_CHUNKS is explicitly configured; v1.6 keeps 5659 unchanged.
     "totalChunks": _DEFAULT_FALLBACK_CHUNKS,
     "subChunkMB": 10,
     "tokensPerSample": MODEL_CONFIG["maxSeqLen"] + 1,
-    "tokenBytes": 2 if MODEL_VERSION == "v1.7" else 4,
+    "tokenBytes": 2 if MODEL_VERSION != "v1.6" else 4,
 }
 # Periodic HF dataset refresh interval for growing datasets (default 30 min; 0 disables)
 DATASET_REFRESH_INTERVAL_S = int(os.getenv("CROWDGPT_DATASET_REFRESH_S", "1800") or "1800")
@@ -840,9 +878,17 @@ def calculate_model_size(cfg: dict) -> int:
     if not cfg.get("weightTying", False): size += cfg["dim"] * cfg["vocabSize"]
     return size
 
-MODEL_SIZE = calculate_model_size(MODEL_CONFIG)
+MODEL_SIZE = (
+    int(_BOOT_CANONICAL_OVERRIDE.model_size)
+    if (_BOOT_CANONICAL_OVERRIDE is not None and int(getattr(_BOOT_CANONICAL_OVERRIDE, "model_size", 0) or 0) > 0)
+    else calculate_model_size(MODEL_CONFIG)
+)
 
-USE_SPK3 = MODEL_VERSION == "v1.7" and _env_bool("CROWDGPT_V17_SPK3", "0")
+USE_SPK3 = (
+    bool(_BOOT_CANONICAL_OVERRIDE.use_spk3)
+    if _BOOT_CANONICAL_OVERRIDE is not None
+    else (MODEL_VERSION == "v1.7" and _env_bool("CROWDGPT_V17_SPK3", "0"))
+)
 if USE_SPK3:
     if MODEL_SIZE != spk3.MODEL or CLIENT_SPARSE_FRAC != 0.0625:
         raise ValueError("SPK3 requires the pinned v1.7 layout and 1/16 density")
@@ -2497,6 +2543,37 @@ CROSS_CHECK = {
     "BAN_THRESHOLD": _env_int("CROWDGPT_BYZANTINE_BAN_THRESHOLD", 3),
 }
 
+
+def _apply_canonical_override_hyperparams(ov) -> None:
+    """Apply all persisted Canary->Canonical hyperparameters (used at boot and live promotion)."""
+    if ov is None:
+        return
+    CROSS_CHECK["TARGET_LR"] = float(ov.target_lr)
+    CROSS_CHECK["TARGET_WARMUP_STEPS"] = int(ov.target_warmup_steps)
+    CROSS_CHECK["TARGET_LOCAL_STEPS"] = int(ov.target_local_steps)
+    CROSS_CHECK["TARGET_BATCH_SIZE"] = int(ov.target_batch_size)
+    CROSS_CHECK["TARGET_ACCUM_STEPS"] = int(ov.target_accum_steps)
+    if getattr(ov, "target_optimizer", None):
+        CROSS_CHECK["TARGET_OPTIMIZER"] = str(ov.target_optimizer).strip().lower()
+    if getattr(ov, "target_autocast", None):
+        CROSS_CHECK["TARGET_AUTOCAST"] = str(ov.target_autocast).strip().lower()
+    FL_CONFIG["SERVER_LR"] = float(ov.server_lr)
+    FL_CONFIG["WEIGHT_DECAY"] = float(ov.weight_decay)
+    FL_CONFIG["MAX_DELTA_APPLY_NORM"] = float(ov.max_delta_apply_norm)
+    FL_CONFIG["MAX_WEIGHT_NORM"] = float(ov.max_weight_norm)
+    globals()["CROWDGPT_OUTER_MOMENTUM"] = float(ov.outer_momentum)
+    globals()["CROWDGPT_WTE_OUTER_MOMENTUM"] = float(ov.wte_outer_momentum)
+    globals()["ONLINE_STEP_TOKENS"] = int(ov.online_step_tokens)
+    dim_v = int((ov.model_config or {}).get("dim") or LORA_CONFIG["FULL_RANK"])
+    LORA_CONFIG["FULL_RANK"] = dim_v
+    LORA_CONFIG["DEFAULT_RANK"] = dim_v
+    LORA_CONFIG["RANK_TIERS"]["full"] = dim_v
+    if int(globals().get("ENG_PARAMS", 0) or 0) <= 0 and "checkpoint_diff" in globals():
+        globals()["_HF_DIFF"] = checkpoint_diff.Publisher("off")
+
+
+_apply_canonical_override_hyperparams(_BOOT_CANONICAL_OVERRIDE)
+
 # Two-delta pools have no core pair to calibrate a 5x threshold against, so judge the two
 # failure modes separately instead of on a raw L2 distance:
 #   * norm ratio: a delta much smaller than its partner means one client ran far fewer steps,
@@ -2532,6 +2609,8 @@ elif _unified_raw in ("0", "false", "no", "off"):
     UNIFIED_POOL = False
 else:
     UNIFIED_POOL = (MODEL_VERSION == "v1.7")
+if _BOOT_CANONICAL_OVERRIDE is not None and not _unified_raw:
+    UNIFIED_POOL = (MODEL_VERSION != "v1.6")
 # Backends eligible for the unified Crowd-v1.7 pool:
 # - Default desktop PyTorch client (no X-Client-Engine): CUDA, ROCM, MPS, XPU, DIRECTML, CPU.
 # - Allowlisted external engines (X-Client-Engine base name in UNIFIED_ENGINES, default
@@ -2543,7 +2622,7 @@ _UNIFIED_ENGINE_BACKENDS = ("CUDA", "ROCM", "VULKAN", "METAL", "CPU")
 
 def _parse_unified_engines(raw: Optional[str], model_version: str = MODEL_VERSION) -> frozenset:
     if raw is None or not str(raw).strip():
-        return frozenset({"crowdgpt-v2"}) if model_version == "v1.7" else frozenset()
+        return frozenset({"crowdgpt-v2"}) if model_version != "v1.6" else frozenset()
     s = str(raw).strip().lower()
     if s in ("0", "false", "no", "off", "none"):
         return frozenset()
@@ -2558,7 +2637,7 @@ def _unified_member_ok(backend: str, engine: Optional[str]) -> bool:
         return be in globals().get("_UNIFIED_PYTORCH_BACKENDS", ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU"))
     engines = globals().get("UNIFIED_ENGINES")
     if engines is None:
-        engines = frozenset({"crowdgpt-v2"}) if globals().get("MODEL_VERSION") == "v1.7" else frozenset()
+        engines = frozenset({"crowdgpt-v2"}) if globals().get("MODEL_VERSION") != "v1.6" else frozenset()
     return eng in engines and be in globals().get("_UNIFIED_ENGINE_BACKENDS", ("CUDA", "ROCM", "VULKAN", "METAL", "CPU"))
 
 def _pool_unified_ok(pool: dict) -> bool:
@@ -2589,7 +2668,7 @@ if CROSS_CHECK["TARGET_WARMUP_STEPS"] < 0 or CROSS_CHECK["TARGET_WARMUP_STEPS"] 
 # Always measure v1.7 work so an operator can enable decay later.
 # File-only deployment: uncomment the next line to enable, then restart.
 # os.environ["CROWDGPT_WSD"] = "1"
-WSD = token_wsd.Schedule.from_env(os.environ) if MODEL_VERSION == "v1.7" else None
+WSD = token_wsd.Schedule.from_env(os.environ) if MODEL_VERSION != "v1.6" else None
 _wsd_progress = token_wsd.Progress()
 
 
@@ -2609,17 +2688,23 @@ def _wsd_metadata():
     return {"wsdProgress": _wsd_progress.snapshot()} if WSD is not None else {}
 
 
+def _wsd_checkpoint_paths():
+    if int(globals().get("ENG_PARAMS", 0) or 0) > 0:
+        return (LATEST_CHECKPOINT_FILE, ENGRAM_CHECKPOINT_FILE)
+    return (LATEST_CHECKPOINT_FILE,)
+
+
 def _record_wsd_checkpoint():
     global _LAST_SAVED_STEP
     if WSD is not None:
-        token_wsd.save_latest(CHECKPOINT_DIR, (LATEST_CHECKPOINT_FILE, ENGRAM_CHECKPOINT_FILE),
+        token_wsd.save_latest(CHECKPOINT_DIR, _wsd_checkpoint_paths(),
                               global_step, _wsd_progress)
         _LAST_SAVED_STEP = int(global_step)
 
 
 def _read_wsd_checkpoint(step):
     return token_wsd.load_latest(
-        CHECKPOINT_DIR, (LATEST_CHECKPOINT_FILE, ENGRAM_CHECKPOINT_FILE),
+        CHECKPOINT_DIR, _wsd_checkpoint_paths(),
         step, WSD.enabled, log, os.getenv("CROWDGPT_WSD_PRIOR_TOKENS") or None)
 
 
@@ -3956,7 +4041,10 @@ def _parse_client_model_versions(raw: Optional[str]) -> set:
         elif p in ("1.7", "v1.7"):
             out.add("v1.7")
         elif p:
-            out.add(p)
+            if p[0].isdigit() and "." in p:
+                out.add(f"v{p}")
+            else:
+                out.add(p)
     return out
 
 
@@ -4320,7 +4408,7 @@ def dataset_refresh_loop():
     activation never block while waiting on Hugging Face; the lock is only held
     briefly to apply the discovered list.
     """
-    if globals().get("MODEL_VERSION", "v1.6") != "v1.7":
+    if globals().get("MODEL_VERSION", "v1.6") == "v1.6":
         return
     interval = int(globals().get("DATASET_REFRESH_INTERVAL_S", 1800) or 0)
     if interval <= 0:
@@ -4844,7 +4932,7 @@ def _hw_signature(client_key: str) -> tuple:
     else:
         arch, card = _gpu_arch_class(gpu), _gpu_card_class(gpu)
     sig = (backend, bucket, autocast, optim, arch, card, cc, engram, compiled)
-    if globals().get("MODEL_VERSION") == "v1.7":
+    if globals().get("MODEL_VERSION") != "v1.6":
         dn_kernel = (hw.get("deltanet_kernel") or "").strip().lower() or None
         sig = sig + (dn_kernel,)
     # The program from X-Client-Engine, without its version, at index 10. crowdgpt-rs trains
@@ -4853,9 +4941,9 @@ def _hw_signature(client_key: str) -> tuple:
     engine = str(hw.get("engine") or "").split("/", 1)[0]
     if engine:
         sig = sig + (None,) * (10 - len(sig)) + (engine,)
-    # A browser that declares a Crowd-v1.7 training recipe ("desktop-v2" or legacy "desktop")
+    # A browser that declares a Crowd-v1.7+ training recipe ("desktop-v2" or legacy "desktop")
     # carries it at index 11 so pre-fix tabs, fixed tabs, and older builds never mix in one pool.
-    if backend == "WEBGPU" and hw.get("train_recipe") in ("desktop", "desktop-v2") and globals().get("MODEL_VERSION") == "v1.7":
+    if backend == "WEBGPU" and hw.get("train_recipe") in ("desktop", "desktop-v2") and globals().get("MODEL_VERSION") != "v1.6":
         sig = sig + (None,) * (11 - len(sig)) + (hw.get("train_recipe"),)
     return sig
 
@@ -5037,7 +5125,7 @@ def _pool_target_deltanet_kernel(pool: dict, target_autocast: Optional[str] = No
     supports pure-PyTorch ('torch' or absent), every member is aligned on deterministic
     'torch' so mandatory cross-check compares identical math.
     """
-    if globals().get("MODEL_VERSION") != "v1.7":
+    if globals().get("MODEL_VERSION") == "v1.6":
         return None
     ac = (target_autocast or pool.get("target_autocast") or "").strip().lower()
     if not ac:
@@ -6065,7 +6153,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
             and globals().get("POOL_BF16", "arch") != "off"
             and _u_ok(hw_sig[0], hw_sig[10] if len(hw_sig) > 10 else "")
         )
-        prefer_fast = (not _unified and globals().get("MODEL_VERSION") == "v1.7" and not power
+        prefer_fast = (not _unified and globals().get("MODEL_VERSION") != "v1.6" and not power
                        and hw_sig[0] in ("CUDA", "ROCM") and POOL_BF16 != "off")
         fast_wait = min(MATCHMAKING.get("V17_FAST_WAIT_S", 0), MATCHMAKING["STARVED_ADMIT_S"])
         _rtl_fn = globals().get("_round_time_left_s")
@@ -6427,7 +6515,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     if pool["weight_step"] != _prev_ws: _persist_pool_weight_step(pool)
     _dn_kernel = pool.get("target_deltanet_kernel") or _task_meta.get("targetDeltaNetKernel")
     _eff_ac = str(pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"] or "").strip().lower()
-    if _dn_kernel is None and globals().get("MODEL_VERSION") == "v1.7":
+    if _dn_kernel is None and globals().get("MODEL_VERSION") != "v1.6":
         _dn_fn = globals().get("_pool_target_deltanet_kernel")
         _dn_kernel = _dn_fn(pool, _eff_ac) if callable(_dn_fn) else None
     elif _dn_kernel == "fla" and _eff_ac == "fp32":
@@ -7028,7 +7116,7 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float,
     target_dn = pool.get("target_deltanet_kernel")
     if target_dn == "fla" and client_dn != "fla":
         return False
-    if (no_downgrade and globals().get("MODEL_VERSION") == "v1.7"
+    if (no_downgrade and globals().get("MODEL_VERSION") != "v1.6"
             and client_ac == "bf16" and client_dn == "fla"
             and target_dn not in ("fla", "auto")):
         return False
@@ -7848,6 +7936,9 @@ def load_model_weights() -> bool:
 
 def load_engram_weights() -> bool:
     global global_engram_weights
+    if int(ENG_PARAMS) <= 0:
+        global_engram_weights = torch.zeros(0, dtype=torch.float32)
+        return True
     if not ENGRAM_CHECKPOINT_FILE.exists():
         log.warning("⚠️ engram_latest.bin not found. Engram will be random."); return False
     try:
@@ -7982,11 +8073,18 @@ def _get_hf_config_step(revision: Optional[str]) -> Optional[int]:
             if gs is not None: return int(gs)
     except Exception as e: log.warning(f"Could not read HF training_state.json: {e}")
     return None
+def _required_hf_weight_files() -> List[str]:
+    if int(globals().get("ENG_PARAMS", 0) or 0) > 0:
+        return list(HF_WEIGHT_FILES)
+    return ["model_bf16.safetensors"]
+
+
 def _refresh_hf_file_info(revision: Optional[str], diff=None) -> Dict[str, Dict]:
     info = {}
     if not revision: return info
     remote_sha = {}
-    wanted = set(HF_WEIGHT_FILES)
+    req_files = _required_hf_weight_files()
+    wanted = set(req_files)
     if diff:
         wanted.update(checkpoint_diff.patch(role) for role in checkpoint_diff.ROLES)
     try:
@@ -7999,7 +8097,7 @@ def _refresh_hf_file_info(revision: Optional[str], diff=None) -> Dict[str, Dict]
                     if oid and len(oid) == 64: remote_sha[entry["path"]] = oid.lower()
     except Exception as e:
         log.warning(f"Could not read HF LFS hashes: {e}")
-    for fn in HF_WEIGHT_FILES:
+    for fn in req_files:
         try:
             r = requests.head(_hf_resolve_url(revision, fn), timeout=30, allow_redirects=True)
             if r.ok:
@@ -8019,7 +8117,7 @@ def _set_hf_revision(revision: Optional[str], step: int, diff=None) -> bool:
     global current_hf_revision, hf_revision_global_step, hf_files_info
     if not revision: return False
     info = _refresh_hf_file_info(revision, diff) if diff else _refresh_hf_file_info(revision)
-    if len(info) < len(HF_WEIGHT_FILES):
+    if len(info) < len(_required_hf_weight_files()):
         log.warning("HF file info incomplete; HF direct downloads disabled"); return False
     entry = {"revision": revision, "step": int(step), "files": dict(info)}
     if diff:
@@ -8137,7 +8235,7 @@ def _hf_upload_status(now_ts: Optional[float] = None) -> dict:
 
 def _hf_upload_steps(published_step: int) -> int:
     """Choose the cadence from the last published weights, even across a restart."""
-    if MODEL_VERSION == "v1.7" and 0 <= published_step < 1000:
+    if MODEL_VERSION != "v1.6" and 0 <= published_step < 1000:
         return min(HF_UPLOAD_MAX_STEPS, 1 if published_step < 20 else 5)
     return HF_UPLOAD_MAX_STEPS
 
@@ -8182,7 +8280,10 @@ def _hf_metadata_from_entry(entry: dict) -> Optional[dict]:
     if not rev:
         return None
     files = {}
-    for role, fn in (("model", "model_bf16.safetensors"), ("engram", "engram_bf16.safetensors")):
+    roles = [("model", "model_bf16.safetensors")]
+    if int(globals().get("ENG_PARAMS", 0) or 0) > 0:
+        roles.append(("engram", "engram_bf16.safetensors"))
+    for role, fn in roles:
         fi = info.get(fn)
         if not fi or not fi.get("size"):
             return None
@@ -8342,11 +8443,13 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                     )
                     and _free_disk_bytes() > 15 * 1024**3
                 )
-                formats = [("model_bf16.safetensors", torch.bfloat16, "model"),
-                           ("engram_bf16.safetensors", torch.bfloat16, "engram")]
+                formats = [("model_bf16.safetensors", torch.bfloat16, "model")]
+                if int(ENG_PARAMS) > 0:
+                    formats.append(("engram_bf16.safetensors", torch.bfloat16, "engram"))
                 if _save_fp32:
-                    formats.extend([("model_fp32.safetensors", torch.float32, "model"),
-                                    ("engram_fp32.safetensors", torch.float32, "engram")])
+                    formats.append(("model_fp32.safetensors", torch.float32, "model"))
+                    if int(ENG_PARAMS) > 0:
+                        formats.append(("engram_fp32.safetensors", torch.float32, "engram"))
                 elif _want_fp32:
                     log.info("⚠️ Skipping FP32 HF uploads to preserve RAM/disk")
                 # Snapshot under _apply_lock so online updates cannot tear the checkpoint
@@ -8356,6 +8459,14 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                     step_snap = int(global_step)
                     round_snap = int(round_state["current_round"])
                     wsd_snap = _wsd_metadata()
+                    hf_repo_snap = HF_REPO_ID
+                    mv_snap = MODEL_VERSION
+                    mc_snap = dict(MODEL_CONFIG)
+                    data_dir_snap = DATA_DIR
+                    model_size_snap = int(MODEL_SIZE)
+                    eng_buckets_snap = int(ENG_NUM_BUCKETS)
+                    eng_dim_snap = int(ENG_DIM)
+                    eng_params_snap = int(ENG_PARAMS)
                     _cur_ema_mode = weight_ema_mode()
                     _flush_ok = True
                     if _ema_due and EMA_WEIGHTS_FILE.exists() and _EMA.get("mode") == _cur_ema_mode:
@@ -8408,24 +8519,31 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                     pub_ema_updates = int(_HF_PUBLISHED_EMA.get("updates", 0))
                     pub_ema_step = int(_HF_PUBLISHED_EMA.get("step", 0))
                     pub_ema_mode = _HF_PUBLISHED_EMA.get("mode") or ("off" if not weight_ema_enabled() else None)
-                config_data = {"modelVersion": MODEL_VERSION,
-                    "architecture": MODEL_CONFIG["architecture"], "vocabSize": MODEL_CONFIG["vocabSize"],
-                    "dim": MODEL_CONFIG["dim"], "nLayers": MODEL_CONFIG["nLayers"],
-                    "nHeads": MODEL_CONFIG["nHeads"], "nKvHeads": MODEL_CONFIG["nKvHeads"],
-                    "headDim": MODEL_CONFIG["headDim"], "maxSeqLen": MODEL_CONFIG["maxSeqLen"],
-                    "mlpHidden": MODEL_CONFIG["mlpHidden"], "weightTying": MODEL_CONFIG["weightTying"],
-                    "engramBuckets": ENG_NUM_BUCKETS, "engramDim": ENG_DIM,
-                    **({"numEntryLayers": MODEL_CONFIG["numEntryLayers"],
-                        "numCoreLayers": MODEL_CONFIG["numCoreLayers"],
-                        "numExitLayers": MODEL_CONFIG["numExitLayers"],
-                        "numLoops": MODEL_CONFIG["numLoops"],
-                        "maxLoops": MODEL_CONFIG["maxLoops"],
-                        "effectiveLayers": MODEL_CONFIG["effectiveLayers"],
-                        "engramLayer": MODEL_CONFIG["engramLayer"],
-                        "mtpWeight": MODEL_CONFIG["mtpWeight"],
-                        "zLossWeight": MODEL_CONFIG["zLossWeight"],
-                        "embShared": MODEL_CONFIG["embShared"]} if _is_v17_config(MODEL_CONFIG) else {}),
-                    "globalStep": step_snap, "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
+                config_data = {
+                    **mc_snap,
+                    "modelVersion": mv_snap,
+                    "architecture": mc_snap.get("architecture"),
+                    "vocabSize": mc_snap.get("vocabSize"),
+                    "dim": mc_snap.get("dim"),
+                    "nLayers": mc_snap.get("nLayers"),
+                    "nHeads": mc_snap.get("nHeads"),
+                    "nKvHeads": mc_snap.get("nKvHeads"),
+                    "headDim": mc_snap.get("headDim"),
+                    "maxSeqLen": mc_snap.get("maxSeqLen"),
+                    "mlpHidden": mc_snap.get("mlpHidden"),
+                    "weightTying": mc_snap.get("weightTying"),
+                    "engramBuckets": eng_buckets_snap,
+                    "engramDim": eng_dim_snap,
+                    **({
+                        k: mc_snap[k]
+                        for k in (
+                            "numEntryLayers", "numCoreLayers", "numExitLayers",
+                            "numLoops", "maxLoops", "effectiveLayers",
+                            "engramLayer", "mtpWeight", "zLossWeight", "embShared",
+                        )
+                        if k in mc_snap
+                    } if _is_v17_config(mc_snap) else {}),
+                    "globalStep": step_snap, "modelSize": model_size_snap, "engramParams": eng_params_snap,
                     **wsd_snap,
                     "weightEmaUploaded": bool(_want_ema),
                     "weightEmaUpdates": pub_ema_updates,
@@ -8433,9 +8551,9 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                     "weightEmaMode": pub_ema_mode,
                     "uploadedAt": datetime.now(timezone.utc).isoformat()}
                 with open(temp_dir / "training_state.json", 'w', encoding='utf-8') as f: json.dump(config_data, f, indent=2)
-                _audit_jsonl = DATA_DIR / "public_rounds.jsonl"
+                _audit_jsonl = data_dir_snap / "public_rounds.jsonl"
                 if _audit_jsonl.exists(): shutil.copy2(_audit_jsonl, temp_dir / "rounds.jsonl")
-                _nutrition = DATA_DIR / "nutrition.json"
+                _nutrition = data_dir_snap / "nutrition.json"
                 if _nutrition.exists(): shutil.copy2(_nutrition, temp_dir / "nutrition.json")
                 # Patch generation never holds _apply_lock. A retry or an archive always ships full weights.
                 diff = _HF_DIFF.prepare(temp_dir, step_snap, intermediate and not (_save_fp32 or _want_ema),
@@ -8443,7 +8561,7 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                 message = f"Update step {step_snap} round {round_snap}"
                 if diff and diff["patchOnly"]:
                     message = f"Checkpoint diff step {step_snap} from {diff['baseStep']}"
-                commit = checkpoint_diff.publish(api, CommitOperationAdd, HF_REPO_ID, temp_dir, message, diff)
+                commit = checkpoint_diff.publish(api, CommitOperationAdd, hf_repo_snap, temp_dir, message, diff)
                 rev = _extract_commit_sha(commit)
                 if not diff and not rev and _HF_DIFF.mode == "off":
                     rev = _latest_hf_revision()
@@ -8487,7 +8605,7 @@ def sync_huggingface_state():
     try:
         api = HfApi(token=HF_TOKEN)
         files = set(api.list_repo_files(HF_REPO_ID, repo_type="model"))
-        required = HF_WEIGHT_FILES + ["training_state.json"]
+        required = _required_hf_weight_files() + ["training_state.json"]
         missing = [f for f in required if f not in files]
         if missing:
             log.warning(f"⚠️ Missing HF files: {missing}"); upload_to_huggingface(); return
@@ -8650,10 +8768,11 @@ def _server_lr(step: int) -> float:
     mult = floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
     return base * mult
 
-def compute_max_allowed_norm(local_steps, rank=None):
+def compute_max_allowed_norm(local_steps, rank=None, full_rank=None):
     steps = max(1, int(local_steps or 1))
     base = FL_CONFIG["DELTA_NORM_BASE"] * math.sqrt(steps / 100.0)
-    rank_factor = np.sqrt(rank / LORA_CONFIG["FULL_RANK"]) if rank and rank < LORA_CONFIG["FULL_RANK"] else 1.0
+    ref_full = int(full_rank) if (full_rank and int(full_rank) > 0) else LORA_CONFIG["FULL_RANK"]
+    rank_factor = np.sqrt(rank / ref_full) if rank and rank < ref_full else 1.0
     return base * rank_factor
 
 def _step_file(prefix: str, step) -> Path:
@@ -9442,6 +9561,12 @@ def round_watchdog():
                 globals()["_last_periodic_hf_attempt"] = time.time()
                 log.info(f"🤗 Triggering periodic HF bf16 sync (step={global_step}, hfStep={hf_revision_global_step}, lag={global_step - hf_revision_global_step})")
                 threading.Thread(target=_bg_hf_upload_and_status, args=(True,), daemon=True).start()
+            _crt = globals().get("CANARY_RT")
+            if _crt is not None:
+                try:
+                    _crt.maintenance_tick()
+                except Exception as _ce:
+                    log.warning(f"⚠️ Canary maintenance tick error: {_ce}")
         except Exception as e:
             log.error(f"❌ round_watchdog error: {e}")
             import traceback; traceback.print_exc()
@@ -9451,7 +9576,7 @@ threading.Thread(target=cleanup_loop, daemon=True).start()
 threading.Thread(target=round_watchdog, daemon=True).start()
 threading.Thread(target=hf_status_loop, daemon=True).start()
 threading.Thread(target=status_writer_loop, daemon=True).start()
-if MODEL_VERSION == "v1.7" and DATASET_REFRESH_INTERVAL_S > 0:
+if MODEL_VERSION != "v1.6" and DATASET_REFRESH_INTERVAL_S > 0:
     threading.Thread(target=dataset_refresh_loop, daemon=True).start()
 
 # ============ SUBMISSION PROCESSING ============
@@ -9477,6 +9602,11 @@ def _read_submit_header_task_id(dec_path: str) -> Optional[str]:
         return None
 
 def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
+    _crt = globals().get("CANARY_RT")
+    if _crt is not None:
+        _tid_hint = (init_meta or {}).get("taskId") or _read_submit_header_task_id(dec_path)
+        if _tid_hint and CANARY_POLICY.is_canary_task_id(_tid_hint):
+            return _crt.process_decompressed_payload(dec_path, client_ip, client_key, request, init_meta, str(_tid_hint))
     _ticket_reason = _ticket_rejection(client_key,
         task_id=((init_meta or {}).get("taskId")),
         ticket_id=((init_meta or {}).get("ticketId")))
@@ -9984,6 +10114,9 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                           pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
                 if _maybe_complete_pool(pool): pool_for_completion = pool
                 client_last_submit[client_key] = time.time()
+            _crt_done = globals().get("CANARY_RT")
+            if _crt_done is not None:
+                _crt_done.registry.clear_canonical_hold(client_key)
             if pool_for_completion is not None: _spawn_pool_completion(pool_for_completion)
             with stats_lock:
                 global_stats["totalTokens"] += delta_metadata["tokensProcessed"]
@@ -10105,6 +10238,9 @@ def _already_submitted(client_key: str, task_id: Optional[str]) -> bool:
     of a ticket_consumed 403 the client reports as a lost round.
     """
     if not client_key or not task_id: return False
+    _crt = globals().get("CANARY_RT")
+    if _crt is not None and CANARY_POLICY.is_canary_task_id(task_id):
+        return _crt.is_task_completed(client_key, str(task_id))
     _tm = db["tasks"].get(task_id) if isinstance(db, dict) else None
     _pool_id = _tm.get("poolId") if _tm else None
     _pool = pools.get(_pool_id) if _pool_id else None
@@ -12109,6 +12245,9 @@ def heartbeat(request: Request, taskId: Optional[str] = None):
         client_hardware[client_key]["last_seen"] = time.time()
     if not taskId:
         return Response(content='{"status":"ok"}', media_type="application/json")
+    _crt = globals().get("CANARY_RT")
+    if _crt is not None and CANARY_POLICY.is_canary_task_id(taskId):
+        return Response(content=json.dumps(_crt.heartbeat(taskId, client_key)), media_type="application/json")
     task = "active" if _task_alive_for(taskId, client_key) else "gone"
     return Response(content=json.dumps({"status": "ok", "task": task}), media_type="application/json")
 
@@ -12121,6 +12260,12 @@ def release_task(request: Request, taskId: str):
         return Response(content='{"status":"blocked"}', media_type="application/json")
     client_key = get_client_key(request)
     active_clients[client_key] = time.time()
+    _crt = globals().get("CANARY_RT")
+    if _crt is not None and CANARY_POLICY.is_canary_task_id(taskId):
+        c_status, _tid = _crt.release_task(taskId, client_key)
+        if c_status == "already_submitted":
+            raise HTTPException(status_code=409, detail="already_submitted")
+        return {"status": "ok", "released": c_status == "released", "canary": True}
     status, to_complete = _release_task(taskId, client_key, time.time())
     if to_complete is not None: _spawn_pool_completion(to_complete)
     if status == "already_submitted":
@@ -12153,6 +12298,11 @@ def get_round_status(request: Request):
     if _reason: raise HTTPException(status_code=403, detail=_reason)
     client_key = get_client_key(request)
     active_clients[client_key] = time.time()
+    _crt = globals().get("CANARY_RT")
+    if _crt is not None:
+        _canary_rs = _crt.route_round_status(request, client_key)
+        if _canary_rs is not None:
+            return _canary_rs
     # Aggregation holds shard_lock for minutes; known clients must not queue behind it on every poll.
     if client_key not in round_state["participating_clients"]:
         with shard_lock:
@@ -12217,7 +12367,7 @@ def _parse_client_batch_sizes(headers, model_version: str = "v1.6") -> Tuple[int
     """
     raw_bs = headers.get("X-Client-Batch-Size")
     raw_decl = headers.get("X-Client-Batch-Size-Declared")
-    if model_version == "v1.7":
+    if model_version != "v1.6":
         v17_bs = headers.get("X-Client-Batch-Size-V17")
         v17_decl = headers.get("X-Client-Batch-Size-Declared-V17")
         if v17_bs:
@@ -12279,7 +12429,7 @@ def _reconcile_training_assignment(client_key: str, reported_kernel: str) -> boo
         target = pool.get("target_deltanet_kernel") or task.get("targetDeltaNetKernel")
         # A failed /fl/task/release must not pin a Torch-only client to the
         # same FLA task. Preserve submitted work and the other peers' kernel.
-        if (MODEL_VERSION == "v1.7" and reported_kernel == "torch" and target == "fla"
+        if (MODEL_VERSION != "v1.6" and reported_kernel == "torch" and target == "fla"
                 and target_ac != "fp32"):
             reasons.append("pool requires FLA DeltaNet, client reports torch")
         if not _pools_compatible(_hw_signature(client_key), pool.get("hardware_sig") or (),
@@ -12307,12 +12457,19 @@ def _reconcile_training_assignment(client_key: str, reported_kernel: str) -> boo
 
 @app.get("/fl/task")
 def get_task(request: Request, format: str = "bf16", skip_weights: bool = False):
+    _crt = globals().get("CANARY_RT")
+    _canary_leased = False
+    if _crt is not None and _crt.registry.has_tracks():
+        try:
+            _canary_leased = _crt.has_active_canary_lease(get_client_key(request))
+        except Exception:
+            _canary_leased = False
     supports_patches = skip_weights and request.headers.get("X-Client-Checkpoint-Diff") == "xor-zlib-v1"
-    if getattr(globals().get("_HF_DIFF"), "mode", None) == "periodic" and not supports_patches:
+    if not _canary_leased and getattr(globals().get("_HF_DIFF"), "mode", None) == "periodic" and not supports_patches:
         raise HTTPException(status_code=426, detail="This coordinator requires verified HF checkpoint diffs")
-    if USE_SPK3 and request.headers.get("X-Client-SPK3") != spk3.TAG:
+    if not _canary_leased and USE_SPK3 and request.headers.get("X-Client-SPK3") != spk3.TAG:
         raise HTTPException(status_code=426, detail="This coordinator requires Crowd v1.7 SPK3 support")
-    if round_state.get("is_aggregating", False):
+    if not _canary_leased and round_state.get("is_aggregating", False):
         return Response(content=json.dumps({"status": "wait", "message": "Server aggregating"}).encode(),
                         media_type="application/json", headers={"X-Status": "wait"})
     _reason = _banned_reason(request)
@@ -12323,10 +12480,12 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     if _codec_gate is not None: return _codec_gate
     _engram_gate = _engram_codec_gate(request)
     if _engram_gate is not None: return _engram_gate
-    _model_gate = _model_version_gate(request)
-    if _model_gate is not None: return _model_gate
     client_ip = get_client_ip(request)
     client_key = get_client_key(request)
+    _canary_bypass_mv = bool(_crt is not None and _crt.has_compatible_canary_for_request(request, client_key))
+    if not _canary_bypass_mv:
+        _model_gate = _model_version_gate(request)
+        if _model_gate is not None: return _model_gate
     _capture_client_key(client_key, request)
     active_clients[client_key] = time.time()
     _note_task_ask(client_key)
@@ -12359,6 +12518,7 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         "engram": request.headers.get("X-Client-Engram", "1") != "0",
         "engram_codec": (request.headers.get("X-Client-Engram-Codec") or "bf16").strip().lower(),
         "compiled": _parse_bool_header(request.headers.get("X-Client-Compiled")),
+        "spk3": request.headers.get("X-Client-SPK3") == spk3.TAG,
         "checkpoint_diff": supports_patches,
         "supports_target_lr": _parse_bool_header(request.headers.get("X-Client-Target-Lr")) is True,
         "supports_target_warmup": _parse_bool_header(request.headers.get("X-Client-Target-Warmup")) is True,
@@ -12400,6 +12560,23 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     if _free_disk_bytes() < HARDEN["MIN_FREE_DISK_TASK_BYTES"]:
         return Response(content=json.dumps({"status": "wait", "message": "Server storage full"}).encode(),
                         media_type="application/json", headers={"X-Status": "wait"})
+    if _crt is not None:
+        _canary_resp = _crt.maybe_serve_task(request, client_key, fmt=format, skip_weights=skip_weights)
+        if _canary_resp is not None:
+            return _canary_resp
+        # Client had a canary lease that just expired/dropped before serving: re-run canonical gates!
+        if _canary_leased:
+            if getattr(globals().get("_HF_DIFF"), "mode", None) == "periodic" and not supports_patches:
+                raise HTTPException(status_code=426, detail="This coordinator requires verified HF checkpoint diffs")
+            if USE_SPK3 and request.headers.get("X-Client-SPK3") != spk3.TAG:
+                raise HTTPException(status_code=426, detail="This coordinator requires Crowd v1.7 SPK3 support")
+            if round_state.get("is_aggregating", False):
+                return Response(content=json.dumps({"status": "wait", "message": "Server aggregating"}).encode(),
+                                media_type="application/json", headers={"X-Status": "wait"})
+        if _canary_bypass_mv:
+            _model_gate = _model_version_gate(request)
+            if _model_gate is not None:
+                return _model_gate
     in_cooldown = (time.time() - round_state["last_aggregation_time"]) < ROUND_CONFIG["AGGREGATION_COOLDOWN_SEC"]
     if in_cooldown:
         wait_time = int(ROUND_CONFIG["AGGREGATION_COOLDOWN_SEC"] - (time.time() - round_state["last_aggregation_time"]))
@@ -12480,6 +12657,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         else:
             entry["ultimatum_sent"] = False
             entry["poolId"] = pool_id
+    if _crt is not None:
+        _crt.registry.record_canonical_task(client_key)
     headers = {"X-Task-Id": task_id, "X-Round": str(round_state["current_round"]),
         "X-Global-Step": str(metadata.get("globalStep", global_step)),
         "X-Pool-Id": pool_id, "X-Pool-Size": str(pool_size)}
@@ -12591,7 +12770,14 @@ async def submit_delta(request: Request):
     if _reason: raise HTTPException(status_code=403, detail=_reason)
     _gate = _version_gate(request)
     if _gate is not None: return _gate
-    if round_state.get("is_aggregating", False):
+    _crt_sd = globals().get("CANARY_RT")
+    _canary_sub_ok = False
+    if _crt_sd is not None:
+        try:
+            _canary_sub_ok = _crt_sd.has_active_canary_lease_fast(get_client_key(request))
+        except Exception:
+            _canary_sub_ok = False
+    if not _canary_sub_ok and round_state.get("is_aggregating", False):
         raise HTTPException(status_code=503, detail="Server aggregating", headers={"Retry-After": "120"})
     client_ip = get_client_ip(request)
     client_key = get_client_key(request)
@@ -12692,8 +12878,6 @@ async def submit_init(request: Request):
     if _reason: raise HTTPException(status_code=403, detail=_reason)
     _gate = _version_gate(request)
     if _gate is not None: return _gate
-    if round_state.get("is_aggregating", False):
-        raise HTTPException(status_code=503, detail="Server aggregating", headers={"Retry-After": "120"})
     client_ip = get_client_ip(request)
     client_key = get_client_key(request)
     _capture_client_key(client_key, request)
@@ -12702,6 +12886,9 @@ async def submit_init(request: Request):
     try: data = await request.json()
     except ClientDisconnect: raise HTTPException(status_code=499, detail="Client disconnected before init body")
     except Exception: raise HTTPException(status_code=400, detail="Invalid JSON")
+    _is_canary_init = isinstance(data, dict) and CANARY_POLICY.is_canary_task_id(data.get("taskId"))
+    if not _is_canary_init and round_state.get("is_aggregating", False):
+        raise HTTPException(status_code=503, detail="Server aggregating", headers={"Retry-After": "120"})
     # Validation takes pool_lock and uploads_lock (threading locks); keep them off the event loop.
     return await _run_upload(_init_upload, request, data, client_ip, client_key)
 
@@ -12710,19 +12897,36 @@ def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
     for k in required:
         if k not in data: raise HTTPException(status_code=400, detail=f"Missing field: {k}")
     task_id = str(data["taskId"])
-    if task_id not in db["tasks"]: raise HTTPException(status_code=404, detail="Task expired")
+    _crt = globals().get("CANARY_RT")
+    _is_canary_upload = bool(_crt is not None and CANARY_POLICY.is_canary_task_id(task_id))
+    _canary_eng_buckets = ENG_NUM_BUCKETS
+    if _is_canary_upload:
+        try:
+            _engram_cnt_preview = int(data.get("engramSparseCount", 0) or 0)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid numeric init fields")
+        _cinfo = _crt.validate_submit_init(task_id, client_key, _engram_cnt_preview)
+        if _cinfo.get("track") is not None:
+            _canary_eng_buckets = int(_cinfo["track"].engram_buckets)
+        elif _cinfo.get("alreadySubmitted"):
+            _ctid = CANARY_POLICY.parse_canary_task_id(task_id)
+            _ctrk = _crt.registry.get_track(_ctid) if _ctid else None
+            if _ctrk is not None:
+                _canary_eng_buckets = int(_ctrk.engram_buckets)
+    else:
+        if task_id not in db["tasks"]: raise HTTPException(status_code=404, detail="Task expired")
 
-    # NEW: fail fast if the submitter is not a member of the task's pool.
-    # Without this, an attacker holding one slot could use submit_init to
-    # start uploading deltas from other identities. Fail here (before any
-    # chunks are accepted) rather than at finalize time, so the attack
-    # never wastes server disk or bandwidth.
-    _task_meta = db["tasks"][task_id]
-    with pool_lock:
-        _pool = pools.get(_task_meta.get("poolId"))
-        if not _pool or _pool["status"] != "training" or client_key not in _pool["clients"]:
-            log.warning(f"🚫 {client_key}: submit_init for {task_id} rejected — not a pool member")
-            raise HTTPException(status_code=403, detail="Not a member of this pool")
+        # NEW: fail fast if the submitter is not a member of the task's pool.
+        # Without this, an attacker holding one slot could use submit_init to
+        # start uploading deltas from other identities. Fail here (before any
+        # chunks are accepted) rather than at finalize time, so the attack
+        # never wastes server disk or bandwidth.
+        _task_meta = db["tasks"][task_id]
+        with pool_lock:
+            _pool = pools.get(_task_meta.get("poolId"))
+            if not _pool or _pool["status"] != "training" or client_key not in _pool["clients"]:
+                log.warning(f"🚫 {client_key}: submit_init for {task_id} rejected — not a pool member")
+                raise HTTPException(status_code=403, detail="Not a member of this pool")
     try:
         total_bytes = int(data["totalBytes"]); chunk_size = int(data["chunkSize"])
         chunks = int(data["chunks"]); engram_sparse_count = int(data.get("engramSparseCount", 0) or 0)
@@ -12738,7 +12942,7 @@ def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
     fmt = str(data.get("weightFormat", "bf16"))
     if fmt not in ("bf16", "fp16", "fp8", "fp32"): raise HTTPException(400, f"Unsupported format: {fmt}")
     has_engram = bool(data.get("hasEngram", False))
-    if engram_sparse_count < 0 or engram_sparse_count > ENG_NUM_BUCKETS: raise HTTPException(400, "Invalid engramSparseCount")
+    if engram_sparse_count < 0 or engram_sparse_count > _canary_eng_buckets: raise HTTPException(400, "Invalid engramSparseCount")
     engram_codec = str(data.get("engramCodec") or "bf16").strip().lower()
     if engram_codec not in ("bf16", "q4"):
         raise HTTPException(400, f"Unsupported engram codec: {engram_codec}")
@@ -13044,6 +13248,9 @@ def _start_async_finalize(request: Request, data: dict, upload_id: str):
             _replay = ORCH.submission.get_upload_result(upload_id, client_key=client_key)
             if _replay is not None: return JSONResponse(_replay)
         if data.get("taskId") and _already_submitted(client_key, str(data["taskId"])):
+            _crt_af = globals().get("CANARY_RT")
+            if _crt_af is not None and CANARY_POLICY.is_canary_task_id(str(data["taskId"])):
+                return JSONResponse(_crt_af.completed_response(client_key, str(data["taskId"])))
             return JSONResponse(_duplicate_response("already_submitted", client_key))
         raise HTTPException(404, "Unknown uploadId")
     # Ownership is validated BEFORE registering/spawning: a third party who knows
@@ -13105,6 +13312,9 @@ def _finalize_status(upload_id: str, request: Request, task_id: Optional[str] = 
             return JSONResponse({"detail": "Unknown uploadId"}, status_code=404)
         return JSONResponse({"status": "finalizing"}, status_code=202)
     if task_id and _already_submitted(client_key, str(task_id)):
+        _crt_fs = globals().get("CANARY_RT")
+        if _crt_fs is not None and CANARY_POLICY.is_canary_task_id(task_id):
+            return JSONResponse(_crt_fs.completed_response(client_key, str(task_id)))
         return JSONResponse(_duplicate_response("already_submitted", client_key))
     return JSONResponse({"detail": "Unknown uploadId"}, status_code=404)
 
@@ -13112,11 +13322,18 @@ def _finalize_status(upload_id: str, request: Request, task_id: Optional[str] = 
 async def submit_finalize(request: Request):
     _reason = _banned_reason(request)
     if _reason: raise HTTPException(status_code=403, detail=_reason)
-    if round_state.get("is_aggregating", False):
-        raise HTTPException(status_code=503, detail="Round ended; retry next round", headers={"Retry-After": "120"})
     try: data = await request.json()
     except ClientDisconnect: raise HTTPException(status_code=499, detail="Client disconnected before finalize body")
     except Exception: raise HTTPException(400, "Invalid JSON")
+    _crt_sf = globals().get("CANARY_RT")
+    _is_canary_fin = isinstance(data, dict) and CANARY_POLICY.is_canary_task_id(data.get("taskId"))
+    if not _is_canary_fin and _crt_sf is not None:
+        try:
+            _is_canary_fin = _crt_sf.has_active_canary_lease_fast(get_client_key(request))
+        except Exception:
+            _is_canary_fin = False
+    if not _is_canary_fin and round_state.get("is_aggregating", False):
+        raise HTTPException(status_code=503, detail="Round ended; retry next round", headers={"Retry-After": "120"})
     upload_id = data.get("uploadId")
     if not _valid_upload_id(upload_id): raise HTTPException(400, "Invalid uploadId")
     if data.get("async"):
@@ -13187,6 +13404,9 @@ def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: 
             _fb_task = data.get("taskId")
             if _fb_task and _already_submitted(get_client_key(request), str(_fb_task)):
                 log.info(f"♻️ finalize retry for completed upload {upload_id}; replaying already_submitted")
+                _crt_fu = globals().get("CANARY_RT")
+                if _crt_fu is not None and CANARY_POLICY.is_canary_task_id(_fb_task):
+                    return _crt_fu.completed_response(get_client_key(request), str(_fb_task))
                 return _duplicate_response("already_submitted", get_client_key(request))
             raise HTTPException(404, "Unknown uploadId")
         if up.get("status") != "open" and not claimed: raise HTTPException(409, "Upload not open")
@@ -14470,6 +14690,12 @@ def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "",
                         except Exception: pass
                         del pool["deltas"][ck]
                         purged += 1
+    _crt_ban = globals().get("CANARY_RT")
+    if _crt_ban is not None:
+        if purge_pending:
+            purged += int(_crt_ban.purge_user(user_id))
+        else:
+            _crt_ban.registry.revoke_user(user_id, clear_pins=True)
     PUB.event("admin_ban", user=PUB.who(user_id), hours=hours, reason=reason)
     log.warning(f"🔨 Admin banned {user['username']} ({user_id}) for {hours or 'permanent'}h — {reason} (ips={list(ips)}, purged={purged})")
     return {"status": "banned", "user_id": user_id, "username": user["username"],
@@ -14597,6 +14823,24 @@ def get_stats(request: Request):
             "banThreshold": CROSS_CHECK["BAN_THRESHOLD"]},
         "matchmaking": mm, "byzantineFlagCounts": _snapshot_byzantine_flag_counts(),
         "poolLag": _pool_lag_summary(),
+        "canary": (
+            {
+                "enabled": bool(CANARY_RT.registry.enabled),
+                "activeTracks": [
+                    {
+                        "trackId": t.track_id,
+                        "modelVersion": t.model_version,
+                        "trafficShare": t.traffic_share,
+                        "globalStep": t.global_step,
+                        "totalTokens": t.total_tokens,
+                        "lastLoss": t.last_loss,
+                    }
+                    for t in CANARY_RT.registry.list_tracks()
+                    if t.status == "active"
+                ],
+            }
+            if globals().get("CANARY_RT") is not None else {"enabled": False, "activeTracks": []}
+        ),
         "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
             "uploadIntervalHours": HF_UPLOAD_INTERVAL_HOURS,
             "revision": current_hf_revision, "revisionStep": hf_revision_global_step,
@@ -14966,6 +15210,935 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
     return {"status": "restored", "revision": revision, "step": step, "hf_step": hf_step,
         "model_size": MODEL_SIZE, "wte_norm": wte_norm, "pushed_to_hf": pushed}
 
+# ============ CANARY SERVER MODE (SINGLE-PROCESS MULTI-TRACK) ============
+
+def _rebind_canonical_state_paths(new_state_dir: Path) -> None:
+    """Rebind canonical path globals and reopen ORCH/PUB on ``new_state_dir``.
+
+    Keeps ``UPLOAD_DIR`` and ``OBJECT_STORE`` stable across live promotion so
+    in-flight chunked/object-store uploads on sibling tracks are not orphaned,
+    and opens the new SQLite Orchestrator BEFORE closing the old handle under
+    ``uploads_lock``.
+    """
+    global STATE_DIR, CHECKPOINT_DIR, DATA_DIR, LATEST_CHECKPOINT_FILE, ENGRAM_CHECKPOINT_FILE
+    global GLOBAL_STATE_FILE, DATASET_CACHE_FILE, DELTA_TEMP_DIR, WORK_TMP
+    global SNAPSHOT_DIR, USER_COUNTRIES_FILE, MIN_CLIENT_VERSION_FILE
+    global ADAPTIVE_CONFIG_FILE, ADAPTIVE_REF_FILE, LOSS_STATE_FILE
+    global CANDIDATE_MODEL_FILE, CANDIDATE_ENGRAM_FILE
+    global OUTER_MOMENTUM_FILE, EMA_WEIGHTS_FILE, EMA_ENGRAM_FILE
+    global _ROUND_TOKENS_FILE, ORCH_DB_PATH, PUB, ORCH
+
+    STATE_DIR = Path(new_state_dir)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    CHECKPOINT_DIR = STATE_DIR / "checkpoints"
+    DATA_DIR = STATE_DIR / "data"
+    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    LATEST_CHECKPOINT_FILE = CHECKPOINT_DIR / "model_latest.bin"
+    ENGRAM_CHECKPOINT_FILE = CHECKPOINT_DIR / "engram_latest.bin"
+    GLOBAL_STATE_FILE = CHECKPOINT_DIR / "global_state.json"
+    DATASET_CACHE_FILE = DATA_DIR / "dataset_info.json"
+    DELTA_TEMP_DIR = CHECKPOINT_DIR / "pending_deltas"
+    DELTA_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    WORK_TMP = STATE_DIR / "work_tmp"
+    WORK_TMP.mkdir(parents=True, exist_ok=True)
+    tempfile.tempdir = str(WORK_TMP)
+    SNAPSHOT_DIR = CHECKPOINT_DIR / "snapshots"
+    USER_COUNTRIES_FILE = DATA_DIR / "user_countries.json"
+    MIN_CLIENT_VERSION_FILE = CHECKPOINT_DIR / "min_client_version.json"
+    ADAPTIVE_CONFIG_FILE = CHECKPOINT_DIR / "adaptive_config.json"
+    ADAPTIVE_REF_FILE = CHECKPOINT_DIR / "adaptive_ref_stats.json"
+    LOSS_STATE_FILE = CHECKPOINT_DIR / "loss_ratchet.json"
+    CANDIDATE_MODEL_FILE = CHECKPOINT_DIR / "candidate_model_bf16.bin"
+    CANDIDATE_ENGRAM_FILE = CHECKPOINT_DIR / "candidate_engram_bf16.bin"
+    OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
+    EMA_WEIGHTS_FILE = CHECKPOINT_DIR / "ema_weights.f32"
+    EMA_ENGRAM_FILE = CHECKPOINT_DIR / "ema_engram.f32"
+    _ROUND_TOKENS_FILE = str(CHECKPOINT_DIR / "round_tokens.json")
+    ORCH_DB_PATH = STATE_DIR / "orchestrator_state.sqlite3"
+
+    prev_resolver = getattr(PUB, "resolver", None)
+    new_pub = PublicLog(STATE_DIR)
+    if prev_resolver is not None:
+        new_pub.resolver = prev_resolver
+    PUB = new_pub
+
+    if Orchestrator is not None:
+        new_orch = Orchestrator.open(
+            ORCH_DB_PATH,
+            publication_jsonl=DATA_DIR / "public_rounds.jsonl",
+            identity_path=BASE_DIR / "orchestrator_node_key.pem",
+        )
+        with uploads_lock:
+            old_orch = ORCH
+            ORCH = new_orch
+        if old_orch is not None:
+            try:
+                old_orch.store.close()
+            except Exception:
+                pass
+
+
+def _promote_canary_to_canonical(
+    track: CANARY_POLICY.CanaryTrack,
+    track_dir: Path,
+    override: CANARY_POLICY.CanonicalOverride,
+    *,
+    push_hf: bool = False,
+) -> dict:
+    """Atomically and rollback-safely promote a disk-backed canary track to canonical."""
+    global MODEL_VERSION, MODEL_CONFIG, MODEL_SIZE, ENG_NUM_BUCKETS, ENG_DIM, ENG_PARAMS
+    global HF_REPO_ID, DATASET_REPO_ID, USE_SPK3, UNIFIED_POOL, UNIFIED_ENGINES
+    global global_weights, global_engram_weights, global_step
+    global current_hf_revision, hf_revision_global_step, hf_files_info, _HF_DIFF
+    global _ADAPTIVE_REF, WSD, _wsd_progress, _LAST_SAVED_STEP
+    global CROWDGPT_OUTER_MOMENTUM, CROWDGPT_WTE_OUTER_MOMENTUM, ONLINE_STEP_TOKENS
+
+    # Pre-validate checkpoint files, SPK3 invariants, and available memory BEFORE mutating any global.
+    t_ckpt = Path(track_dir) / "checkpoints"
+    m_src = t_ckpt / "model_latest.bin"
+    if not m_src.exists() or m_src.stat().st_size != int(track.model_size) * 4:
+        raise ValueError(f"Promoted canary model checkpoint missing or size mismatch: {m_src}")
+    if int(track.engram_params) > 0:
+        e_src = t_ckpt / "engram_latest.bin"
+        if not e_src.exists() or e_src.stat().st_size != int(track.engram_params) * 4:
+            raise ValueError(f"Promoted canary engram checkpoint missing or size mismatch: {e_src}")
+    if override.use_spk3 and int(track.model_size) != spk3.MODEL:
+        raise ValueError(f"Promoted canary use_spk3 requires model_size={spk3.MODEL}, got {track.model_size}")
+    if not _mem_guard(0.25, f"promote canary {track.track_id}"):
+        raise HTTPException(503, "Insufficient free memory for canary promotion")
+
+    # Lock hierarchy: hf_upload_lock -> _apply_lock -> pool_lock -> shard_lock -> weights_lock.
+    # Refuses promotion if an in-flight canonical HF upload is currently publishing so old
+    # weights can never be uploaded under the promoted repo/metadata.
+    if not hf_upload_lock.acquire(blocking=False):
+        raise HTTPException(409, "Canonical Hugging Face upload in progress; retry promotion shortly")
+    try:
+        with _apply_lock:
+            # Flush the outgoing canonical run to its own disk directory before switching paths.
+            try:
+                if global_weights is not None:
+                    save_latest_checkpoint()
+            except Exception as exc:
+                log.warning(f"⚠️ Could not flush previous canonical checkpoint before promotion: {exc}")
+
+            with pool_lock:
+                with shard_lock:
+                    if round_state.get("is_aggregating"):
+                        raise HTTPException(409, "Canonical aggregation in progress; retry shortly")
+                    with weights_lock:
+                        with hf_info_lock:
+                            hf_snap = {
+                                "current_hf_revision": current_hf_revision,
+                                "hf_revision_global_step": int(hf_revision_global_step),
+                                "hf_files_info": dict(hf_files_info),
+                                "_HF_REVISIONS": [dict(r) for r in _HF_REVISIONS],
+                            }
+                        with _adaptive_ref_lock:
+                            adaptive_ref_snap = _ADAPTIVE_REF
+                        with stats_lock:
+                            gstats_snap = {
+                                **global_stats,
+                                "lossHistory": list(global_stats.get("lossHistory") or []),
+                            }
+                            lstats_snap = {
+                                **lora_stats,
+                                "rank_distribution": dict(lora_stats.get("rank_distribution") or {}),
+                            }
+                        prev_override = CANARY_POLICY.load_canonical_override(CANARY_ROOT)
+                        snap = {
+                            "STATE_DIR": STATE_DIR,
+                            "MODEL_VERSION": MODEL_VERSION,
+                            "MODEL_CONFIG": dict(MODEL_CONFIG),
+                            "MODEL_SIZE": int(MODEL_SIZE),
+                            "ENG_NUM_BUCKETS": int(ENG_NUM_BUCKETS),
+                            "ENG_DIM": int(ENG_DIM),
+                            "ENG_PARAMS": int(ENG_PARAMS),
+                            "HF_REPO_ID": HF_REPO_ID,
+                            "DATASET_REPO_ID": DATASET_REPO_ID,
+                            "DATASET_CONFIG": dict(DATASET_CONFIG),
+                            "USE_SPK3": bool(USE_SPK3),
+                            "UNIFIED_POOL": bool(UNIFIED_POOL),
+                            "UNIFIED_ENGINES": UNIFIED_ENGINES,
+                            "CROSS_CHECK": dict(CROSS_CHECK),
+                            "FL_CONFIG": dict(FL_CONFIG),
+                            "LORA_CONFIG": {**LORA_CONFIG, "RANK_TIERS": dict(LORA_CONFIG["RANK_TIERS"])},
+                            "CROWDGPT_OUTER_MOMENTUM": CROWDGPT_OUTER_MOMENTUM,
+                            "CROWDGPT_WTE_OUTER_MOMENTUM": CROWDGPT_WTE_OUTER_MOMENTUM,
+                            "ONLINE_STEP_TOKENS": ONLINE_STEP_TOKENS,
+                            "WSD": WSD,
+                            "_wsd_progress": _wsd_progress,
+                            "_LAST_SAVED_STEP": _LAST_SAVED_STEP,
+                            "global_step": int(global_step),
+                            "_HF_DIFF": _HF_DIFF,
+                            "data_position": dict(data_position),
+                            "dataset_info": dict(dataset_info),
+                            "loss_ratchet_state": dict(loss_ratchet_state),
+                            "_ROUND_TOKENS": dict(_ROUND_TOKENS),
+                            "_ROUND_WEIGHT": dict(_ROUND_WEIGHT),
+                            "round_state": {
+                                **round_state,
+                                "participating_clients": dict(round_state.get("participating_clients") or {}),
+                                "pending_deltas": list(round_state.get("pending_deltas") or []),
+                            },
+                            "global_stats": gstats_snap,
+                            "lora_stats": lstats_snap,
+                            "_ADAPTIVE_REF": adaptive_ref_snap,
+                            "hf_snap": hf_snap,
+                            "prev_override": prev_override,
+                        }
+                        try:
+                            _rel = globals().get("_release_weight_snapshot")
+                            if callable(_rel):
+                                _rel(purge_ring=True)
+
+                            # Drop old resident tensors before allocating the promoted run's tensors
+                            # so peak RAM stays within the container ceiling.
+                            global_weights = None
+                            global_engram_weights = None
+                            _OUTER.update(grad=None, rounds=0, wte_zeroed=False)
+                            gc.collect()
+                            _trim_heap()
+
+                            # Rebind model, repo, and full hyperparameter globals to the promoted track.
+                            MODEL_VERSION = override.model_version
+                            MODEL_CONFIG = dict(override.model_config)
+                            MODEL_SIZE = int(track.model_size)
+                            ENG_NUM_BUCKETS = int(track.engram_buckets)
+                            ENG_DIM = int(track.engram_dim)
+                            ENG_PARAMS = int(track.engram_params)
+                            HF_REPO_ID = override.hf_repo_id
+                            DATASET_REPO_ID = override.dataset_repo_id
+                            DATASET_CONFIG["repoId"] = DATASET_REPO_ID
+                            DATASET_CONFIG["tokensPerSample"] = int(MODEL_CONFIG.get("maxSeqLen", 4096)) + 1
+                            DATASET_CONFIG["tokenBytes"] = 2 if MODEL_VERSION != "v1.6" else 4
+                            USE_SPK3 = bool(override.use_spk3)
+                            _apply_canonical_override_hyperparams(override)
+                            if not (os.getenv("CROWDGPT_UNIFIED_POOL") or "").strip():
+                                UNIFIED_POOL = (MODEL_VERSION != "v1.6")
+                            UNIFIED_ENGINES = _parse_unified_engines(os.getenv("CROWDGPT_UNIFIED_ENGINES"), MODEL_VERSION)
+
+                            _rebind_canonical_state_paths(track_dir)
+
+                            # Complete ALL fallible disk reads/writes BEFORE clearing live canonical pools/tickets!
+                            if not load_model_weights():
+                                raise RuntimeError("Failed to load promoted canary model_latest.bin")
+                            if not load_engram_weights():
+                                raise RuntimeError("Failed to load promoted canary engram_latest.bin")
+                            wnorm = flat_norm(global_weights)
+
+                            load_global_state()
+                            global_step = int(track.global_step)
+
+                            # Migrate canary track's dataset permutation cursor into canonical data_position.
+                            track_ds_file = Path(track_dir) / "data" / "dataset_state.json"
+                            if override.dataset_repo_id != snap["DATASET_REPO_ID"]:
+                                dataset_info.update({
+                                    "repoId": override.dataset_repo_id,
+                                    "initialized": False,
+                                    "totalChunks": 0,
+                                    "validChunkIndices": [],
+                                    "lastChecked": None,
+                                })
+                            else:
+                                dataset_info["repoId"] = override.dataset_repo_id
+                            if track_ds_file.exists():
+                                try:
+                                    tds = json.loads(track_ds_file.read_text(encoding="utf-8"))
+                                    if isinstance(tds, dict):
+                                        data_position.update({
+                                            "currentChunkIdx": int(tds.get("currentChunkIdx", 0) or 0),
+                                            "epoch": int(tds.get("epoch", 0) or 0),
+                                            "permutation": list(tds.get("permutation") or []),
+                                            "permutationPos": int(tds.get("permutationPos", 0) or 0),
+                                            "consumed_through_pos": int(tds.get("permutationPos", 0) or 0) - 1,
+                                        })
+                                except (OSError, ValueError):
+                                    pass
+
+                            # Keep WSD progress consistent across promotion & restarts (including CROWDGPT_WSD=1).
+                            if MODEL_VERSION != "v1.6" and WSD is None:
+                                WSD = token_wsd.Schedule.from_env(os.environ)
+                            if WSD is not None:
+                                _wsd_progress = token_wsd.Progress(tokens=int(track.total_tokens), since_step=0)
+                                _record_wsd_checkpoint()
+
+                            loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None})
+                            _save_loss_state()
+                            save_global_state()
+                            CANARY_POLICY.save_canonical_override(CANARY_ROOT, override)
+
+                            # Point of no return (all fallible I/O succeeded): flip in-memory caches & clear old pools.
+                            with _adaptive_ref_lock:
+                                _ADAPTIVE_REF = ADAPTIVE_POLICY.PairedRefStats(
+                                    model_size=MODEL_SIZE,
+                                    max_entries=ADAPTIVE_CFG.ref_window,
+                                    profile_bands=ADAPTIVE_CFG.profile_bands,
+                                )
+                            if "_reset_weight_ema" in globals():
+                                _reset_weight_ema()
+                            if "_reset_round_base_digest" in globals():
+                                _reset_round_base_digest()
+
+                            with hf_info_lock:
+                                current_hf_revision = track.hf_revision
+                                hf_revision_global_step = int(track.hf_revision_step)
+                                hf_files_info = dict(track.hf_files_info or {})
+                                _HF_REVISIONS.clear()
+                                if current_hf_revision and hf_files_info:
+                                    _HF_REVISIONS.append({
+                                        "revision": current_hf_revision,
+                                        "step": hf_revision_global_step,
+                                        "files": dict(hf_files_info),
+                                    })
+                            _HF_DIFF = checkpoint_diff.Publisher.from_env(MODEL_VERSION, HF_ENABLED and ENG_PARAMS > 0)
+
+                            pools.clear()
+                            client_pool_map.clear()
+                            ready_pools.clear()
+                            _online_agg_queue.clear()
+                            _inflight_agg_deltas.clear()
+                            task_tickets.clear()
+                            tickets_by_task.clear()
+                            db["tasks"].clear()
+                            _STREAM_STEP.clear()
+                            _ROUND_TOKENS.update(est=float(TARGET_TOKENS_PER_ROUND), seen=0)
+                            _ROUND_WEIGHT["applied"] = 0.0
+                            round_state.update({
+                                "current_round": max(int(round_state.get("current_round", 1)) + 1, int(global_step) + 1),
+                                "round_start_step": int(global_step),
+                                "round_start_time": time.time(),
+                                "participating_clients": {},
+                                "aggregations_this_round": 0,
+                                "last_aggregation_time": 0.0,
+                                "is_aggregating": False,
+                                "force_end_at": None,
+                            })
+                            _persist_round_state("open")
+                        except Exception:
+                            # Full rollback: restore every snapshotted global, override file, path, and tensor!
+                            log.error(f"🚨 Canary promotion of {track.track_id} failed; rolling back to {snap['MODEL_VERSION']}")
+                            MODEL_VERSION = snap["MODEL_VERSION"]
+                            MODEL_CONFIG = snap["MODEL_CONFIG"]
+                            MODEL_SIZE = snap["MODEL_SIZE"]
+                            ENG_NUM_BUCKETS = snap["ENG_NUM_BUCKETS"]
+                            ENG_DIM = snap["ENG_DIM"]
+                            ENG_PARAMS = snap["ENG_PARAMS"]
+                            HF_REPO_ID = snap["HF_REPO_ID"]
+                            DATASET_REPO_ID = snap["DATASET_REPO_ID"]
+                            DATASET_CONFIG.clear()
+                            DATASET_CONFIG.update(snap["DATASET_CONFIG"])
+                            USE_SPK3 = snap["USE_SPK3"]
+                            UNIFIED_POOL = snap["UNIFIED_POOL"]
+                            UNIFIED_ENGINES = snap["UNIFIED_ENGINES"]
+                            CROSS_CHECK.clear()
+                            CROSS_CHECK.update(snap["CROSS_CHECK"])
+                            FL_CONFIG.clear()
+                            FL_CONFIG.update(snap["FL_CONFIG"])
+                            LORA_CONFIG.clear()
+                            LORA_CONFIG.update(snap["LORA_CONFIG"])
+                            CROWDGPT_OUTER_MOMENTUM = snap["CROWDGPT_OUTER_MOMENTUM"]
+                            CROWDGPT_WTE_OUTER_MOMENTUM = snap["CROWDGPT_WTE_OUTER_MOMENTUM"]
+                            ONLINE_STEP_TOKENS = snap["ONLINE_STEP_TOKENS"]
+                            WSD = snap["WSD"]
+                            _wsd_progress = snap["_wsd_progress"]
+                            _LAST_SAVED_STEP = snap["_LAST_SAVED_STEP"]
+                            global_step = snap["global_step"]
+                            _HF_DIFF = snap["_HF_DIFF"]
+                            data_position.clear()
+                            data_position.update(snap["data_position"])
+                            dataset_info.clear()
+                            dataset_info.update(snap["dataset_info"])
+                            loss_ratchet_state.clear()
+                            loss_ratchet_state.update(snap["loss_ratchet_state"])
+                            _ROUND_TOKENS.clear()
+                            _ROUND_TOKENS.update(snap["_ROUND_TOKENS"])
+                            _ROUND_WEIGHT.clear()
+                            _ROUND_WEIGHT.update(snap["_ROUND_WEIGHT"])
+                            round_state.clear()
+                            round_state.update(snap["round_state"])
+                            with stats_lock:
+                                global_stats.clear()
+                                global_stats.update(snap["global_stats"])
+                                lora_stats.clear()
+                                lora_stats.update(snap["lora_stats"])
+                            with _adaptive_ref_lock:
+                                _ADAPTIVE_REF = snap["_ADAPTIVE_REF"]
+                            with hf_info_lock:
+                                current_hf_revision = snap["hf_snap"]["current_hf_revision"]
+                                hf_revision_global_step = snap["hf_snap"]["hf_revision_global_step"]
+                                hf_files_info = snap["hf_snap"]["hf_files_info"]
+                                _HF_REVISIONS[:] = snap["hf_snap"]["_HF_REVISIONS"]
+                            try:
+                                if snap["prev_override"] is not None:
+                                    CANARY_POLICY.save_canonical_override(CANARY_ROOT, snap["prev_override"])
+                                else:
+                                    CANARY_POLICY.clear_canonical_override(CANARY_ROOT)
+                            except Exception as ov_exc:
+                                log.error(f"❌ Rollback canonical_override restore error: {ov_exc}")
+                            try:
+                                _rebind_canonical_state_paths(snap["STATE_DIR"])
+                                load_model_weights()
+                                load_engram_weights()
+                            except Exception as rb_exc:
+                                log.error(f"❌ Rollback reload error: {rb_exc}")
+                            raise
+    finally:
+        hf_upload_lock.release()
+
+    pushed = False
+    if push_hf and HF_ENABLED:
+        pushed = bool(upload_to_huggingface())
+    try:
+        update_and_save_status(push_hf=bool(push_hf))
+    except Exception as exc:
+        log.warning(f"⚠️ status update after canary promotion failed: {exc}")
+    PUB.event("canary_promoted", track=track.track_id, modelVersion=MODEL_VERSION, step=int(global_step))
+    return {"newCanonicalRound": int(round_state["current_round"]), "weightNorm": round(wnorm, 4), "pushedToHuggingFace": pushed}
+
+
+class _CanaryHost:
+    """Thin callback adapter wiring ``CanaryRuntime`` to ``server.py`` without circular imports."""
+
+    apply_lock = _apply_lock
+
+    def get_canonical_info(self) -> dict:
+        return {
+            "model_version": MODEL_VERSION,
+            "model_config": dict(MODEL_CONFIG),
+            "model_size": int(MODEL_SIZE),
+            "engram_buckets": int(ENG_NUM_BUCKETS),
+            "engram_dim": int(ENG_DIM),
+            "engram_params": int(ENG_PARAMS),
+            "hf_repo_id": HF_REPO_ID,
+            "dataset_repo_id": DATASET_REPO_ID,
+            "state_dir": str(STATE_DIR),
+            "global_step": int(global_step),
+            "current_round": int(round_state["current_round"]),
+            "total_tokens": int(global_stats.get("totalTokens", 0)),
+            "last_loss": float(global_stats.get("lastLoss", 0.0)),
+            "active_gpus": int(_active_client_count()),
+            "dataset_info": dict(dataset_info),
+        }
+
+    def canonical_pub(self):
+        return PUB
+
+    def get_model_presets(self) -> dict:
+        return MODEL_PRESETS
+
+    def calculate_model_size(self, cfg: dict) -> int:
+        return int(calculate_model_size(cfg))
+
+    def is_v17_like_config(self, cfg: dict) -> bool:
+        return bool(_is_v17_config(cfg))
+
+    def init_slices_for_config(self, cfg: dict):
+        return (
+            flat_ln_slices(cfg),
+            flat_residual_out_slices(cfg),
+            residual_init_gain(cfg),
+            flat_extra_scaled_slices(cfg),
+        )
+
+    def clone_canonical_weights_to(self, model_path: Path, engram_path: Optional[Path]) -> float:
+        """Clone canonical weights to disk under ``_apply_lock`` without holding ``weights_lock`` across disk I/O."""
+        fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
+        fadvise = getattr(os, "posix_fadvise", None)
+        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        with _apply_lock:
+            if global_weights is None:
+                raise RuntimeError("Canonical global_weights not initialized")
+            tmp_m = model_path.with_name(f".{model_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+            norm_sq = 0.0
+            dirty = 0
+            try:
+                with open(tmp_m, "wb") as f:
+                    fd = f.fileno()
+                    for i in range(0, MODEL_SIZE, 4_194_304):
+                        with weights_lock:
+                            chunk = global_weights[i:i + 4_194_304].detach().cpu().float().clone()
+                        norm_sq += float(torch.sum(chunk.double() * chunk.double()).item())
+                        raw = chunk.numpy().astype("<f4", copy=False).tobytes()
+                        f.write(raw)
+                        dirty += len(raw)
+                        del chunk, raw
+                        if dirty >= 128 * 1024 * 1024:
+                            f.flush()
+                            if fdatasync is not None:
+                                try: fdatasync(fd)
+                                except OSError: pass
+                            if fadvise is not None and dontneed is not None:
+                                try: fadvise(fd, 0, f.tell(), dontneed)
+                                except OSError: pass
+                            dirty = 0
+                    f.flush()
+                    if fdatasync is not None:
+                        try: fdatasync(fd)
+                        except OSError: pass
+                    if fadvise is not None and dontneed is not None:
+                        try: fadvise(fd, 0, 0, dontneed)
+                        except OSError: pass
+                os.replace(tmp_m, model_path)
+                _drop_page_cache(model_path)
+            finally:
+                if tmp_m.exists():
+                    try: tmp_m.unlink()
+                    except OSError: pass
+
+            if engram_path is not None and global_engram_weights is not None and ENG_PARAMS > 0:
+                tmp_e = engram_path.with_name(f".{engram_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+                dirty_e = 0
+                try:
+                    with open(tmp_e, "wb") as f:
+                        fd = f.fileno()
+                        for i in range(0, ENG_PARAMS, 4_194_304):
+                            with weights_lock:
+                                chunk = global_engram_weights[i:i + 4_194_304].detach().cpu().float().clone()
+                            raw = chunk.numpy().astype("<f4", copy=False).tobytes()
+                            f.write(raw)
+                            dirty_e += len(raw)
+                            del chunk, raw
+                            if dirty_e >= 128 * 1024 * 1024:
+                                f.flush()
+                                if fdatasync is not None:
+                                    try: fdatasync(fd)
+                                    except OSError: pass
+                                if fadvise is not None and dontneed is not None:
+                                    try: fadvise(fd, 0, f.tell(), dontneed)
+                                    except OSError: pass
+                                dirty_e = 0
+                        f.flush()
+                        if fdatasync is not None:
+                            try: fdatasync(fd)
+                            except OSError: pass
+                        if fadvise is not None and dontneed is not None:
+                            try: fadvise(fd, 0, 0, dontneed)
+                            except OSError: pass
+                    os.replace(tmp_e, engram_path)
+                    _drop_page_cache(engram_path)
+                finally:
+                    if tmp_e.exists():
+                        try: tmp_e.unlink()
+                        except OSError: pass
+        return math.sqrt(max(0.0, norm_sq))
+
+    def get_user_info(self, client_key: str) -> dict:
+        uid = _user_id_from_key(client_key)
+        cfg = _get_adaptive_cfg()
+        if not uid:
+            return {"user_id": None, "user_record": None, "banned": _is_client_banned(client_key),
+                    "verified_submissions": 0, "adaptive_cfg": cfg}
+        orch_v = _verified_orch_submissions(uid)
+        with users_lock:
+            banned = _is_user_banned(uid) or _is_client_banned(client_key)
+            u = users_db["users"].get(uid)
+            rec = {"uuid": u["uuid"], "power": bool(u.get("power")), "stats": dict(u.get("stats") or {})} if u else None
+        return {"user_id": uid, "user_record": rec, "banned": banned,
+                "verified_submissions": orch_v, "adaptive_cfg": cfg}
+
+    def is_canonical_locked(self, client_key: str) -> bool:
+        with pool_lock:
+            return _client_locked_in_pool(client_key)
+
+    def get_client_hardware(self, client_key: str) -> dict:
+        return dict(client_hardware.get(client_key) or {})
+
+    def get_active_client_count(self) -> int:
+        return max(1, int(_active_client_count()))
+
+    def get_eligible_client_fraction(self, *, model_version: Optional[str] = None,
+                                     required_capabilities=()) -> float:
+        now = time.time()
+        cutoff = now - FL_CONFIG["IP_TIMEOUT_S"]
+        active = [ck for ck, ts in list(active_clients.items()) if ts >= cutoff]
+        if not active:
+            return 1.0
+        req_caps = {str(c).strip().lower() for c in (required_capabilities or ()) if str(c).strip()}
+        elig = 0
+        for ck in active:
+            info = self.get_user_info(ck)
+            ok, _ = CANARY_POLICY.is_solo_eligible_user(
+                info["user_record"], info["adaptive_cfg"],
+                verified_submissions=info["verified_submissions"], banned=info["banned"],
+            )
+            if not ok:
+                continue
+            hw = client_hardware.get(ck) or {}
+            if model_version:
+                mvs = hw.get("model_versions")
+                if mvs and model_version not in mvs:
+                    continue
+            if "spk3" in req_caps and hw and not hw.get("spk3"):
+                continue
+            elig += 1
+        return max(0.20, min(1.0, elig / len(active)))
+
+    def parse_client_model_versions(self, raw: Optional[str]) -> set:
+        return _parse_client_model_versions(raw)
+
+    def credit_user_submission(self, user_id: str, client_key: str, tokens: int, steps: int, accepted: bool) -> None:
+        if not user_id or not accepted:
+            return
+        with users_lock:
+            u = users_db["users"].get(user_id)
+            if not u:
+                return
+            s = u.setdefault("stats", {})
+            s["totalTokens"] = int(s.get("totalTokens", 0) or 0) + int(tokens)
+            s["totalSteps"] = int(s.get("totalSteps", 0) or 0) + int(steps)
+            s["contributions"] = int(s.get("contributions", 0) or 0) + 1
+            s["canary_contributions"] = int(s.get("canary_contributions", 0) or 0) + 1
+            _credit_daily(s, int(tokens), int(steps))
+            save_users_db()
+        _mark_status_dirty()
+
+    def record_user_violation(self, user_id: Optional[str], client_key: str, client_ip: str,
+                              reason: str, *, ban_on_nan: bool = False) -> None:
+        if user_id:
+            with users_lock:
+                u = users_db["users"].get(user_id)
+                if u:
+                    ADAPTIVE_POLICY.record_violation(u.setdefault("stats", {}), reason)
+                    save_users_db()
+        if ban_on_nan and client_ip and client_ip != "unknown":
+            ban_subnet(client_ip, reason)
+
+    def decode_delta_chunk(self, buf, fmt: str):
+        return _decode_delta_chunk(buf, fmt)
+
+    def encode_float32_to_bf16_bytes(self, t):
+        return _encode_float32_to_bf16_bytes(t)
+
+    def encode_f32_array(self, arr: np.ndarray, fmt: str) -> bytes:
+        if fmt == "fp8":
+            return float32_to_fp8_array(arr).tobytes()
+        if fmt == "fp16":
+            return float32_to_fp16_array(arr).tobytes()
+        if fmt == "fp32":
+            return np.ascontiguousarray(arr, dtype="<f4").tobytes()
+        return float32_to_bf16_array(arr).tobytes()
+
+    async def run_bulk(self, fn, *args):
+        return await _run_bulk(fn, *args)
+
+    def decode_engram_q4_rows(self, raw: bytes, take: int, dim: int):
+        return _decode_engram_q4_rows(raw, take, dim)
+
+    def engram_q4_row_bytes(self, dim: int) -> int:
+        return int(_engram_q4_row_bytes(dim))
+
+    def write_engram_tail_from_file(self, out_f, idx, path, dim: int, scale: float = 1.0):
+        return _write_engram_tail_from_file(out_f, idx, path, dim, scale)
+
+    def canonical_sparse(self, idx, vals):
+        return _canonical_sparse(idx, vals)
+
+    def encode_sparse_block(self, idx, vals, model_size: int) -> bytes:
+        return _encode_sparse_block(idx, vals, model_size)
+
+    def dense_delta_to_spk1(self, path: str, model_size: int, frac: float):
+        return _dense_delta_to_spk1(path, model_size, frac)
+
+    def dense_delta_policy(self) -> str:
+        return DENSE_DELTA_POLICY
+
+    def projection_required_now(self) -> bool:
+        try:
+            anchor = datetime.fromisoformat(_EMB_SHARED_AT.replace("Z", "+00:00"))
+            return datetime.now(timezone.utc) >= anchor
+        except Exception:
+            return False
+
+    def compute_max_allowed_norm(self, local_steps: int, rank: Optional[int] = None,
+                                 full_rank: Optional[int] = None) -> float:
+        return float(compute_max_allowed_norm(local_steps, rank, full_rank=full_rank))
+
+    def get_subnet(self, client_ip: str) -> str:
+        return str(get_subnet(client_ip))
+
+    def stale_damp_half_steps(self) -> float:
+        return float(STALE_DAMP_HALF_STEPS)
+
+    def stream_f32_file(self, path: Path, n_params: int, fmt: str):
+        return _stream_f32_file(path, n_params, fmt)
+
+    def drop_page_cache(self, path):
+        _drop_page_cache(path)
+
+    def evict_memmap(self, mm_obj, path):
+        _evict_memmap(mm_obj, path)
+
+    def mem_guard(self, min_gb: float, context: str) -> bool:
+        return bool(_mem_guard(min_gb, context))
+
+    def trim_heap(self):
+        _trim_heap()
+
+    def free_disk_bytes(self) -> int:
+        return int(_free_disk_bytes())
+
+    def client_codec(self) -> str:
+        return CLIENT_CODEC
+
+    def client_sparse_frac(self) -> float:
+        return float(CLIENT_SPARSE_FRAC)
+
+    def client_engram_codec(self) -> str:
+        return CLIENT_ENGRAM_CODEC
+
+    def engram_codec_policy(self) -> str:
+        return ENGRAM_CODEC_POLICY
+
+    def harden(self) -> dict:
+        return HARDEN
+
+    def fl_config(self) -> dict:
+        return FL_CONFIG
+
+    def hf_enabled(self) -> bool:
+        return bool(HF_ENABLED)
+
+    def block_coordinator_weight_streams(self) -> bool:
+        return bool(BLOCK_COORDINATOR_WEIGHT_STREAMS)
+
+    def eval_url(self) -> str:
+        return os.getenv("CROWDGPT_EVAL_URL", "")
+
+    def save_flat_safetensors_from_f32_file(self, out_path, f32_path, n, dtype):
+        return _save_flat_safetensors_from_f32_file(out_path, f32_path, n, dtype)
+
+    def upload_dir_to_hf(self, repo_id: str, tmp_dir: Path, message: str):
+        if not HF_ENABLED:
+            return None, {}
+        api = HfApi(token=HF_TOKEN)
+        commit = checkpoint_diff.publish(api, CommitOperationAdd, repo_id, tmp_dir, message, None)
+        rev = _extract_commit_sha(commit)
+        if not rev:
+            return None, {}
+        info: Dict[str, dict] = {}
+        try:
+            hdrs = {"Authorization": f"Bearer {HF_TOKEN}"} if HF_TOKEN else {}
+            r = requests.get(f"https://huggingface.co/api/models/{repo_id}/tree/{rev}",
+                             params={"recursive": "true"}, headers=hdrs, timeout=30)
+            if r.ok:
+                for entry in r.json():
+                    p = entry.get("path")
+                    if p in HF_WEIGHT_FILES:
+                        oid = (entry.get("lfs") or {}).get("oid") or entry.get("oid")
+                        sz = int((entry.get("lfs") or {}).get("size") or entry.get("size") or 0)
+                        if sz > 0:
+                            info[p] = {"size": sz, "sha256": oid.lower() if oid and len(oid) == 64 else None}
+        except Exception as exc:
+            log.warning(f"⚠️ Could not fetch HF tree info for {repo_id}: {exc}")
+        return rev, info
+
+    def discover_hf_chunk_indices(self, repo_id: str) -> Optional[List[int]]:
+        if not repo_id:
+            return None
+        try:
+            if HF_AVAILABLE:
+                api = HfApi(token=HF_TOKEN or None)
+                files = api.list_repo_files(repo_id=repo_id, repo_type="dataset")
+                out = []
+                for path in files:
+                    m = re.match(r"^(?:chunks/)?chunk_(\d+)\.bin$", str(path))
+                    if m:
+                        out.append(int(m.group(1)))
+                return sorted(set(out)) or None
+            hdrs = {"Authorization": f"Bearer {HF_TOKEN}"} if HF_TOKEN else {}
+            r = requests.get(
+                f"https://huggingface.co/api/datasets/{repo_id}/tree/main",
+                params={"recursive": "true"}, headers=hdrs, timeout=30,
+            )
+            if not r.ok:
+                return None
+            out = []
+            for item in r.json():
+                m = re.match(r"^(?:chunks/)?chunk_(\d+)\.bin$", str(item.get("path") or ""))
+                if m:
+                    out.append(int(m.group(1)))
+            return sorted(set(out)) or None
+        except Exception:
+            return None
+
+    def promote_canonical(self, track, track_dir, override, *, push_hf: bool = False) -> dict:
+        return _promote_canary_to_canonical(track, track_dir, override, push_hf=push_hf)
+
+
+_CANARY_ENV_DISABLED = os.getenv("CROWDGPT_CANARY_ENABLED", "1").strip().lower() in ("0", "false", "no", "off")
+CANARY_RT = CANARY_RUNTIME.CanaryRuntime(
+    CANARY_ROOT,
+    _CanaryHost(),
+    enabled=not _CANARY_ENV_DISABLED,
+    env_hard_disable=_CANARY_ENV_DISABLED,
+)
+
+
+@app.get("/api/canary/status")
+def api_canary_status():
+    return CANARY_RT.public_status()
+
+
+@app.get("/api/canary/tracks/{track_id}/loss_history")
+def api_canary_loss_history(track_id: str, rounds: int = 2000, pools: int = 2000):
+    try:
+        return CANARY_RT.track_loss_history(track_id, rounds=rounds, pools=pools)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.get("/api/canary/tracks/{track_id}/public_log")
+def api_canary_public_log(track_id: str, limit: int = 200, type: str = "", since: int = 0):
+    try:
+        return CANARY_RT.track_public_log(track_id, limit=limit, event_type=type, since=since)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.get("/api/admin/canary")
+def admin_get_canary(request: Request = None, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)):
+        raise HTTPException(403, "Invalid secret")
+    return CANARY_RT.admin_status()
+
+
+@app.post("/api/admin/canary/enabled")
+def admin_set_canary_enabled(request: Request = None, secret: str = "", enabled: bool = True):
+    if not _admin_ok(_admin_secret(request, secret)):
+        raise HTTPException(403, "Invalid secret")
+    val = CANARY_RT.registry.set_enabled(bool(enabled))
+    PUB.event("admin", action="canary_enabled", enabled=val)
+    return {"status": "ok", "enabled": val}
+
+
+@app.post("/api/admin/canary/tracks")
+async def admin_create_canary_track(request: Request, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)):
+        raise HTTPException(403, "Invalid secret")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    try:
+        result = await run_in_threadpool(CANARY_RT.create_track, body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        log.error(f"❌ Canary track create failed: {exc}")
+        raise HTTPException(500, "Track creation failed")
+    PUB.event("admin", action="canary_create", track=result["trackId"],
+              modelVersion=result["modelVersion"], trafficShare=result["trafficShare"])
+    return result
+
+
+@app.api_route("/api/admin/canary/tracks/{track_id}", methods=["PATCH", "POST"])
+@app.post("/api/admin/canary/tracks/{track_id}/update")
+async def admin_update_canary_track(track_id: str, request: Request, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)):
+        raise HTTPException(403, "Invalid secret")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    try:
+        result = await run_in_threadpool(CANARY_RT.update_track, track_id, body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+    PUB.event("admin", action="canary_update", track=result["trackId"],
+              status=result["status"], trafficShare=result["trafficShare"])
+    return result
+
+
+@app.delete("/api/admin/canary/tracks/{track_id}")
+def admin_delete_canary_track(track_id: str, request: Request = None, secret: str = "", purge_files: bool = False):
+    if not _admin_ok(_admin_secret(request, secret)):
+        raise HTTPException(403, "Invalid secret")
+    try:
+        result = CANARY_RT.delete_track(track_id, purge_files=bool(purge_files))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+    PUB.event("admin", action="canary_retire", track=result["trackId"], purged=result["purgedFiles"])
+    return result
+
+
+@app.post("/api/admin/canary/pin")
+def admin_pin_canary_client(request: Request = None, secret: str = "", target: str = "", track_id: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)):
+        raise HTTPException(403, "Invalid secret")
+    try:
+        return CANARY_RT.registry.set_pin(target, track_id or None)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.post("/api/admin/canary/eval/{track_id}")
+async def admin_eval_canary_track(track_id: str, request: Request = None, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)):
+        raise HTTPException(403, "Invalid secret")
+    try:
+        return await run_in_threadpool(CANARY_RT.evaluate_track, track_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+    except Exception as exc:
+        log.error(f"❌ Canary eval for {track_id} failed: {exc}")
+        raise HTTPException(502, "Canary evaluation failed")
+
+
+@app.post("/api/admin/canary/push_hf/{track_id}")
+async def admin_push_canary_hf(track_id: str, request: Request = None, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)):
+        raise HTTPException(403, "Invalid secret")
+    try:
+        ok = await run_in_threadpool(CANARY_RT.upload_track_to_hf, track_id, force=True)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"status": "uploaded" if ok else "failed", "trackId": track_id}
+
+
+@app.post("/api/admin/canary/promote")
+async def admin_promote_canary_track(request: Request, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)):
+        raise HTTPException(403, "Invalid secret")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    tid = body.get("trackId") or body.get("track_id")
+    if not tid:
+        raise HTTPException(400, "trackId required")
+    push_hf = bool(body.get("pushHf", body.get("push_hf", False)))
+    retire_others = bool(body.get("retireOtherCanaries", body.get("retire_other_canaries", True)))
+    try:
+        return await run_in_threadpool(
+            CANARY_RT.promote_track,
+            str(tid),
+            push_hf=push_hf,
+            retire_other_canaries=retire_others,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.error(f"❌ Canary promotion failed: {exc}")
+        raise HTTPException(500, "Canary promotion failed")
+
+
 # ============ STARTUP ============
 @app.on_event("startup")
 async def startup():
@@ -14977,7 +16150,7 @@ async def startup():
     load_dataset_state(); load_users_db(); load_global_state(); _load_loss_state()
     initialize_model()
     weights_ok = load_model_weights()
-    engram_ok = load_engram_weights()
+    engram_ok = True if ENG_PARAMS == 0 else load_engram_weights()
     if global_step > 0 and not (weights_ok and engram_ok):
         raise RuntimeError(f"Saved state is at step {global_step} but its checkpoint could not be loaded; "
                            "refusing to continue on random weights. Restore model_latest.bin / "
