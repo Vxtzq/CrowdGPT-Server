@@ -38,6 +38,13 @@ Canary Server Mode lets a single `crowdgpt-server` container run one live **cano
 
 ## Operator Workflow
 
+Canary Server Mode **starts disabled by default** (when `CROWDGPT_CANARY_ENABLED` is unset), so deploying the server introduces zero canary traffic until an operator explicitly turns it on. Stage tracks first, then enable Canary mode live (persisted across restarts) or set `CROWDGPT_CANARY_ENABLED=1` in `.env` (`CROWDGPT_CANARY_ENABLED=0` acts as a hard env kill-switch that blocks enabling via the API):
+
+```bash
+curl -fsS -X POST "https://node.example/api/admin/canary/enabled?enabled=true" \
+  -H "X-Admin-Secret: $CROWDGPT_ADMIN_SECRET"
+```
+
 ### 1. Create a `v1.8` Candidate Track (10% Solo Traffic)
 
 ```bash

@@ -15966,11 +15966,13 @@ class _CanaryHost:
         return _promote_canary_to_canonical(track, track_dir, override, push_hf=push_hf)
 
 
-_CANARY_ENV_DISABLED = os.getenv("CROWDGPT_CANARY_ENABLED", "1").strip().lower() in ("0", "false", "no", "off")
+_CANARY_ENV_RAW = os.getenv("CROWDGPT_CANARY_ENABLED", "").strip().lower()
+_CANARY_ENV_ENABLED = _CANARY_ENV_RAW in ("1", "true", "yes", "on")
+_CANARY_ENV_DISABLED = _CANARY_ENV_RAW in ("0", "false", "no", "off")
 CANARY_RT = CANARY_RUNTIME.CanaryRuntime(
     CANARY_ROOT,
     _CanaryHost(),
-    enabled=not _CANARY_ENV_DISABLED,
+    enabled=_CANARY_ENV_ENABLED,
     env_hard_disable=_CANARY_ENV_DISABLED,
 )
 
@@ -16011,7 +16013,10 @@ def admin_get_canary(request: Request = None, secret: str = ""):
 def admin_set_canary_enabled(request: Request = None, secret: str = "", enabled: bool = True):
     if not _admin_ok(_admin_secret(request, secret)):
         raise HTTPException(403, "Invalid secret")
-    val = CANARY_RT.registry.set_enabled(bool(enabled))
+    try:
+        val = CANARY_RT.registry.set_enabled(bool(enabled))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     PUB.event("admin", action="canary_enabled", enabled=val)
     return {"status": "ok", "enabled": val}
 

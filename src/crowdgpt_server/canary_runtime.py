@@ -963,7 +963,7 @@ def _write_sparse_file_to_out(
 class CanaryRuntime:
     """Single-process runtime coordinating all disk-backed canary tracks."""
 
-    def __init__(self, root_dir: Path, host: Any, *, enabled: bool = True,
+    def __init__(self, root_dir: Path, host: Any, *, enabled: bool = False,
                  env_hard_disable: bool = False):
         self.root_dir = Path(root_dir)
         self.tracks_dir = self.root_dir / "tracks"
@@ -993,7 +993,19 @@ class CanaryRuntime:
         self._load_all_tracks_runtime()
 
     def track_dir(self, track_id: str) -> Path:
-        return self.tracks_dir / CANARY_POLICY.validate_track_id(track_id)
+        safe = CANARY_POLICY.validate_track_id(track_id)
+        root_norm = os.path.normpath(os.path.abspath(str(self.tracks_dir)))
+        root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+        full = os.path.normpath(os.path.join(root_norm, safe))
+        if not full.startswith(root_prefix):
+            raise ValueError(f"Invalid track path for {track_id!r}")
+        resolved_root = self.tracks_dir.resolve()
+        resolved_full = Path(full).resolve()
+        try:
+            resolved_full.relative_to(resolved_root)
+        except ValueError:
+            raise ValueError(f"Invalid track path for {track_id!r}")
+        return Path(full)
 
     def checkpoint_dir(self, track_id: str) -> Path:
         return self.track_dir(track_id) / "checkpoints"
@@ -1408,7 +1420,12 @@ class CanaryRuntime:
                 self._track_refs.pop(tid, None)
                 self._track_datasets.pop(tid, None)
                 self._queued_deltas.pop(tid, None)
-            shutil.rmtree(self.track_dir(tid), ignore_errors=True)
+            tdir_str = os.path.normpath(str(self.track_dir(track.track_id)))
+            root_norm = os.path.normpath(os.path.abspath(str(self.tracks_dir)))
+            root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+            if not tdir_str.startswith(root_prefix):
+                raise ValueError(f"Invalid track path for {track.track_id!r}")
+            shutil.rmtree(tdir_str, ignore_errors=True)
             purged = True
         return {"status": "retired", "trackId": tid, "purgedFiles": purged}
 
@@ -1509,6 +1526,8 @@ class CanaryRuntime:
     def route_round_status(self, request: Request, client_key: str) -> Optional[dict]:
         """Return a canary track's ``/fl/round_status`` response if ``client_key`` is routed to canary."""
         if not self.registry.has_tracks():
+            return None
+        if not self.registry.enabled and not self.registry.has_leased_client_fast(client_key):
             return None
         ctx = self._client_context(request, client_key)
         canonical_locked = self.host.is_canonical_locked(client_key)
@@ -3329,9 +3348,11 @@ class CanaryRuntime:
         with self.registry._lock:
             leases = [l.to_dict() for l in self.registry.leases.values()]
             pins = dict(self.registry.pins)
+            env_hard_disabled = bool(self.registry._env_hard_disable)
         override = CANARY_POLICY.load_canonical_override(self.root_dir)
         return {
             **pub,
+            "envHardDisabled": env_hard_disabled,
             "leases": leases,
             "pins": pins,
             "canonicalOverride": override.to_dict() if override else None,

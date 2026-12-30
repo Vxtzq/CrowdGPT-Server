@@ -32,7 +32,7 @@ services:
       CROWDGPT_WSD_WARMUP_TOKENS: "${CROWDGPT_WSD_WARMUP_TOKENS:-0}"
       CROWDGPT_WSD_MIN_RATIO: "${CROWDGPT_WSD_MIN_RATIO:-0.1}"
       CROWDGPT_WSD_PRIOR_TOKENS: "${CROWDGPT_WSD_PRIOR_TOKENS:-}"
-      CROWDGPT_CANARY_ENABLED: "${CROWDGPT_CANARY_ENABLED:-1}"
+      CROWDGPT_CANARY_ENABLED: "${CROWDGPT_CANARY_ENABLED:-}"
     volumes:
       # Holds the orchestrator SQLite database, local object store, and (for non-v1.6
       # runs such as CROWDGPT_MODEL_VERSION=v1.7) the isolated runs/<version>/ state
