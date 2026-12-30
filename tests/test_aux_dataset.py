@@ -32,7 +32,7 @@ def _load(names, ns):
 
 
 def _make_ns(*, aux_repo="", aux_prob=0.0, primary_chunks=None, aux_chunks=None,
-             aux_initialized=True, shuffle=False, cache_file=None):
+             aux_initialized=True, shuffle=False, cache_file=None, power_solo=False):
     log = logging.getLogger("test_aux_dataset")
     log.addHandler(logging.NullHandler())
     if primary_chunks is None:
@@ -72,6 +72,7 @@ def _make_ns(*, aux_repo="", aux_prob=0.0, primary_chunks=None, aux_chunks=None,
         "AUX_DATASET_CONFIG": {
             "repoId": aux_repo,
             "poolProb": aux_prob,
+            "powerSolo": power_solo,
         },
         "FL_CONFIG": {"SHUFFLE_CHUNKS": shuffle},
         "CROSS_CHECK": {
@@ -166,6 +167,7 @@ def _make_ns(*, aux_repo="", aux_prob=0.0, primary_chunks=None, aux_chunks=None,
     }
     _load((
         "_parse_aux_pool_prob",
+        "_resolve_aux_dataset_repo",
         "save_dataset_state",
         "load_dataset_state",
         "_reconcile_chunk_indices",
@@ -199,6 +201,48 @@ class TestAuxDatasetPoolMixing(unittest.TestCase):
         self.assertAlmostEqual(parse("0.10"), 0.10)
         self.assertEqual(parse("1.0"), 1.0)
         self.assertEqual(parse("2.5"), 1.0)
+
+    def test_power_solo_mathmix_flag_defaults_repo_and_validates(self):
+        ns = _make_ns()
+        resolve = ns["_resolve_aux_dataset_repo"]
+        self.assertEqual(resolve("", True), "CrowdGPT/CrowdGPT-v2-MathMix-10B")
+        self.assertEqual(resolve("", False), "")
+        self.assertEqual(resolve("CrowdGPT/Custom-Mix", True), "CrowdGPT/Custom-Mix")
+        self.assertEqual(resolve("CrowdGPT/Custom-Mix", False), "CrowdGPT/Custom-Mix")
+
+    def test_power_solo_flag_forces_aux_without_touching_primary(self):
+        aux_repo = "CrowdGPT/CrowdGPT-v2-MathMix-10B"
+        ns = _make_ns(aux_repo=aux_repo, aux_prob=0.0, power_solo=True)
+        status = ns["_aux_dataset_status"]()["auxDataset"]
+        self.assertTrue(status["enabled"])
+        self.assertTrue(status["powerSolo"])
+
+        # A power solo pool is forced onto the auxiliary dataset.
+        solo = {"pool_id": "p_solo", "clients": ["c1"], "status": "forming",
+                "power": True, "deltas": {}}
+        ns["_activate_pool"](solo)
+        self.assertEqual(solo["dataset_repo_id"], aux_repo)
+        self.assertEqual(solo["dataset_total_chunks"], 3)
+        self.assertEqual(solo["chunk_idx"], 10)
+        self.assertEqual(ns["data_position"]["permutationPos"], 0)
+        self.assertEqual(ns["aux_data_position"]["permutationPos"], 1)
+
+        # A normal duo pool still uses the primary dataset and does not touch aux progress.
+        duo = {"pool_id": "p_main", "clients": ["c1", "c2"], "status": "forming", "deltas": {}}
+        ns["_activate_pool"](duo)
+        self.assertEqual(duo["dataset_repo_id"], "CrowdGPT/CrowdGPT-v2-600B")
+        self.assertEqual(duo["chunk_idx"], 0)
+        self.assertEqual(ns["data_position"]["permutationPos"], 1)
+        self.assertEqual(ns["aux_data_position"]["permutationPos"], 1)
+
+    def test_power_solo_flag_falls_back_to_primary_when_aux_unavailable(self):
+        ns = _make_ns(aux_repo="CrowdGPT/CrowdGPT-v2-MathMix-10B", aux_prob=0.0,
+                      aux_initialized=False, power_solo=True)
+        solo = {"pool_id": "p_solo", "clients": ["c1"], "status": "forming",
+                "power": True, "deltas": {}}
+        ns["_activate_pool"](solo)
+        self.assertEqual(solo["dataset_repo_id"], "CrowdGPT/CrowdGPT-v2-600B")
+        self.assertEqual(ns["data_position"]["permutationPos"], 1)
 
     def test_disabled_by_default_zero_behavior_change(self):
         ns = _make_ns(aux_repo="", aux_prob=0.0)

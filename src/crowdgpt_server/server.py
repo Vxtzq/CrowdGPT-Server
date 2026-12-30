@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.44"
+SERVER_VERSION = "3.45"
 
 import numpy as np
 import torch
@@ -354,7 +354,16 @@ def _parse_aux_pool_prob(raw: str) -> float:
 # Optional auxiliary binary dataset pool mixing (disabled by default when unset or prob=0).
 # Every peer in a pool assigned an auxiliary chunk receives the same repoId/chunkIdx/epoch
 # via datasetConfig so cross-check cohorts stay 100% deterministic with zero client changes.
-AUX_DATASET_REPO_ID = (os.getenv("CROWDGPT_AUX_DATASET_REPO_ID") or "").strip()
+# A power user can opt in with CROWDGPT_POWER_SOLO_MATHMIX=1 to force their solo pool onto
+# this auxiliary dataset (defaulting to MathMix when no auxiliary repo is configured).
+def _resolve_aux_dataset_repo(raw: str, power_solo: bool) -> str:
+    repo = (raw or "").strip()
+    if not repo and power_solo:
+        return "CrowdGPT/CrowdGPT-v2-MathMix-10B"
+    return repo
+
+POWER_SOLO_MATHMIX = os.getenv("CROWDGPT_POWER_SOLO_MATHMIX", "0") == "1"
+AUX_DATASET_REPO_ID = _resolve_aux_dataset_repo(os.getenv("CROWDGPT_AUX_DATASET_REPO_ID") or "", POWER_SOLO_MATHMIX)
 AUX_POOL_PROB = _parse_aux_pool_prob(os.getenv("CROWDGPT_AUX_POOL_PROB", "0"))
 HF_UPLOAD_INTERVAL_HOURS = 2
 HF_ENABLED = HF_AVAILABLE and bool(HF_TOKEN)
@@ -663,6 +672,7 @@ DATASET_REFRESH_INTERVAL_S = int(os.getenv("CROWDGPT_DATASET_REFRESH_S", "1800")
 AUX_DATASET_CONFIG = {
     "repoId": AUX_DATASET_REPO_ID,
     "poolProb": AUX_POOL_PROB,
+    "powerSolo": POWER_SOLO_MATHMIX,
 }
 
 
@@ -4390,7 +4400,7 @@ def _advance_aux_chunk_pointer():
     aux_dataset_stats["totalShardsProcessed"] += 1
     aux_dataset_stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
 
-def _select_pool_dataset_assignment() -> Tuple[str, int, int, int, bool]:
+def _select_pool_dataset_assignment(pool: Optional[dict] = None) -> Tuple[str, int, int, int, bool]:
     """Choose primary vs. auxiliary dataset chunk for a newly activated pool.
 
     Caller must hold ``shard_lock``. Advances ONLY the chosen dataset's pointer
@@ -4401,14 +4411,21 @@ def _select_pool_dataset_assignment() -> Tuple[str, int, int, int, bool]:
     aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
     aux_repo = (aux_cfg.get("repoId") or "").strip()
     aux_prob = float(aux_cfg.get("poolProb") or 0.0)
+    force_power = bool(
+        aux_cfg.get("powerSolo")
+        and pool
+        and pool.get("power")
+        and len(pool.get("clients") or []) == 1
+    )
     aux_info = globals().get("aux_dataset_info") or {}
     aux_ready = bool(
         aux_repo
-        and aux_prob > 0.0
         and aux_info.get("initialized")
         and aux_info.get("validChunkIndices")
     )
-    if aux_ready and random.random() < aux_prob:
+    if force_power and not aux_ready:
+        log.warning("⚠️ Power solo mathmix requested but auxiliary dataset is not ready; using primary dataset")
+    if aux_ready and (force_power or (aux_prob > 0.0 and random.random() < aux_prob)):
         _ensure_aux_permutation()
         chunk_idx = aux_data_position["currentChunkIdx"]
         epoch = aux_data_position["epoch"]
@@ -4434,9 +4451,10 @@ def _aux_dataset_status() -> dict:
     pos = globals().get("aux_data_position") or {}
     stats = globals().get("aux_dataset_stats") or {}
     return {"auxDataset": {
-        "enabled": bool(repo_id and pool_prob > 0.0),
+        "enabled": bool(repo_id and (pool_prob > 0.0 or aux_cfg.get("powerSolo"))),
         "repoId": repo_id,
         "poolProb": pool_prob,
+        "powerSolo": bool(aux_cfg.get("powerSolo")),
         "initialized": bool(info.get("initialized")),
         "totalChunks": int(info.get("totalChunks", 0) or 0),
         "currentChunk": int(pos.get("currentChunkIdx", 0) or 0),
@@ -5092,7 +5110,7 @@ def _activate_pool(pool: dict):
             return False
         _sel_fn = globals().get("_select_pool_dataset_assignment")
         if callable(_sel_fn):
-            dataset_repo_id, chunk_idx, dataset_total_chunks, dataset_epoch, _is_aux_ds = _sel_fn()
+            dataset_repo_id, chunk_idx, dataset_total_chunks, dataset_epoch, _is_aux_ds = _sel_fn(pool)
         else:
             _ensure_permutation()
             chunk_idx = data_position["currentChunkIdx"]
@@ -5798,6 +5816,9 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
             if rescued is not None:
                 return rescued
 
+        _force_power_solo = bool(
+            power and (globals().get("AUX_DATASET_CONFIG") or {}).get("powerSolo")
+        )
         # Scan candidates, EXCLUDING our own solo pool
         candidates = []
         now_mm = time.time()
@@ -5844,6 +5865,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
         my_can_fp32, my_8bit = _client_opt_caps(client_key)
         for pool in pools.values():
             if pool is existing_solo: continue
+            if _force_power_solo: continue
             if pool["status"] != "forming": continue
             n_pool = len(pool["clients"])
             if not POOL_POLICY.admits(n_pool, client_waited,
