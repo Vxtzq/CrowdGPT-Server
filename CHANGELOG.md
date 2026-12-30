@@ -4,10 +4,15 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.47 - 2026-12-30
+
+### Fixed
+- Power-solo MathMix now ends after **10B tokens actually trained on the auxiliary dataset**, not after the first 50-chunk epoch: a task advances one chunk but only processes a few million tokens, so one epoch was only a few hundred million tokens. Accepted submissions on the MathMix dataset now accumulate `auxDataset.tokensProcessed` (persisted in dataset state), and forcing ends once it reaches `powerSoloTokenBudget` (10B); chunk epochs keep cycling until then. `auxDataset` telemetry exposes `tokensProcessed` and `powerSoloTokenBudget`.
+
 ## 3.46 - 2026-12-30
 
 ### Changed
-- Power-solo MathMix forcing now ends after one full auxiliary epoch (the 50 chunks / 10B tokens of `CrowdGPT/CrowdGPT-v2-MathMix-10B`): the power user returns to normal matchmaking and the primary 600B dataset instead of repeating MathMix in later epochs. `auxDataset` telemetry exposes `powerSoloActive`, `powerSoloExhausted` and `powerSoloMaxEpochs`.
+- Power-solo MathMix forcing was set to end after one full auxiliary epoch (the 50 chunks of `CrowdGPT/CrowdGPT-v2-MathMix-10B`): the power user returns to normal matchmaking and the primary 600B dataset instead of repeating MathMix in later epochs. `auxDataset` telemetry exposes `powerSoloActive`, `powerSoloExhausted` and `powerSoloMaxEpochs`. (Superseded by 3.47's token-budget criterion.)
 
 ## 3.45 - 2026-12-30
 

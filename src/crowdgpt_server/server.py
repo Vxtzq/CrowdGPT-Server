@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.46"
+SERVER_VERSION = "3.47"
 
 import numpy as np
 import torch
@@ -363,6 +363,7 @@ def _resolve_aux_dataset_repo(raw: str, power_solo: bool) -> str:
     return repo
 
 POWER_SOLO_MATHMIX = os.getenv("CROWDGPT_POWER_SOLO_MATHMIX", "0") == "1"
+POWER_SOLO_MATHMIX_TOKENS = 10_000_000_000
 AUX_DATASET_REPO_ID = _resolve_aux_dataset_repo(os.getenv("CROWDGPT_AUX_DATASET_REPO_ID") or "", POWER_SOLO_MATHMIX)
 AUX_POOL_PROB = _parse_aux_pool_prob(os.getenv("CROWDGPT_AUX_POOL_PROB", "0"))
 HF_UPLOAD_INTERVAL_HOURS = 2
@@ -673,6 +674,7 @@ AUX_DATASET_CONFIG = {
     "repoId": AUX_DATASET_REPO_ID,
     "poolProb": AUX_POOL_PROB,
     "powerSolo": POWER_SOLO_MATHMIX,
+    "powerSoloTokens": POWER_SOLO_MATHMIX_TOKENS,
 }
 
 
@@ -1847,7 +1849,7 @@ aux_dataset_info = {
 }
 aux_data_position = {"currentChunkIdx": 0, "epoch": 0,
     "permutation": [], "permutationPos": 0, "consumed_through_pos": -1}
-aux_dataset_stats = {"totalShardsProcessed": 0, "epochsCompleted": 0, "lastUpdate": None}
+aux_dataset_stats = {"totalShardsProcessed": 0, "epochsCompleted": 0, "tokensProcessed": 0, "lastUpdate": None}
 
 round_state = {"current_round": 1, "round_start_time": time.time(), "round_duration_hours": 4.0,
     "participating_clients": {}, "aggregations_this_round": 0,
@@ -4400,13 +4402,40 @@ def _advance_aux_chunk_pointer():
     aux_dataset_stats["totalShardsProcessed"] += 1
     aux_dataset_stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
 
+def _power_solo_mathmix_token_budget() -> int:
+    aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
+    try:
+        return max(1, int(aux_cfg.get("powerSoloTokens")
+                          or globals().get("POWER_SOLO_MATHMIX_TOKENS", 10_000_000_000)))
+    except (TypeError, ValueError):
+        return 10_000_000_000
+
+
 def _power_solo_mathmix_exhausted() -> bool:
-    """Power-solo MathMix ends after its first full pass (50 chunks / 10B tokens)."""
+    """Power-solo MathMix ends after 10B tokens actually trained on the aux dataset."""
     aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
     if not aux_cfg.get("powerSolo"):
         return False
     stats = globals().get("aux_dataset_stats") or {}
-    return int(stats.get("epochsCompleted", 0) or 0) >= 1
+    return int(stats.get("tokensProcessed", 0) or 0) >= _power_solo_mathmix_token_budget()
+
+
+def _record_aux_dataset_tokens(pool: Optional[dict], tokens: int) -> int:
+    aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
+    aux_repo = (aux_cfg.get("repoId") or "").strip()
+    if not aux_repo or str((pool or {}).get("dataset_repo_id") or "").strip() != aux_repo:
+        return 0
+    try:
+        n = max(0, int(tokens or 0))
+    except (TypeError, ValueError):
+        return 0
+    if n <= 0:
+        return 0
+    with shard_lock:
+        aux_dataset_stats["tokensProcessed"] = int(aux_dataset_stats.get("tokensProcessed", 0) or 0) + n
+        aux_dataset_stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
+        save_dataset_state()
+    return n
 
 
 def _select_pool_dataset_assignment(pool: Optional[dict] = None) -> Tuple[str, int, int, int, bool]:
@@ -4469,7 +4498,8 @@ def _aux_dataset_status() -> dict:
         "powerSolo": power_solo,
         "powerSoloActive": bool(power_solo and not power_exhausted),
         "powerSoloExhausted": power_exhausted,
-        "powerSoloMaxEpochs": 1,
+        "powerSoloTokenBudget": _power_solo_mathmix_token_budget(),
+        "tokensProcessed": int(stats.get("tokensProcessed", 0) or 0),
         "initialized": bool(info.get("initialized")),
         "totalChunks": int(info.get("totalChunks", 0) or 0),
         "currentChunk": int(pos.get("currentChunkIdx", 0) or 0),
@@ -9757,6 +9787,9 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                           pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
                 if _maybe_complete_pool(pool): pool_for_completion = pool
                 client_last_submit[client_key] = time.time()
+            _record_aux = globals().get("_record_aux_dataset_tokens")
+            if callable(_record_aux):
+                _record_aux(pool, delta_metadata["tokensProcessed"])
             if pool_for_completion is not None: _spawn_pool_completion(pool_for_completion)
             with stats_lock:
                 global_stats["totalTokens"] += delta_metadata["tokensProcessed"]
@@ -13823,7 +13856,8 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
                                          "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
                     _aux_st = globals().get("aux_dataset_stats")
                     if isinstance(_aux_st, dict):
-                        _aux_st.update({"totalShardsProcessed": 0, "epochsCompleted": 0, "lastUpdate": None})
+                        _aux_st.update({"totalShardsProcessed": 0, "epochsCompleted": 0,
+                                        "tokensProcessed": 0, "lastUpdate": None})
                     try: save_dataset_state()
                     except Exception as e: log.warning(f"save_dataset_state: {e}")
                     cleared.append("dataset_position")

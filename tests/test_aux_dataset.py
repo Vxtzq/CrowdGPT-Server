@@ -73,7 +73,9 @@ def _make_ns(*, aux_repo="", aux_prob=0.0, primary_chunks=None, aux_chunks=None,
             "repoId": aux_repo,
             "poolProb": aux_prob,
             "powerSolo": power_solo,
+            "powerSoloTokens": 10_000_000_000,
         },
+        "POWER_SOLO_MATHMIX_TOKENS": 10_000_000_000,
         "FL_CONFIG": {"SHUFFLE_CHUNKS": shuffle},
         "CROSS_CHECK": {
             "TARGET_LOCAL_STEPS": 100,
@@ -124,6 +126,7 @@ def _make_ns(*, aux_repo="", aux_prob=0.0, primary_chunks=None, aux_chunks=None,
         "aux_dataset_stats": {
             "totalShardsProcessed": 0,
             "epochsCompleted": 0,
+            "tokensProcessed": 0,
             "lastUpdate": None,
         },
         "current_data_shard": {},
@@ -178,7 +181,9 @@ def _make_ns(*, aux_repo="", aux_prob=0.0, primary_chunks=None, aux_chunks=None,
         "_advance_chunk_pointer",
         "_ensure_aux_permutation",
         "_advance_aux_chunk_pointer",
+        "_power_solo_mathmix_token_budget",
         "_power_solo_mathmix_exhausted",
+        "_record_aux_dataset_tokens",
         "_select_pool_dataset_assignment",
         "_aux_dataset_status",
         "_persist_pool_activated",
@@ -245,44 +250,55 @@ class TestAuxDatasetPoolMixing(unittest.TestCase):
         self.assertEqual(solo["dataset_repo_id"], "CrowdGPT/CrowdGPT-v2-600B")
         self.assertEqual(ns["data_position"]["permutationPos"], 1)
 
-    def test_power_solo_mathmix_stops_after_one_epoch_and_returns_to_primary(self):
+    def test_power_solo_mathmix_runs_across_epochs_until_token_budget(self):
         aux_repo = "CrowdGPT/CrowdGPT-v2-MathMix-10B"
         ns = _make_ns(aux_repo=aux_repo, aux_prob=0.0, aux_chunks=[10, 11],
                       power_solo=True)
+        ns["AUX_DATASET_CONFIG"]["powerSoloTokens"] = 20
         self.assertFalse(ns["_power_solo_mathmix_exhausted"]())
 
         first = {"pool_id": "p_first", "clients": ["c1"], "status": "forming",
                  "power": True, "deltas": {}}
         ns["_activate_pool"](first)
-        self.assertEqual(first["dataset_repo_id"], aux_repo)
-        self.assertEqual(first["chunk_idx"], 10)
-        self.assertFalse(ns["_power_solo_mathmix_exhausted"]())
-
         second = {"pool_id": "p_second", "clients": ["c1"], "status": "forming",
                   "power": True, "deltas": {}}
         ns["_activate_pool"](second)
-        self.assertEqual(second["dataset_repo_id"], aux_repo)
         self.assertEqual(second["chunk_idx"], 11)
         self.assertEqual(ns["aux_dataset_stats"]["epochsCompleted"], 1)
-        self.assertTrue(ns["_power_solo_mathmix_exhausted"]())
+        self.assertFalse(ns["_power_solo_mathmix_exhausted"]())
 
-        # With the MathMix epoch exhausted, a power solo pool goes back to the
-        # primary 600B dataset and does not advance the MathMix pointer again.
+        # A second MathMix chunk epoch must keep going: 50 chunks are not 10B tokens.
         third = {"pool_id": "p_third", "clients": ["c1"], "status": "forming",
                  "power": True, "deltas": {}}
         ns["_activate_pool"](third)
-        self.assertEqual(third["dataset_repo_id"], "CrowdGPT/CrowdGPT-v2-600B")
-        self.assertEqual(third["chunk_idx"], 0)
-        self.assertEqual(third["dataset_epoch"], 0)
+        self.assertEqual(third["dataset_repo_id"], aux_repo)
+        self.assertEqual(third["chunk_idx"], 10)
+        self.assertEqual(third["dataset_epoch"], 1)
+
+        self.assertEqual(ns["_record_aux_dataset_tokens"](third, 12), 12)
+        self.assertFalse(ns["_power_solo_mathmix_exhausted"]())
+        self.assertEqual(ns["_record_aux_dataset_tokens"](third, 8), 8)
+        self.assertTrue(ns["_power_solo_mathmix_exhausted"]())
+
+        # Primary-dataset pools never add to the MathMix token budget.
+        primary = {"pool_id": "p_primary", "dataset_repo_id": "CrowdGPT/CrowdGPT-v2-600B"}
+        self.assertEqual(ns["_record_aux_dataset_tokens"](primary, 999), 0)
+
+        fourth = {"pool_id": "p_fourth", "clients": ["c1"], "status": "forming",
+                  "power": True, "deltas": {}}
+        ns["_activate_pool"](fourth)
+        self.assertEqual(fourth["dataset_repo_id"], "CrowdGPT/CrowdGPT-v2-600B")
+        self.assertEqual(fourth["chunk_idx"], 0)
         self.assertEqual(ns["data_position"]["permutationPos"], 1)
-        self.assertEqual(ns["aux_dataset_stats"]["totalShardsProcessed"], 2)
-        self.assertEqual(ns["aux_dataset_stats"]["epochsCompleted"], 1)
+        self.assertEqual(ns["aux_dataset_stats"]["totalShardsProcessed"], 3)
+        self.assertEqual(ns["aux_dataset_stats"]["tokensProcessed"], 20)
 
         status = ns["_aux_dataset_status"]()["auxDataset"]
         self.assertTrue(status["powerSolo"])
         self.assertFalse(status["powerSoloActive"])
         self.assertTrue(status["powerSoloExhausted"])
-        self.assertEqual(status["powerSoloMaxEpochs"], 1)
+        self.assertEqual(status["powerSoloTokenBudget"], 20)
+        self.assertEqual(status["tokensProcessed"], 20)
         self.assertFalse(status["enabled"])
 
     def test_disabled_by_default_zero_behavior_change(self):
@@ -383,6 +399,7 @@ class TestAuxDatasetPoolMixing(unittest.TestCase):
             ns1 = _make_ns(aux_repo=repo_a, aux_prob=1.0, aux_chunks=[5, 6, 7], cache_file=cache_file)
             p = {"pool_id": "p_rt", "clients": ["c1", "c2"], "status": "forming", "deltas": {}}
             ns1["_activate_pool"](p)
+            self.assertEqual(ns1["_record_aux_dataset_tokens"](p, 1234), 1234)
             ns1["save_dataset_state"]()
 
             # Same aux repo restores aux position cleanly
@@ -392,6 +409,7 @@ class TestAuxDatasetPoolMixing(unittest.TestCase):
             self.assertEqual(ns2["aux_dataset_info"]["validChunkIndices"], [5, 6, 7])
             self.assertEqual(ns2["aux_data_position"]["permutationPos"], 1)
             self.assertEqual(ns2["aux_data_position"]["currentChunkIdx"], 6)
+            self.assertEqual(ns2["aux_dataset_stats"]["tokensProcessed"], 1234)
 
             # Different aux repo ignores stale aux state from repo_a
             repo_b = "CrowdGPT/CrowdGPT-v2-OtherMix-5B"
