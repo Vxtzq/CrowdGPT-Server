@@ -243,7 +243,7 @@ try:
     os.environ["CROWDGPT_ADMIN_SECRET"] = "test-admin-secret"
     os.environ["CROWDGPT_MODEL_VERSION"] = "v1.7"
     os.environ["CROWDGPT_FALLBACK_CHUNKS"] = "8"
-    os.environ["CROWDGPT_CANARY_ENABLED"] = "1"
+    os.environ.pop("CROWDGPT_CANARY_ENABLED", None)
     os.environ["CROWDGPT_ADAPTIVE_MIN_STREAK"] = "5"
     os.environ["CROWDGPT_ADAPTIVE_MIN_RATE"] = "0.25"
     os.environ["CROWDGPT_DATASET_REFRESH_S"] = "0"
@@ -307,6 +307,11 @@ try:
 
     client = TestClient(srv.app)
     admin_hdr = {"X-Admin-Secret": "test-admin-secret"}
+
+    # 0. Canary mode MUST start disabled by default when CROWDGPT_CANARY_ENABLED is unset!
+    assert srv.CANARY_RT.registry.enabled is False, "Canary mode must start disabled by default"
+    st_boot = client.get("/api/canary/status")
+    assert st_boot.status_code == 200 and st_boot.json()["enabled"] is False, st_boot.text
 
     # 1. Admin auth required on canary creation, and SSRF evalUrl is rejected.
     r_unauth = client.post("/api/admin/canary/tracks", json={"trackId": "v1.8-cand1"})
@@ -375,6 +380,15 @@ try:
     for uid in ("u_vet1", "u_vet2", "u_bad"):
         rp = client.post(f"/api/admin/canary/pin?target=user:{uid}&track_id=v1.8-cand1", headers=admin_hdr)
         assert rp.status_code == 200, rp.text
+
+    # While Canary mode is disabled, even pinned v1.8 accounts stay on canonical!
+    rs_off = client.get("/fl/round_status", headers=_hdr("u_vet1", "v1.6,v1.7,v1.8"))
+    assert rs_off.status_code == 200 and not rs_off.json().get("canary"), rs_off.json()
+
+    # Enable Canary mode explicitly via admin API.
+    r_en = client.post("/api/admin/canary/enabled?enabled=true", headers=admin_hdr)
+    assert r_en.status_code == 200 and r_en.json()["enabled"] is True, r_en.text
+    assert srv.CANARY_RT.registry.enabled is True
 
     # Calling /fl/task BEFORE /fl/round_status must NOT flip a client onto canary mid-round (allow_new_lease=False)!
     tk_no_rs = client.get("/fl/task?format=bf16&skip_weights=true", headers=_hdr("u_vet1", "v1.6,v1.7,v1.8"))
@@ -763,6 +777,7 @@ try:
     assert srv.ONLINE_STEP_TOKENS == 50_000_000
     assert srv.UNIFIED_POOL is True
     assert srv.ENG_PARAMS == 0
+    assert srv.CANARY_RT.registry.enabled is False
     assert srv.WSD is not None and srv.WSD.enabled is True
 
     # Write model_latest.bin (NO engram_latest.bin because ENG_PARAMS==0!) and verify WSD + engram load succeed!

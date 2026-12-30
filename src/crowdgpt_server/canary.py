@@ -685,13 +685,14 @@ def _validate_int(raw: Any, name: str, *, lo: int, hi: int) -> int:
 class CanaryRegistry:
     """Thread-safe durable registry of canary tracks, sticky client leases, and pins."""
 
-    def __init__(self, root_dir: Path, *, enabled: bool = True,
+    def __init__(self, root_dir: Path, *, enabled: bool = False,
                  canonical_hold_s: float = DEFAULT_CANONICAL_HOLD_S,
                  env_hard_disable: bool = False):
         self.root_dir = Path(root_dir)
         self.registry_file = self.root_dir / "registry.json"
         self._env_hard_disable = bool(env_hard_disable)
         self.enabled = False if env_hard_disable else bool(enabled)
+        self._enabled_explicit: Optional[bool] = None
         self.canonical_hold_s = max(60.0, float(canonical_hold_s))
         self._lock = threading.RLock()
         self.next_ordinal: int = 1
@@ -721,8 +722,10 @@ class CanaryRegistry:
             return
         if not isinstance(data, dict):
             return
-        if not self._env_hard_disable and isinstance(data.get("enabled"), bool):
-            self.enabled = bool(data["enabled"])
+        if isinstance(data.get("enabled"), bool):
+            self._enabled_explicit = bool(data["enabled"])
+            if not self._env_hard_disable:
+                self.enabled = self._enabled_explicit
         self.next_ordinal = max(1, int(data.get("next_ordinal", 1) or 1))
         for _tid, tdata in (data.get("tracks") or {}).items():
             if isinstance(tdata, dict):
@@ -759,7 +762,7 @@ class CanaryRegistry:
             self._refresh_lease_snapshot()
             payload = {
                 "version": 2,
-                "enabled": bool(self.enabled),
+                "enabled": self._enabled_explicit,
                 "next_ordinal": self.next_ordinal,
                 "tracks": {tid: t.to_dict() for tid, t in self.tracks.items()},
                 "leases": {ck: l.to_dict() for ck, l in self.leases.items()},
@@ -786,7 +789,11 @@ class CanaryRegistry:
 
     def set_enabled(self, enabled: bool) -> bool:
         with self._lock:
-            self.enabled = bool(enabled)
+            val = bool(enabled)
+            if val and self._env_hard_disable:
+                raise ValueError("Canary mode is hard-disabled by CROWDGPT_CANARY_ENABLED=0")
+            self.enabled = val
+            self._enabled_explicit = val
             self.save()
             return self.enabled
 
@@ -1204,11 +1211,12 @@ class CanaryRegistry:
                 pin_tid = self._pinned_track_for(client_key, user_id)
                 is_pinned_here = bool(track is not None and pin_tid == track.track_id and track.status in ("active", "paused"))
                 still_allowed = (
-                    track is not None
+                    self.enabled
+                    and track is not None
                     and not canonical_locked
                     and (
                         is_pinned_here
-                        or (self.enabled and solo_eligible and track.status == "active" and track.traffic_share > 0.0)
+                        or (solo_eligible and track.status == "active" and track.traffic_share > 0.0)
                     )
                     and lease.tasks_remaining > 0
                     and lease.expires_at > ts
@@ -1228,6 +1236,9 @@ class CanaryRegistry:
 
             if canonical_locked:
                 return None, "canonical_locked"
+
+            if not self.enabled:
+                return None, "canary_disabled"
 
             # Admin pin takes priority over traffic share (still gated by client version/model support).
             pin_tid = self._pinned_track_for(client_key, user_id)
@@ -1257,7 +1268,7 @@ class CanaryRegistry:
                     # never flip a client mid-round to a disjoint canary round number.
                     return None, "wait_next_round_for_pin"
 
-            if not self.enabled or not allow_new_lease:
+            if not allow_new_lease:
                 return None, "canary_disabled"
             if not solo_eligible:
                 return None, "not_solo_eligible"

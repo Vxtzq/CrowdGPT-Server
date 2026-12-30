@@ -454,14 +454,52 @@ class CanaryRegistryAndStickyLeaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             reg.update_track("v1.8-second", {"status": "active"})
 
+        # CanaryRegistry starts disabled by default until explicitly enabled.
+        with tempfile.TemporaryDirectory() as d_def:
+            reg_def = CANARY.CanaryRegistry(Path(d_def))
+            self.assertFalse(reg_def.enabled)
+            reg_def.create_track(
+                track_id="v1.8-staged",
+                model_version="v1.8",
+                model_config=_base_model_cfg("v1.8"),
+                model_size=100_000,
+                engram_buckets=128,
+                engram_dim=32,
+                status="active",
+                traffic_share=0.25,
+            )
+            reg_def.set_pin("user:pinned", "v1.8-staged")
+            # Disabled blocks BOTH random traffic and admin pins!
+            c_rand, r_rand = reg_def.resolve_track_for_client(
+                "user:u0:dev:d1", user_id="u0", solo_eligible=True, canonical_locked=False,
+                supported_versions={"v1.8"}, fleet_size=40, rand=lambda: 0.0,
+            )
+            self.assertIsNone(c_rand)
+            self.assertEqual(r_rand, "canary_disabled")
+            c_pin, r_pin = reg_def.resolve_track_for_client(
+                "user:pinned:dev:d1", user_id="pinned", solo_eligible=True, canonical_locked=False,
+                supported_versions={"v1.8"}, fleet_size=40, rand=lambda: 0.0,
+            )
+            self.assertIsNone(c_pin)
+            self.assertEqual(r_pin, "canary_disabled")
+            # Creating tracks while disabled did NOT lock enabled=False; env enabled=True activates cleanly.
+            reg_env_on = CANARY.CanaryRegistry(Path(d_def), enabled=True)
+            self.assertTrue(reg_env_on.enabled)
+            # Explicit set_enabled(True) persists across default (enabled=False) restarts.
+            reg_def.set_enabled(True)
+            reg_reloaded_def = CANARY.CanaryRegistry(Path(d_def))
+            self.assertTrue(reg_reloaded_def.enabled)
+
         # Persisted enabled=False kill-switch survives reload!
         reg.set_enabled(False)
         reg_reloaded = CANARY.CanaryRegistry(self.root, enabled=True)
         self.assertFalse(reg_reloaded.enabled)
-        # env_hard_disable overrides persisted enabled=True.
+        # env_hard_disable overrides persisted enabled=True and blocks re-enabling via API.
         reg_reloaded.set_enabled(True)
         reg_hard_off = CANARY.CanaryRegistry(self.root, enabled=False, env_hard_disable=True)
         self.assertFalse(reg_hard_off.enabled)
+        with self.assertRaises(ValueError):
+            reg_hard_off.set_enabled(True)
 
         # revoke_user clears all devices & pins for that account.
         reg_reloaded.set_pin("user:badu", "v1.8-init")
