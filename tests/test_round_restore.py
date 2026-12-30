@@ -58,6 +58,7 @@ class Server:
             "PUB": type("Pub", (), {"event": lambda *a, **k: None})(),
             "FL_CONFIG": {"IP_TIMEOUT_S": 900}, "STALE_DAMP_HALF_STEPS": 32.0,
             "_spawn_pool_completion": self.completed.append,
+            "_note_pool_end": lambda *a, **k: None,
         }
         found = {n.name for n in TREE.body if isinstance(n, ast.FunctionDef)}
         assert not set(FUNCS) - found, f"server.py does not define {set(FUNCS) - found}"
@@ -68,7 +69,8 @@ class Server:
         try: return self.__dict__["ns"][name]
         except KeyError: raise AttributeError(name) from None
 
-    def train(self, pid: str, *clients: str, base_step: Optional[int] = None) -> dict:
+    def train(self, pid: str, *clients: str, base_step: Optional[int] = None,
+              complete_s: Optional[float] = None) -> dict:
         """A pool that was paired and activated, as _matchmake and _activate_pool leave it."""
         now = time.time()
         pool = {"pool_id": pid, "clients": list(clients), "hardware_sig": ("CUDA", 2, "bf16", "adamw8bit"),
@@ -79,6 +81,7 @@ class Server:
                     target_autocast="bf16", target_optimizer="adamw8bit", target_lr=1e-4,
                     target_warmup_steps=0, activated_at=now)
         if base_step is not None: pool["base_step"] = base_step
+        if complete_s is not None: pool["complete_s"] = complete_s
         self._persist_pool_activated(pool)
         self.pools[pid] = pool
         for c in clients: self.client_pool_map[c] = pid
@@ -277,6 +280,24 @@ def test_two_results_saved_before_restart_complete_on_first_cleanup(tmp_path):
     new = restart(old, step=101)
     new._pool_cleanup_tick()
     assert [pool["pool_id"] for pool in new.completed] == ["p1"]
+
+
+@pytest.mark.parametrize("member_left", [False, True])
+def test_slow_pool_keeps_its_longer_deadline_after_a_restart(tmp_path, member_left):
+    """_activate_pool gives a very slow pool more than POOL_COMPLETE_S; a restart must not take it back."""
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    pool = old.train("p1", A, B, base_step=100, complete_s=7600.0)
+    if member_left:                 # saves the recovery record again
+        pool["clients"].remove(B)
+        old._after_member_left(pool, "released", time.time())
+
+    new = restart(old, step=101)
+    new.pools["p1"].pop("rescue", None)     # a seat has its own deadline
+    new.pools["p1"]["activated_at"] = time.time() - 5000      # past POOL_COMPLETE_S (4500), inside 7600
+    new._pool_cleanup_tick()
+
+    assert "p1" in new.pools and new.client_pool_map[A] == "p1"
 
 
 def test_missing_original_checkpoint_blocks_restored_claim(tmp_path):
