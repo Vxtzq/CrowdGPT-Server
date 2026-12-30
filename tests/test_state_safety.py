@@ -325,11 +325,20 @@ class _Weights:
 
 
 class StepCheckpointTest(unittest.TestCase):
+    def test_step_file_stays_inside_the_checkpoint_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = _load(("_step_file",), {"os": os, "Path": Path, "CHECKPOINT_DIR": Path(tmp)})
+            self.assertEqual(ns["_step_file"]("model", 7), Path(os.path.abspath(tmp)) / "model_step_7.bin")
+            with self.assertRaises(ValueError):
+                ns["_step_file"]("../model", 7)
+            with self.assertRaises(ValueError):
+                ns["_step_file"]("model", "../7")
+
     def test_step_files_are_renamed_into_place_and_linked(self):
         with tempfile.TemporaryDirectory() as tmp:
             ckpt = Path(tmp)
             fallback = []
-            ns = _load(("_link_latest", "handle_checkpoints"), {
+            ns = _load(("_step_file", "_link_latest", "handle_checkpoints"), {
                 "os": os, "json": json, "Path": Path, "gc": gc, "datetime": datetime, "timezone": timezone,
                 "_trim_heap": lambda: 0.0, "log": logging.getLogger("test"),
                 "CHECKPOINT_DIR": ckpt, "global_step": 7, "MODEL_SIZE": 4, "ENG_PARAMS": 3,

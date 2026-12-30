@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.47"
+SERVER_VERSION = "3.48"
 
 import numpy as np
 import torch
@@ -8537,6 +8537,14 @@ def compute_max_allowed_norm(local_steps, rank=None):
     rank_factor = np.sqrt(rank / LORA_CONFIG["FULL_RANK"]) if rank and rank < LORA_CONFIG["FULL_RANK"] else 1.0
     return base * rank_factor
 
+def _step_file(prefix: str, step) -> Path:
+    """The weights file of one step, always inside CHECKPOINT_DIR."""
+    root = os.path.normpath(os.path.abspath(str(CHECKPOINT_DIR)))
+    full = os.path.normpath(os.path.join(root, f"{prefix}_step_{int(step)}.bin"))
+    if not full.startswith(root + os.sep):
+        raise ValueError(f"checkpoint path outside {root}")
+    return Path(full)
+
 def _link_latest(src, dst) -> bool:
     """dst becomes a hard link to src (atomic replace). Saves one full copy (4 GB) per step."""
     tmp = Path(str(dst) + ".lnk")
@@ -8554,7 +8562,7 @@ def handle_checkpoints():
     try:
         # Step files may be hard links of *_latest.bin; writing them in place would truncate the
         # only good checkpoint, so write a new file and rename it over the old name.
-        fp = CHECKPOINT_DIR / f"model_step_{global_step}.bin"
+        fp = _step_file("model", global_step)
         fdatasync = getattr(os, "fdatasync", None) or getattr(os, "fsync", None)
         fadvise = getattr(os, "posix_fadvise", None)
         dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
@@ -8577,7 +8585,7 @@ def handle_checkpoints():
                 except Exception: pass
             if callable(_dpc): _dpc(fd)
         os.replace(fp.with_suffix('.bin.tmp'), fp)
-        fp_eng = CHECKPOINT_DIR / f"engram_step_{global_step}.bin"
+        fp_eng = _step_file("engram", global_step)
         with open(fp_eng.with_suffix('.bin.tmp'), 'wb') as f:
             fd = f.fileno()
             for idx, i in enumerate(range(0, ENG_PARAMS, 10_000_000), 1):
