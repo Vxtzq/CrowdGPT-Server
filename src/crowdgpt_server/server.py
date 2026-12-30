@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.45"
+SERVER_VERSION = "3.46"
 
 import numpy as np
 import torch
@@ -4400,6 +4400,15 @@ def _advance_aux_chunk_pointer():
     aux_dataset_stats["totalShardsProcessed"] += 1
     aux_dataset_stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
 
+def _power_solo_mathmix_exhausted() -> bool:
+    """Power-solo MathMix ends after its first full pass (50 chunks / 10B tokens)."""
+    aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
+    if not aux_cfg.get("powerSolo"):
+        return False
+    stats = globals().get("aux_dataset_stats") or {}
+    return int(stats.get("epochsCompleted", 0) or 0) >= 1
+
+
 def _select_pool_dataset_assignment(pool: Optional[dict] = None) -> Tuple[str, int, int, int, bool]:
     """Choose primary vs. auxiliary dataset chunk for a newly activated pool.
 
@@ -4413,6 +4422,7 @@ def _select_pool_dataset_assignment(pool: Optional[dict] = None) -> Tuple[str, i
     aux_prob = float(aux_cfg.get("poolProb") or 0.0)
     force_power = bool(
         aux_cfg.get("powerSolo")
+        and not _power_solo_mathmix_exhausted()
         and pool
         and pool.get("power")
         and len(pool.get("clients") or []) == 1
@@ -4450,11 +4460,16 @@ def _aux_dataset_status() -> dict:
     info = globals().get("aux_dataset_info") or {}
     pos = globals().get("aux_data_position") or {}
     stats = globals().get("aux_dataset_stats") or {}
+    power_solo = bool(aux_cfg.get("powerSolo"))
+    power_exhausted = bool(power_solo and _power_solo_mathmix_exhausted())
     return {"auxDataset": {
-        "enabled": bool(repo_id and (pool_prob > 0.0 or aux_cfg.get("powerSolo"))),
+        "enabled": bool(repo_id and (pool_prob > 0.0 or (power_solo and not power_exhausted))),
         "repoId": repo_id,
         "poolProb": pool_prob,
-        "powerSolo": bool(aux_cfg.get("powerSolo")),
+        "powerSolo": power_solo,
+        "powerSoloActive": bool(power_solo and not power_exhausted),
+        "powerSoloExhausted": power_exhausted,
+        "powerSoloMaxEpochs": 1,
         "initialized": bool(info.get("initialized")),
         "totalChunks": int(info.get("totalChunks", 0) or 0),
         "currentChunk": int(pos.get("currentChunkIdx", 0) or 0),
@@ -5817,7 +5832,9 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 return rescued
 
         _force_power_solo = bool(
-            power and (globals().get("AUX_DATASET_CONFIG") or {}).get("powerSolo")
+            power
+            and (globals().get("AUX_DATASET_CONFIG") or {}).get("powerSolo")
+            and not _power_solo_mathmix_exhausted()
         )
         # Scan candidates, EXCLUDING our own solo pool
         candidates = []

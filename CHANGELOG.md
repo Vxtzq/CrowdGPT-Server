@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.46 - 2026-12-30
+
+### Changed
+- Power-solo MathMix forcing now ends after one full auxiliary epoch (the 50 chunks / 10B tokens of `CrowdGPT/CrowdGPT-v2-MathMix-10B`): the power user returns to normal matchmaking and the primary 600B dataset instead of repeating MathMix in later epochs. `auxDataset` telemetry exposes `powerSoloActive`, `powerSoloExhausted` and `powerSoloMaxEpochs`.
+
 ## 3.45 - 2026-12-30
 
 ### New
