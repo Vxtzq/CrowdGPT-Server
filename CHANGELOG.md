@@ -7,7 +7,7 @@ server.py and adds its entry here, and the running server shows its version in `
 ## 3.47 - 2026-12-30
 
 ### Fixed
-- Power-solo MathMix forcing (`CROWDGPT_POWER_SOLO_MATHMIX=1`) now stops based on actual verified applied tokens trained on the auxiliary dataset (`CROWDGPT_POWER_SOLO_MATHMIX_MAX_TOKENS`, default `20,000,000,000` = 20B tokens; `0` = unlimited) instead of stopping after a single 50-chunk pointer wrap (`epochsCompleted >= 1`, which only trained ~410M tokens because each solo task samples one ~8.2M-token sub-chunk from a 200M-token chunk). Verified auxiliary tokens are persisted in `auxDatasetStats.totalTokensTrained` across restarts, and `auxDataset` telemetry now exposes `totalTokensTrained`, `powerSoloMaxTokens`, and `powerSoloProgressPct`.
+- Power-solo MathMix forcing (`CROWDGPT_POWER_SOLO_MATHMIX=1`) now stops based on actual verified applied tokens trained on the auxiliary dataset (`CROWDGPT_POWER_SOLO_MATHMIX_MAX_TOKENS`, default `10,000,000,000` = 10B tokens; `0` = unlimited) instead of stopping after a single 50-chunk pointer wrap (when `epochsCompleted` reached 1, which only trained ~410M tokens because each solo task samples one ~8.2M-token sub-chunk from a 200M-token chunk). Verified auxiliary tokens are persisted in `auxDatasetStats.totalTokensTrained` across restarts, and `auxDataset` telemetry now exposes `totalTokensTrained`, `powerSoloMaxTokens`, and `powerSoloProgressPct`.
 
 ## 3.46 - 2026-12-30
 

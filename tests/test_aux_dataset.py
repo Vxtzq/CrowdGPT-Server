@@ -33,7 +33,7 @@ def _load(names, ns):
 
 def _make_ns(*, aux_repo="", aux_prob=0.0, primary_chunks=None, aux_chunks=None,
              aux_initialized=True, shuffle=False, cache_file=None, power_solo=False,
-             power_solo_max_tokens=20_000_000_000):
+             power_solo_max_tokens=10_000_000_000):
     log = logging.getLogger("test_aux_dataset")
     log.addHandler(logging.NullHandler())
     if primary_chunks is None:
@@ -255,9 +255,9 @@ class TestAuxDatasetPoolMixing(unittest.TestCase):
         aux_repo = "CrowdGPT/CrowdGPT-v2-MathMix-10B"
         ns = _make_ns(aux_repo=aux_repo, aux_prob=0.0, aux_chunks=[10, 11],
                       power_solo=True, power_solo_max_tokens=16_000_000)
-        self.assertEqual(ns["_parse_aux_max_tokens"](""), 20_000_000_000)
+        self.assertEqual(ns["_parse_aux_max_tokens"](""), 10_000_000_000)
         self.assertEqual(ns["_parse_aux_max_tokens"]("0"), 0)
-        self.assertEqual(ns["_parse_aux_max_tokens"]("bad"), 20_000_000_000)
+        self.assertEqual(ns["_parse_aux_max_tokens"]("bad"), 10_000_000_000)
         self.assertEqual(ns["_parse_aux_max_tokens"]("5000000000"), 5_000_000_000)
         self.assertFalse(ns["_power_solo_mathmix_exhausted"]())
 

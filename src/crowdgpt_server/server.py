@@ -362,7 +362,7 @@ def _resolve_aux_dataset_repo(raw: str, power_solo: bool) -> str:
         return "CrowdGPT/CrowdGPT-v2-MathMix-10B"
     return repo
 
-def _parse_aux_max_tokens(raw: str, default: int = 20_000_000_000) -> int:
+def _parse_aux_max_tokens(raw: str, default: int = 10_000_000_000) -> int:
     s = (raw or "").strip()
     if not s:
         return default
@@ -375,7 +375,7 @@ def _parse_aux_max_tokens(raw: str, default: int = 20_000_000_000) -> int:
 POWER_SOLO_MATHMIX = os.getenv("CROWDGPT_POWER_SOLO_MATHMIX", "0") == "1"
 POWER_SOLO_MATHMIX_MAX_TOKENS = _parse_aux_max_tokens(
     os.getenv("CROWDGPT_POWER_SOLO_MATHMIX_MAX_TOKENS", ""),
-    20_000_000_000,
+    10_000_000_000,
 )
 AUX_DATASET_REPO_ID = _resolve_aux_dataset_repo(os.getenv("CROWDGPT_AUX_DATASET_REPO_ID") or "", POWER_SOLO_MATHMIX)
 AUX_POOL_PROB = _parse_aux_pool_prob(os.getenv("CROWDGPT_AUX_POOL_PROB", "0"))
@@ -4423,15 +4423,15 @@ def _power_solo_mathmix_max_tokens() -> int:
     aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
     raw = aux_cfg.get("powerSoloMaxTokens")
     if raw is None:
-        return 20_000_000_000
+        return 10_000_000_000
     try:
         return max(0, int(raw))
     except (TypeError, ValueError):
-        return 20_000_000_000
+        return 10_000_000_000
 
 def _power_solo_mathmix_exhausted() -> bool:
     """Power-solo MathMix ends once the configured applied-token budget is reached
-    (default 20B tokens; 0 disables the cap). Counting chunk-pointer wraps would stop
+    (default 10B tokens; 0 disables the cap). Counting chunk-pointer wraps would stop
     after ~50 tasks (~410M tokens) because each task samples one ~8.2M sub-chunk out
     of a 200M-token chunk."""
     aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
