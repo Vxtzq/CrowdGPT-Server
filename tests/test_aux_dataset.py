@@ -32,7 +32,8 @@ def _load(names, ns):
 
 
 def _make_ns(*, aux_repo="", aux_prob=0.0, primary_chunks=None, aux_chunks=None,
-             aux_initialized=True, shuffle=False, cache_file=None, power_solo=False):
+             aux_initialized=True, shuffle=False, cache_file=None, power_solo=False,
+             power_solo_max_tokens=10_000_000_000):
     log = logging.getLogger("test_aux_dataset")
     log.addHandler(logging.NullHandler())
     if primary_chunks is None:
@@ -73,6 +74,7 @@ def _make_ns(*, aux_repo="", aux_prob=0.0, primary_chunks=None, aux_chunks=None,
             "repoId": aux_repo,
             "poolProb": aux_prob,
             "powerSolo": power_solo,
+            "powerSoloMaxTokens": power_solo_max_tokens,
         },
         "FL_CONFIG": {"SHUFFLE_CHUNKS": shuffle},
         "CROSS_CHECK": {
@@ -124,6 +126,7 @@ def _make_ns(*, aux_repo="", aux_prob=0.0, primary_chunks=None, aux_chunks=None,
         "aux_dataset_stats": {
             "totalShardsProcessed": 0,
             "epochsCompleted": 0,
+            "totalTokensTrained": 0,
             "lastUpdate": None,
         },
         "current_data_shard": {},
@@ -167,6 +170,7 @@ def _make_ns(*, aux_repo="", aux_prob=0.0, primary_chunks=None, aux_chunks=None,
     }
     _load((
         "_parse_aux_pool_prob",
+        "_parse_aux_max_tokens",
         "_resolve_aux_dataset_repo",
         "save_dataset_state",
         "load_dataset_state",
@@ -178,7 +182,9 @@ def _make_ns(*, aux_repo="", aux_prob=0.0, primary_chunks=None, aux_chunks=None,
         "_advance_chunk_pointer",
         "_ensure_aux_permutation",
         "_advance_aux_chunk_pointer",
+        "_power_solo_mathmix_max_tokens",
         "_power_solo_mathmix_exhausted",
+        "_record_aux_applied_tokens",
         "_select_pool_dataset_assignment",
         "_aux_dataset_status",
         "_persist_pool_activated",
@@ -245,45 +251,83 @@ class TestAuxDatasetPoolMixing(unittest.TestCase):
         self.assertEqual(solo["dataset_repo_id"], "CrowdGPT/CrowdGPT-v2-600B")
         self.assertEqual(ns["data_position"]["permutationPos"], 1)
 
-    def test_power_solo_mathmix_stops_after_one_epoch_and_returns_to_primary(self):
+    def test_power_solo_mathmix_stops_after_token_budget_and_returns_to_primary(self):
         aux_repo = "CrowdGPT/CrowdGPT-v2-MathMix-10B"
         ns = _make_ns(aux_repo=aux_repo, aux_prob=0.0, aux_chunks=[10, 11],
-                      power_solo=True)
+                      power_solo=True, power_solo_max_tokens=16_000_000)
+        self.assertEqual(ns["_parse_aux_max_tokens"](""), 10_000_000_000)
+        self.assertEqual(ns["_parse_aux_max_tokens"]("0"), 0)
+        self.assertEqual(ns["_parse_aux_max_tokens"]("bad"), 10_000_000_000)
+        self.assertEqual(ns["_parse_aux_max_tokens"]("5000000000"), 5_000_000_000)
         self.assertFalse(ns["_power_solo_mathmix_exhausted"]())
 
-        first = {"pool_id": "p_first", "clients": ["c1"], "status": "forming",
+        # Wrapping all chunk indices (epochsCompleted == 1) does NOT exhaust power-solo
+        # while totalTokensTrained is still below the token budget.
+        for idx, expected_chunk in enumerate((10, 11, 10)):
+            p = {"pool_id": f"p_{idx}", "clients": ["c1"], "status": "forming",
                  "power": True, "deltas": {}}
-        ns["_activate_pool"](first)
-        self.assertEqual(first["dataset_repo_id"], aux_repo)
-        self.assertEqual(first["chunk_idx"], 10)
+            ns["_activate_pool"](p)
+            self.assertEqual(p["dataset_repo_id"], aux_repo)
+            self.assertEqual(p["chunk_idx"], expected_chunk)
+        self.assertEqual(ns["aux_dataset_stats"]["epochsCompleted"], 1)
         self.assertFalse(ns["_power_solo_mathmix_exhausted"]())
 
-        second = {"pool_id": "p_second", "clients": ["c1"], "status": "forming",
-                  "power": True, "deltas": {}}
-        ns["_activate_pool"](second)
-        self.assertEqual(second["dataset_repo_id"], aux_repo)
-        self.assertEqual(second["chunk_idx"], 11)
-        self.assertEqual(ns["aux_dataset_stats"]["epochsCompleted"], 1)
+        # Crediting applied aux tokens progresses toward the budget; non-aux and
+        # rejected pools are ignored.
+        ns["_pool_verified_tokens"] = lambda pr: int(pr.get("tokens", 0))
+        ready = [
+            {"pool_id": "power_solo", "dataset_repo_id": aux_repo,
+             "deltas": [("d_ok1.bin", 1.0)], "tokens": 8_000_000},
+            {"pool_id": "power_solo", "dataset_repo_id": aux_repo,
+             "deltas": [("d_rej.bin", 1.0)], "tokens": 99_000_000},
+            {"pool_id": "p_primary", "dataset_repo_id": "CrowdGPT/CrowdGPT-v2-600B",
+             "deltas": [("d_prim.bin", 1.0)], "tokens": 50_000_000},
+        ]
+        credited = ns["_record_aux_applied_tokens"](
+            ready, [("power_solo", "d_ok1.bin", 1.0, None, 1.0, 1.0),
+                    ("p_primary", "d_prim.bin", 1.0, None, 1.0, 1.0)],
+        )
+        self.assertEqual(credited, 8_000_000)
+        self.assertEqual(ns["aux_dataset_stats"]["totalTokensTrained"], 8_000_000)
+        self.assertFalse(ns["_power_solo_mathmix_exhausted"]())
+        st_mid = ns["_aux_dataset_status"]()["auxDataset"]
+        self.assertEqual(st_mid["powerSoloMaxTokens"], 16_000_000)
+        self.assertEqual(st_mid["totalTokensTrained"], 8_000_000)
+        self.assertAlmostEqual(st_mid["powerSoloProgressPct"], 50.0)
+        self.assertTrue(st_mid["powerSoloActive"])
+
+        # Reaching the 16M token budget exhausts power-solo MathMix and returns the
+        # power user to the primary 600B dataset without advancing the aux pointer.
+        ns["_record_aux_applied_tokens"](
+            [{"pool_id": "power_solo", "dataset_repo_id": aux_repo,
+              "deltas": [("d_ok2.bin", 1.0)], "tokens": 8_000_000}],
+            [("power_solo", "d_ok2.bin", 1.0, None, 1.0, 1.0)],
+        )
         self.assertTrue(ns["_power_solo_mathmix_exhausted"]())
 
-        # With the MathMix epoch exhausted, a power solo pool goes back to the
-        # primary 600B dataset and does not advance the MathMix pointer again.
-        third = {"pool_id": "p_third", "clients": ["c1"], "status": "forming",
+        after = {"pool_id": "p_after", "clients": ["c1"], "status": "forming",
                  "power": True, "deltas": {}}
-        ns["_activate_pool"](third)
-        self.assertEqual(third["dataset_repo_id"], "CrowdGPT/CrowdGPT-v2-600B")
-        self.assertEqual(third["chunk_idx"], 0)
-        self.assertEqual(third["dataset_epoch"], 0)
+        ns["_activate_pool"](after)
+        self.assertEqual(after["dataset_repo_id"], "CrowdGPT/CrowdGPT-v2-600B")
+        self.assertEqual(after["chunk_idx"], 0)
         self.assertEqual(ns["data_position"]["permutationPos"], 1)
-        self.assertEqual(ns["aux_dataset_stats"]["totalShardsProcessed"], 2)
-        self.assertEqual(ns["aux_dataset_stats"]["epochsCompleted"], 1)
+        self.assertEqual(ns["aux_dataset_stats"]["totalShardsProcessed"], 3)
 
         status = ns["_aux_dataset_status"]()["auxDataset"]
         self.assertTrue(status["powerSolo"])
         self.assertFalse(status["powerSoloActive"])
         self.assertTrue(status["powerSoloExhausted"])
-        self.assertEqual(status["powerSoloMaxEpochs"], 1)
+        self.assertEqual(status["powerSoloMaxTokens"], 16_000_000)
+        self.assertEqual(status["totalTokensTrained"], 16_000_000)
+        self.assertAlmostEqual(status["powerSoloProgressPct"], 100.0)
         self.assertFalse(status["enabled"])
+
+        # Zero budget disables the cap (unlimited)
+        ns_unlim = _make_ns(aux_repo=aux_repo, aux_prob=0.0, aux_chunks=[10, 11],
+                            power_solo=True, power_solo_max_tokens=0)
+        ns_unlim["aux_dataset_stats"]["totalTokensTrained"] = 100_000_000_000
+        self.assertFalse(ns_unlim["_power_solo_mathmix_exhausted"]())
+        self.assertIsNone(ns_unlim["_aux_dataset_status"]()["auxDataset"]["powerSoloProgressPct"])
 
     def test_disabled_by_default_zero_behavior_change(self):
         ns = _make_ns(aux_repo="", aux_prob=0.0)
