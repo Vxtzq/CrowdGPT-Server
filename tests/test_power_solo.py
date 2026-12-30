@@ -32,6 +32,10 @@ def _definition(name):
 def _load(name, extra=None):
     ns = {"os": os, "Optional": typing.Optional, "log": _Log(),
           "_env_float": lambda key, default: float(os.getenv(key, default))}
+    exec(compile(ast.Module(body=[n for n in TREE.body if isinstance(n, ast.Assign)
+                                  and getattr(n.targets[0], "id", "") in ("_ENV_TRUE", "_ENV_FALSE")],
+                            type_ignores=[]), str(SERVER), "exec"), ns)
+    exec(_definition("_env_bool"), ns)
     ns.update(extra or {})
     exec(_definition(name), ns)
     return ns
@@ -47,6 +51,16 @@ class PowerSolo(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CROWDGPT_POWER_SOLO_ENABLED": "0"}, clear=True):
             ns = _load("POWER")
         self.assertFalse(ns["POWER"]["SOLO_ENABLED"])
+
+    def test_solo_accepts_true_and_false(self):
+        with mock.patch.dict(os.environ, {"CROWDGPT_POWER_SOLO_ENABLED": "true"}, clear=True):
+            self.assertTrue(_load("POWER")["POWER"]["SOLO_ENABLED"])
+        with mock.patch.dict(os.environ, {"CROWDGPT_POWER_SOLO_ENABLED": "false"}, clear=True):
+            self.assertFalse(_load("POWER")["POWER"]["SOLO_ENABLED"])
+
+    def test_join_any_pool_is_off_by_default(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(_load("POWER")["POWER"]["JOIN_ANY_POOL"])
 
     def test_cross_check_routes_a_power_solo_pool_to_its_check(self):
         seen = []

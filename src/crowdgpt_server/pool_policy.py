@@ -30,9 +30,11 @@ MAX_OVERFLOW = 8          # nobody needs more than a handful of rescue seats
 MAX_STARVED_S = 24 * 60 * 60
 
 
-def resolve_overflow_max(raw) -> int:
-    """Parse `CROWDGPT_POOL_OVERFLOW_MAX`. Unset or junk means 1 seat."""
-    default = 1
+def resolve_overflow_max(raw, default: int = 1) -> int:
+    """Parse `CROWDGPT_POOL_OVERFLOW_MAX`. Unset or junk means `default` seats.
+
+    The coordinator passes `default=0`, so a server with nothing set runs duos only.
+    """
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return default
     try:
@@ -105,7 +107,7 @@ def activation_target(*, pool_size: int, overflow_max: int, starved_waiting: boo
 
 
 def describe(*, pool_size: int, overflow_max: int, starved_s: int) -> dict:
-    """One-line policy summary for the startup log and `/fl/round_status`."""
+    """One-line policy summary as a dict (target, overflow seats, hard cap, starve time)."""
     return {
         "poolSize": int(pool_size),
         "overflowMax": int(overflow_max),
