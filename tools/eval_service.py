@@ -27,7 +27,7 @@ MAX_EVAL_WINDOWS = 1024
 
 
 def _run_checkpoint_roots(runs_dir: Path) -> list[str]:
-    """Return canonical ``<runs_dir>/<run>/checkpoints`` dirs inside ``runs_dir``."""
+    """Return canonical ``<runs_dir>/<run>/checkpoints`` and canary track checkpoint dirs inside ``runs_dir``."""
     if not runs_dir.is_dir() or runs_dir.is_symlink():
         return []
     runs_real = os.path.normpath(os.path.normcase(os.path.realpath(str(runs_dir))))
@@ -44,8 +44,25 @@ def _run_checkpoint_roots(runs_dir: Path) -> list[str]:
         if ckpt_dir.is_symlink():
             continue
         resolved = os.path.normpath(os.path.normcase(os.path.realpath(str(ckpt_dir))))
-        if resolved.startswith(runs_prefix):
+        if resolved.startswith(runs_prefix) and resolved not in found:
             found.append(resolved)
+    canary_dir = runs_dir / "canary"
+    canary_tracks = canary_dir / "tracks"
+    if (canary_dir.is_dir() and not canary_dir.is_symlink()
+            and canary_tracks.is_dir() and not canary_tracks.is_symlink()):
+        try:
+            track_entries = sorted(canary_tracks.iterdir(), key=lambda p: p.name)
+        except OSError:
+            track_entries = []
+        for track_dir in track_entries:
+            if track_dir.is_symlink() or not track_dir.is_dir():
+                continue
+            ckpt_dir = track_dir / "checkpoints"
+            if ckpt_dir.is_symlink():
+                continue
+            resolved = os.path.normpath(os.path.normcase(os.path.realpath(str(ckpt_dir))))
+            if resolved.startswith(runs_prefix) and resolved not in found:
+                found.append(resolved)
     return found
 
 
