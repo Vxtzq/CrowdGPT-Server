@@ -2637,7 +2637,7 @@ def _unified_member_ok(backend: str, engine: Optional[str]) -> bool:
         return be in globals().get("_UNIFIED_PYTORCH_BACKENDS", ("CUDA", "ROCM", "MPS", "XPU", "DIRECTML", "CPU"))
     engines = globals().get("UNIFIED_ENGINES")
     if engines is None:
-        engines = frozenset({"crowdgpt-v2"}) if globals().get("MODEL_VERSION") != "v1.6" else frozenset()
+        engines = frozenset({"crowdgpt-v2"}) if globals().get("MODEL_VERSION", "v1.6") != "v1.6" else frozenset()
     return eng in engines and be in globals().get("_UNIFIED_ENGINE_BACKENDS", ("CUDA", "ROCM", "VULKAN", "METAL", "CPU"))
 
 def _pool_unified_ok(pool: dict) -> bool:
@@ -4932,7 +4932,7 @@ def _hw_signature(client_key: str) -> tuple:
     else:
         arch, card = _gpu_arch_class(gpu), _gpu_card_class(gpu)
     sig = (backend, bucket, autocast, optim, arch, card, cc, engram, compiled)
-    if globals().get("MODEL_VERSION") != "v1.6":
+    if globals().get("MODEL_VERSION", "v1.6") != "v1.6":
         dn_kernel = (hw.get("deltanet_kernel") or "").strip().lower() or None
         sig = sig + (dn_kernel,)
     # The program from X-Client-Engine, without its version, at index 10. crowdgpt-rs trains
@@ -4943,7 +4943,7 @@ def _hw_signature(client_key: str) -> tuple:
         sig = sig + (None,) * (10 - len(sig)) + (engine,)
     # A browser that declares a Crowd-v1.7+ training recipe ("desktop-v2" or legacy "desktop")
     # carries it at index 11 so pre-fix tabs, fixed tabs, and older builds never mix in one pool.
-    if backend == "WEBGPU" and hw.get("train_recipe") in ("desktop", "desktop-v2") and globals().get("MODEL_VERSION") != "v1.6":
+    if backend == "WEBGPU" and hw.get("train_recipe") in ("desktop", "desktop-v2") and globals().get("MODEL_VERSION", "v1.6") != "v1.6":
         sig = sig + (None,) * (11 - len(sig)) + (hw.get("train_recipe"),)
     return sig
 
@@ -5125,7 +5125,7 @@ def _pool_target_deltanet_kernel(pool: dict, target_autocast: Optional[str] = No
     supports pure-PyTorch ('torch' or absent), every member is aligned on deterministic
     'torch' so mandatory cross-check compares identical math.
     """
-    if globals().get("MODEL_VERSION") == "v1.6":
+    if globals().get("MODEL_VERSION", "v1.6") == "v1.6":
         return None
     ac = (target_autocast or pool.get("target_autocast") or "").strip().lower()
     if not ac:
@@ -6165,7 +6165,7 @@ def _matchmake(client_key: str, power: bool = False, super_power: bool = False) 
             and globals().get("POOL_BF16", "arch") != "off"
             and _u_ok(hw_sig[0], hw_sig[10] if len(hw_sig) > 10 else "")
         )
-        prefer_fast = (not _unified and globals().get("MODEL_VERSION") != "v1.6" and not power
+        prefer_fast = (not _unified and globals().get("MODEL_VERSION", "v1.6") != "v1.6" and not power
                        and hw_sig[0] in ("CUDA", "ROCM") and POOL_BF16 != "off")
         fast_wait = min(MATCHMAKING.get("V17_FAST_WAIT_S", 0), MATCHMAKING["STARVED_ADMIT_S"])
         _rtl_fn = globals().get("_round_time_left_s")
@@ -6527,7 +6527,7 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
     if pool["weight_step"] != _prev_ws: _persist_pool_weight_step(pool)
     _dn_kernel = pool.get("target_deltanet_kernel") or _task_meta.get("targetDeltaNetKernel")
     _eff_ac = str(pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"] or "").strip().lower()
-    if _dn_kernel is None and globals().get("MODEL_VERSION") != "v1.6":
+    if _dn_kernel is None and globals().get("MODEL_VERSION", "v1.6") != "v1.6":
         _dn_fn = globals().get("_pool_target_deltanet_kernel")
         _dn_kernel = _dn_fn(pool, _eff_ac) if callable(_dn_fn) else None
     elif _dn_kernel == "fla" and _eff_ac == "fp32":
@@ -7128,7 +7128,7 @@ def _rescue_seat_fits(pool: dict, client_key: str, hw_sig: tuple, now: float,
     target_dn = pool.get("target_deltanet_kernel")
     if target_dn == "fla" and client_dn != "fla":
         return False
-    if (no_downgrade and globals().get("MODEL_VERSION") != "v1.6"
+    if (no_downgrade and globals().get("MODEL_VERSION", "v1.6") != "v1.6"
             and client_ac == "bf16" and client_dn == "fla"
             and target_dn not in ("fla", "auto")):
         return False
@@ -8097,7 +8097,8 @@ def _refresh_hf_file_info(revision: Optional[str], diff=None) -> Dict[str, Dict]
     info = {}
     if not revision: return info
     remote_sha = {}
-    req_files = _required_hf_weight_files()
+    _req_fn = globals().get("_required_hf_weight_files")
+    req_files = _req_fn() if callable(_req_fn) else list(HF_WEIGHT_FILES)
     wanted = set(req_files)
     if diff:
         wanted.update(checkpoint_diff.patch(role) for role in checkpoint_diff.ROLES)
@@ -8131,7 +8132,9 @@ def _set_hf_revision(revision: Optional[str], step: int, diff=None) -> bool:
     global current_hf_revision, hf_revision_global_step, hf_files_info
     if not revision: return False
     info = _refresh_hf_file_info(revision, diff) if diff else _refresh_hf_file_info(revision)
-    if len(info) < len(_required_hf_weight_files()):
+    _req_fn = globals().get("_required_hf_weight_files")
+    _req_files = _req_fn() if callable(_req_fn) else list(HF_WEIGHT_FILES)
+    if len(info) < len(_req_files):
         log.warning("HF file info incomplete; HF direct downloads disabled"); return False
     entry = {"revision": revision, "step": int(step), "files": dict(info)}
     if diff:
@@ -8619,7 +8622,8 @@ def sync_huggingface_state():
     try:
         api = HfApi(token=HF_TOKEN)
         files = set(api.list_repo_files(HF_REPO_ID, repo_type="model"))
-        required = _required_hf_weight_files() + ["training_state.json"]
+        _req_fn = globals().get("_required_hf_weight_files")
+        required = (_req_fn() if callable(_req_fn) else list(HF_WEIGHT_FILES)) + ["training_state.json"]
         missing = [f for f in required if f not in files]
         if missing:
             log.warning(f"⚠️ Missing HF files: {missing}"); upload_to_huggingface(); return
