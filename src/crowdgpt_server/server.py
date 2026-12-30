@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.46"
+SERVER_VERSION = "3.47"
 
 import numpy as np
 import torch
@@ -362,7 +362,21 @@ def _resolve_aux_dataset_repo(raw: str, power_solo: bool) -> str:
         return "CrowdGPT/CrowdGPT-v2-MathMix-10B"
     return repo
 
+def _parse_aux_max_tokens(raw: str, default: int = 20_000_000_000) -> int:
+    s = (raw or "").strip()
+    if not s:
+        return default
+    try:
+        v = int(s)
+    except (TypeError, ValueError):
+        return default
+    return max(0, v)
+
 POWER_SOLO_MATHMIX = os.getenv("CROWDGPT_POWER_SOLO_MATHMIX", "0") == "1"
+POWER_SOLO_MATHMIX_MAX_TOKENS = _parse_aux_max_tokens(
+    os.getenv("CROWDGPT_POWER_SOLO_MATHMIX_MAX_TOKENS", ""),
+    20_000_000_000,
+)
 AUX_DATASET_REPO_ID = _resolve_aux_dataset_repo(os.getenv("CROWDGPT_AUX_DATASET_REPO_ID") or "", POWER_SOLO_MATHMIX)
 AUX_POOL_PROB = _parse_aux_pool_prob(os.getenv("CROWDGPT_AUX_POOL_PROB", "0"))
 HF_UPLOAD_INTERVAL_HOURS = 2
@@ -673,6 +687,7 @@ AUX_DATASET_CONFIG = {
     "repoId": AUX_DATASET_REPO_ID,
     "poolProb": AUX_POOL_PROB,
     "powerSolo": POWER_SOLO_MATHMIX,
+    "powerSoloMaxTokens": POWER_SOLO_MATHMIX_MAX_TOKENS,
 }
 
 
@@ -1847,7 +1862,7 @@ aux_dataset_info = {
 }
 aux_data_position = {"currentChunkIdx": 0, "epoch": 0,
     "permutation": [], "permutationPos": 0, "consumed_through_pos": -1}
-aux_dataset_stats = {"totalShardsProcessed": 0, "epochsCompleted": 0, "lastUpdate": None}
+aux_dataset_stats = {"totalShardsProcessed": 0, "epochsCompleted": 0, "totalTokensTrained": 0, "lastUpdate": None}
 
 round_state = {"current_round": 1, "round_start_time": time.time(), "round_duration_hours": 4.0,
     "participating_clients": {}, "aggregations_this_round": 0,
@@ -4231,6 +4246,10 @@ def _reconcile_aux_chunk_indices(hf_indices=None, *, pre_fetched: bool = False):
             aux_data_position["currentChunkIdx"] = indices[0]
             if not same_repo:
                 aux_data_position["epoch"] = 0
+                if isinstance(globals().get("aux_dataset_stats"), dict):
+                    aux_dataset_stats["totalTokensTrained"] = 0
+                    aux_dataset_stats["epochsCompleted"] = 0
+                    aux_dataset_stats["totalShardsProcessed"] = 0
     else:
         log.info(f"✅ Aux dataset {repo_id} chunks verified ({source}): count={len(indices)}")
     aux_dataset_info["initialized"] = True
@@ -4400,13 +4419,77 @@ def _advance_aux_chunk_pointer():
     aux_dataset_stats["totalShardsProcessed"] += 1
     aux_dataset_stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
 
+def _power_solo_mathmix_max_tokens() -> int:
+    aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
+    raw = aux_cfg.get("powerSoloMaxTokens")
+    if raw is None:
+        return 20_000_000_000
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 20_000_000_000
+
 def _power_solo_mathmix_exhausted() -> bool:
-    """Power-solo MathMix ends after its first full pass (50 chunks / 10B tokens)."""
+    """Power-solo MathMix ends once the configured applied-token budget is reached
+    (default 20B tokens; 0 disables the cap). Counting chunk-pointer wraps would stop
+    after ~50 tasks (~410M tokens) because each task samples one ~8.2M sub-chunk out
+    of a 200M-token chunk."""
     aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
     if not aux_cfg.get("powerSolo"):
         return False
+    max_tokens = _power_solo_mathmix_max_tokens()
+    if max_tokens <= 0:
+        return False
     stats = globals().get("aux_dataset_stats") or {}
-    return int(stats.get("epochsCompleted", 0) or 0) >= 1
+    return int(stats.get("totalTokensTrained", 0) or 0) >= max_tokens
+
+def _record_aux_applied_tokens(ready_pool_list: list, validated: list) -> int:
+    """Credit verified tokens applied to model weights from auxiliary dataset pools."""
+    aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
+    aux_repo = (aux_cfg.get("repoId") or "").strip()
+    if not aux_repo or not ready_pool_list or not validated:
+        return 0
+    validated_paths = {v[1] for v in validated if len(v) > 1}
+    if not validated_paths:
+        return 0
+    vtok_fn = globals().get("_pool_verified_tokens")
+    added = 0
+    for pr in ready_pool_list:
+        if not isinstance(pr, dict):
+            continue
+        deltas = pr.get("deltas") or ()
+        if not any(p in validated_paths for p, _w in deltas):
+            continue
+        if pr.get("dataset_repo_id") == aux_repo:
+            tok = int(vtok_fn(pr)) if callable(vtok_fn) else int(pr.get("tokens", 0) or 0)
+            if tok > 0:
+                added += tok
+        elif pr.get("aux_tokens"):
+            tok = int(pr.get("aux_tokens", 0) or 0)
+            if tok > 0:
+                added += tok
+    if added <= 0:
+        return 0
+    _sl = globals().get("shard_lock")
+    _stats = globals().get("aux_dataset_stats")
+    if not isinstance(_stats, dict):
+        return added
+    was_exhausted = _power_solo_mathmix_exhausted()
+    def _apply():
+        _stats["totalTokensTrained"] = int(_stats.get("totalTokensTrained", 0) or 0) + added
+        _stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
+        _save = globals().get("save_dataset_state")
+        if callable(_save):
+            _save()
+    if _sl is not None:
+        with _sl:
+            _apply()
+    else:
+        _apply()
+    if not was_exhausted and _power_solo_mathmix_exhausted():
+        log.info(f"🏁 Power-solo aux dataset budget reached ({_stats['totalTokensTrained']:,} / "
+                 f"{_power_solo_mathmix_max_tokens():,} tokens) — returning power users to primary dataset")
+    return added
 
 
 def _select_pool_dataset_assignment(pool: Optional[dict] = None) -> Tuple[str, int, int, int, bool]:
@@ -4462,6 +4545,8 @@ def _aux_dataset_status() -> dict:
     stats = globals().get("aux_dataset_stats") or {}
     power_solo = bool(aux_cfg.get("powerSolo"))
     power_exhausted = bool(power_solo and _power_solo_mathmix_exhausted())
+    trained_tokens = int(stats.get("totalTokensTrained", 0) or 0)
+    max_tokens = _power_solo_mathmix_max_tokens()
     return {"auxDataset": {
         "enabled": bool(repo_id and (pool_prob > 0.0 or (power_solo and not power_exhausted))),
         "repoId": repo_id,
@@ -4469,7 +4554,9 @@ def _aux_dataset_status() -> dict:
         "powerSolo": power_solo,
         "powerSoloActive": bool(power_solo and not power_exhausted),
         "powerSoloExhausted": power_exhausted,
-        "powerSoloMaxEpochs": 1,
+        "powerSoloMaxTokens": max_tokens,
+        "powerSoloProgressPct": round(min(100.0, 100.0 * trained_tokens / max_tokens), 2) if max_tokens > 0 else None,
+        "totalTokensTrained": trained_tokens,
         "initialized": bool(info.get("initialized")),
         "totalChunks": int(info.get("totalChunks", 0) or 0),
         "currentChunk": int(pos.get("currentChunkIdx", 0) or 0),
@@ -5751,11 +5838,22 @@ def _merge_power_solo(pool: dict, survivors: list):
         entry = {"pool_id": POWER_POOL_ID, "chunk_idx": pool.get("chunk_idx"), "deltas": [],
                  "_tokens": {}, "tokens": 0, "optimizerSteps": None}
         ready_pools.append(entry)
+    _aux_repo = ((globals().get("AUX_DATASET_CONFIG") or {}).get("repoId") or "").strip()
+    _is_aux_pool = bool(_aux_repo and pool.get("dataset_repo_id") == _aux_repo)
+    _added_tok = 0
     for path, _w in survivors:
         try: tok = max(1, int(open_delta(path, MODEL_SIZE).tokens))
         except Exception: tok = 1
         entry["_tokens"][path] = tok
         entry["soloCount"] = entry.get("soloCount", 0) + 1
+        _added_tok += tok
+    if _is_aux_pool and _added_tok > 0:
+        _t_steps = int(pool.get("target_steps") or 0)
+        _t_bs = int(CROSS_CHECK.get("TARGET_BATCH_SIZE") or 0)
+        _seq = int(MODEL_CONFIG.get("maxSeqLen") or 0)
+        if _t_steps > 0 and _t_bs > 0 and _seq > 0:
+            _added_tok = min(_added_tok, _t_steps * _t_bs * _seq)
+        entry["aux_tokens"] = int(entry.get("aux_tokens", 0) or 0) + _added_tok
     total = sum(entry["_tokens"].values()) or 1
     entry["tokens"] = total
     _stats = _pool_delta_stats(survivors)
@@ -7389,6 +7487,8 @@ def _complete_pool_sync(pool: dict):
                 # pool's thread may apply the entry as soon as pool_lock is released.
                 out_entry["base_step"] = _pool_weight_step
                 out_entry["activated_at"] = pool.get("activated_at")
+                if pool.get("dataset_repo_id"):
+                    out_entry["dataset_repo_id"] = pool["dataset_repo_id"]
             if out_entry is not None and online:
                 _protect_agg_deltas([out_entry])
                 _persist_agg_queued(out_entry)
@@ -11598,6 +11698,12 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 if WSD is not None:
                     _wsd_progress = token_wsd.Progress(_wsd_progress.tokens + wsd_tokens,
                                                        _wsd_progress.since_step)
+            _rec_aux = globals().get("_record_aux_applied_tokens")
+            if callable(_rec_aux):
+                try:
+                    _rec_aux(ready_pool_list, validated)
+                except Exception as e:
+                    log.warning(f"⚠️ aux applied tokens not recorded: {e}")
             try:
                 lags = _note_pool_lags(ready_pool_list, {v[0] for v in validated},
                                        step_before, step_fraction)
@@ -13823,7 +13929,7 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
                                          "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
                     _aux_st = globals().get("aux_dataset_stats")
                     if isinstance(_aux_st, dict):
-                        _aux_st.update({"totalShardsProcessed": 0, "epochsCompleted": 0, "lastUpdate": None})
+                        _aux_st.update({"totalShardsProcessed": 0, "epochsCompleted": 0, "totalTokensTrained": 0, "lastUpdate": None})
                     try: save_dataset_state()
                     except Exception as e: log.warning(f"save_dataset_state: {e}")
                     cleared.append("dataset_position")
