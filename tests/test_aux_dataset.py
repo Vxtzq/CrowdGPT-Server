@@ -178,6 +178,7 @@ def _make_ns(*, aux_repo="", aux_prob=0.0, primary_chunks=None, aux_chunks=None,
         "_advance_chunk_pointer",
         "_ensure_aux_permutation",
         "_advance_aux_chunk_pointer",
+        "_power_solo_mathmix_exhausted",
         "_select_pool_dataset_assignment",
         "_aux_dataset_status",
         "_persist_pool_activated",
@@ -243,6 +244,46 @@ class TestAuxDatasetPoolMixing(unittest.TestCase):
         ns["_activate_pool"](solo)
         self.assertEqual(solo["dataset_repo_id"], "CrowdGPT/CrowdGPT-v2-600B")
         self.assertEqual(ns["data_position"]["permutationPos"], 1)
+
+    def test_power_solo_mathmix_stops_after_one_epoch_and_returns_to_primary(self):
+        aux_repo = "CrowdGPT/CrowdGPT-v2-MathMix-10B"
+        ns = _make_ns(aux_repo=aux_repo, aux_prob=0.0, aux_chunks=[10, 11],
+                      power_solo=True)
+        self.assertFalse(ns["_power_solo_mathmix_exhausted"]())
+
+        first = {"pool_id": "p_first", "clients": ["c1"], "status": "forming",
+                 "power": True, "deltas": {}}
+        ns["_activate_pool"](first)
+        self.assertEqual(first["dataset_repo_id"], aux_repo)
+        self.assertEqual(first["chunk_idx"], 10)
+        self.assertFalse(ns["_power_solo_mathmix_exhausted"]())
+
+        second = {"pool_id": "p_second", "clients": ["c1"], "status": "forming",
+                  "power": True, "deltas": {}}
+        ns["_activate_pool"](second)
+        self.assertEqual(second["dataset_repo_id"], aux_repo)
+        self.assertEqual(second["chunk_idx"], 11)
+        self.assertEqual(ns["aux_dataset_stats"]["epochsCompleted"], 1)
+        self.assertTrue(ns["_power_solo_mathmix_exhausted"]())
+
+        # With the MathMix epoch exhausted, a power solo pool goes back to the
+        # primary 600B dataset and does not advance the MathMix pointer again.
+        third = {"pool_id": "p_third", "clients": ["c1"], "status": "forming",
+                 "power": True, "deltas": {}}
+        ns["_activate_pool"](third)
+        self.assertEqual(third["dataset_repo_id"], "CrowdGPT/CrowdGPT-v2-600B")
+        self.assertEqual(third["chunk_idx"], 0)
+        self.assertEqual(third["dataset_epoch"], 0)
+        self.assertEqual(ns["data_position"]["permutationPos"], 1)
+        self.assertEqual(ns["aux_dataset_stats"]["totalShardsProcessed"], 2)
+        self.assertEqual(ns["aux_dataset_stats"]["epochsCompleted"], 1)
+
+        status = ns["_aux_dataset_status"]()["auxDataset"]
+        self.assertTrue(status["powerSolo"])
+        self.assertFalse(status["powerSoloActive"])
+        self.assertTrue(status["powerSoloExhausted"])
+        self.assertEqual(status["powerSoloMaxEpochs"], 1)
+        self.assertFalse(status["enabled"])
 
     def test_disabled_by_default_zero_behavior_change(self):
         ns = _make_ns(aux_repo="", aux_prob=0.0)
