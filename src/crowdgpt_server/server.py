@@ -35,7 +35,7 @@ for _k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXP
 # per-row engram tensors) end up on fragmented heaps that malloc_trim cannot give back.
 # M_ARENA_MAX=2 and a fixed 1 MiB mmap threshold keep large buffers on mmap, which is returned to
 # the OS on free. Tunable/disable with CROWDGPT_MALLOC_TUNE=0.
-if _cap_os.environ.get("CROWDGPT_MALLOC_TUNE", "1") != "0":
+if (_cap_os.environ.get("CROWDGPT_MALLOC_TUNE") or "1").strip().lower() not in ("0", "false", "no", "off"):
     try:
         import ctypes as _cap_ct
         _libc = _cap_ct.CDLL("libc.so.6")
@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.48"
+SERVER_VERSION = "3.49"
 
 import numpy as np
 import torch
@@ -124,6 +124,23 @@ from crowdgpt_server.solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_
 from crowdgpt_server.paths import home as _home
 from crowdgpt_server.public_log import PUB, PublicLog   # public event log + loss history
 from crowdgpt_server.password_recovery import RESET_PATH, RESET_SECONDS, ResetMailer, mailbox, recovery_page
+
+_ENV_TRUE = ("1", "true", "yes", "on")
+_ENV_FALSE = ("0", "false", "no", "off")
+
+def _env_bool(name, default):
+    """Read an on/off env var. 1/true/yes/on and 0/false/no/off both work, anything else
+    (or unset) gives the default, which may be a bool or "1"/"0"."""
+    if isinstance(default, str):
+        default = default.strip().lower() in _ENV_TRUE
+    raw = (os.getenv(name) or "").strip().lower()
+    if raw in _ENV_TRUE:
+        return True
+    if raw in _ENV_FALSE:
+        return False
+    if raw:
+        log.warning(f"{name}={raw!r} is not an on/off word, using the default ({bool(default)})")
+    return bool(default)
 
 def _normalize_model_version(raw: Optional[str]) -> str:
     """Default to Crowd-v1.7. Legacy runs must explicitly select v1.6."""
@@ -372,7 +389,7 @@ def _parse_aux_max_tokens(raw: str, default: int = 10_000_000_000) -> int:
         return default
     return max(0, v)
 
-POWER_SOLO_MATHMIX = os.getenv("CROWDGPT_POWER_SOLO_MATHMIX", "0") == "1"
+POWER_SOLO_MATHMIX = _env_bool("CROWDGPT_POWER_SOLO_MATHMIX", "0")
 POWER_SOLO_MATHMIX_MAX_TOKENS = _parse_aux_max_tokens(
     os.getenv("CROWDGPT_POWER_SOLO_MATHMIX_MAX_TOKENS", ""),
     10_000_000_000,
@@ -420,7 +437,8 @@ CROWDGPT_OUTER_MOMENTUM = 0.5
 # Decoupled outer momentum for the leading tied embedding table (`wte`, first vocabSize*dim
 # params). With a 151k multilingual vocab, wte receives dense coherent softmax drift and ate
 # 96.9% of update energy under beta=0.85 while the 24-layer trunk got 3.1%. Setting this to 0.0
-# keeps Nesterov momentum on the trunk (0.7) while removing momentum overshoot on wte.
+# keeps Nesterov momentum on the trunk (CROWDGPT_OUTER_MOMENTUM) while removing momentum
+# overshoot on wte.
 # Override via CROWDGPT_WTE_OUTER_MOMENTUM (float in [0, 0.99], or "inherit" to match trunk).
 CROWDGPT_WTE_OUTER_MOMENTUM = 0.0
 
@@ -820,7 +838,7 @@ def calculate_model_size(cfg: dict) -> int:
 
 MODEL_SIZE = calculate_model_size(MODEL_CONFIG)
 
-USE_SPK3 = MODEL_VERSION == "v1.7" and os.getenv("CROWDGPT_V17_SPK3") == "1"
+USE_SPK3 = MODEL_VERSION == "v1.7" and _env_bool("CROWDGPT_V17_SPK3", "0")
 if USE_SPK3:
     if MODEL_SIZE != spk3.MODEL or CLIENT_SPARSE_FRAC != 0.0625:
         raise ValueError("SPK3 requires the pinned v1.7 layout and 1/16 density")
@@ -2361,7 +2379,7 @@ HARDEN = {
     "MAX_LOCAL_STEPS": _env_int("CROWDGPT_MAX_LOCAL_STEPS", 200_000),
     "MAX_TOKENS_PER_STEP": _env_int("CROWDGPT_MAX_TOKENS_PER_STEP", int(128 * DATASET_CONFIG["tokensPerSample"] * 1.25)),
     "MAX_TOKENS_PER_SEC": _env_float("CROWDGPT_MAX_TOKENS_PER_SEC", 1_000_000.0),
-    "REQUIRE_TASK_TICKET": os.getenv("CROWDGPT_REQUIRE_TASK_TICKET", "0") == "1",
+    "REQUIRE_TASK_TICKET": _env_bool("CROWDGPT_REQUIRE_TASK_TICKET", "0"),
     "ENGRAM_ROW_NORM_MAX": _env_float("CROWDGPT_ENGRAM_ROW_NORM_MAX", 8.0),
     "ENGRAM_FULL_TRUST_WEIGHT": _env_float("CROWDGPT_ENGRAM_FULL_TRUST_WEIGHT", 0.2),
     "KRUM_F": _env_int("CROWDGPT_KRUM_F", 1),
@@ -2390,7 +2408,7 @@ HARDEN = {
     "LOSS_CHECK_URL": os.getenv("CROWDGPT_LOSS_CHECK_URL", "").strip(),
     "LOSS_CHECK_TOKEN": os.getenv("CROWDGPT_LOSS_CHECK_TOKEN", "").strip(),
     "LOSS_TOLERANCE": _env_float("CROWDGPT_LOSS_TOLERANCE", 0.0),
-    "LOSS_FAIL_OPEN": os.getenv("CROWDGPT_LOSS_FAIL_OPEN", "1") == "1",
+    "LOSS_FAIL_OPEN": _env_bool("CROWDGPT_LOSS_FAIL_OPEN", "1"),
     "LOSS_TIMEOUT_S": _env_int("CROWDGPT_LOSS_TIMEOUT_S", 1800),
     "PUBLIC_URL": (CROWDGPT_PUBLIC_URL or "https://server.crowdgpt.net").rstrip("/"),
 }
@@ -2460,7 +2478,7 @@ def _configured_target_lr(model_version: str) -> float:
 
 
 CROSS_CHECK = {
-    "ENABLED": os.getenv("CROWDGPT_CROSS_CHECK_ENABLED", "1") == "1",
+    "ENABLED": _env_bool("CROWDGPT_CROSS_CHECK_ENABLED", "1"),
     "COHORT_SIZE": _env_int("CROWDGPT_COHORT_SIZE", 3),
     "MAX_OVERFLOW": _env_int("CROWDGPT_COHORT_MAX_OVERFLOW", 1),
     "TARGET_BATCH_SIZE": _env_int("CROWDGPT_TARGET_BATCH_SIZE", 2),
@@ -2474,7 +2492,6 @@ CROSS_CHECK = {
     "DISTANCE_THRESHOLD_RATIO": _env_float("CROWDGPT_CROSS_CHECK_THRESHOLD", 5.0),
     "BAN_THRESHOLD": _env_int("CROWDGPT_BYZANTINE_BAN_THRESHOLD", 3),
 }
-if CROSS_CHECK["COHORT_SIZE"] < 2: CROSS_CHECK["COHORT_SIZE"] = 3
 
 # Two-delta pools have no core pair to calibrate a 5x threshold against, so judge the two
 # failure modes separately instead of on a raw L2 distance:
@@ -2556,9 +2573,7 @@ def _pool_unified_ok(pool: dict) -> bool:
 # after FALLBACK_WAIT_S. Disabled by default until live cohort cross-check parity between
 # desktop-v2 WebGPU and desktop FP32 peers is verified; legacy pre-fix "desktop" tabs are
 # never allowed to cross-pair with desktop FP32 pools.
-WEBGPU_DESKTOP_FALLBACK = os.getenv("CROWDGPT_WEBGPU_DESKTOP_FALLBACK", "0").strip().lower() in ("1", "true", "yes", "on")
-if CROSS_CHECK["MAX_OVERFLOW"] < 0: CROSS_CHECK["MAX_OVERFLOW"] = 0
-if CROSS_CHECK["MAX_OVERFLOW"] > 2: CROSS_CHECK["MAX_OVERFLOW"] = 2
+WEBGPU_DESKTOP_FALLBACK = _env_bool("CROWDGPT_WEBGPU_DESKTOP_FALLBACK", "0")
 if CROSS_CHECK["TARGET_BATCH_SIZE"] < 0: CROSS_CHECK["TARGET_BATCH_SIZE"] = 0
 if CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"] < 1.01: CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"] = 1.01
 if CROSS_CHECK["TARGET_AUTOCAST"] not in ("bf16", "fp32", "any"): CROSS_CHECK["TARGET_AUTOCAST"] = "bf16"
@@ -2629,7 +2644,8 @@ MATCHMAKING = {
     # submission landed as "1/3" or "2/3".  A third client only has a job when the two
     # members DISAGREE (arbitration), never as an up-front seat.
     "POOL_SIZE":         _env_int("CROWDGPT_POOL_SIZE", 2),
-    "POOL_OVERFLOW_MAX": _env_int("CROWDGPT_POOL_OVERFLOW_MAX", 0),
+    # Kept as the raw string so pool_policy can parse it (it also takes "1.0").
+    "POOL_OVERFLOW_MAX": os.getenv("CROWDGPT_POOL_OVERFLOW_MAX", "0"),
     "STARVED_ADMIT_S":   _env_int("CROWDGPT_STARVED_ADMIT_S", 600),
     # POOL_TIMEOUT_S is the *ticket* TTL and stays longer than a round on purpose: a CPU peer
     # legitimately needs hours, and shortening it here would answer its upload with 403
@@ -2685,7 +2701,7 @@ MATCHMAKING = {
     # or is too slow for POOL_COMPLETE_S), the empty seat is offered with the SAME task to
     # another client instead of discarding the delta already delivered.  Unlike the old
     # overflow seat this never grows the pool's target: it still closes at POOL_SIZE deltas.
-    "RESCUE_ENABLED":     os.getenv("CROWDGPT_POOL_RESCUE", "1") != "0",
+    "RESCUE_ENABLED":     _env_bool("CROWDGPT_POOL_RESCUE", "1"),
     # Round time a rescue seat needs to be worth opening, after ROUND_END_MARGIN_S.
     "RESCUE_MIN_LEFT_S":  _env_int("CROWDGPT_RESCUE_MIN_LEFT_S", 15 * 60),
     # Added to a candidate's projected training time for the weight download.
@@ -2716,8 +2732,13 @@ if MATCHMAKING["FP32_SOLO_DISSOLVE_S"] <= MATCHMAKING["BF16_SOLO_DISSOLVE_S"]:
     MATCHMAKING["FP32_SOLO_DISSOLVE_S"] = (
         MATCHMAKING["BF16_SOLO_DISSOLVE_S"] + MATCHMAKING["FORMING_TIMEOUT_S"]
     )
-MATCHMAKING["POOL_OVERFLOW_MAX"] = POOL_POLICY.resolve_overflow_max(MATCHMAKING["POOL_OVERFLOW_MAX"])
+MATCHMAKING["POOL_OVERFLOW_MAX"] = POOL_POLICY.resolve_overflow_max(MATCHMAKING["POOL_OVERFLOW_MAX"], default=0)
 MATCHMAKING["STARVED_ADMIT_S"] = POOL_POLICY.resolve_starved_s(MATCHMAKING["STARVED_ADMIT_S"])
+# Matchmaking only looks at POOL_SIZE and POOL_OVERFLOW_MAX. The public crossCheck blocks read
+# these two keys, so point them at the real numbers instead of CROWDGPT_COHORT_SIZE and
+# CROWDGPT_COHORT_MAX_OVERFLOW, which no longer change anything.
+CROSS_CHECK["COHORT_SIZE"] = MATCHMAKING["POOL_SIZE"]
+CROSS_CHECK["MAX_OVERFLOW"] = MATCHMAKING["POOL_OVERFLOW_MAX"]
 
 # Peers currently waiting for a task, with the moment they started waiting. The
 # server stamps this itself: a client cannot claim to have been starved, so the
@@ -3711,7 +3732,7 @@ def _banned_reason(request: Request) -> Optional[str]:
 # ============ MINIMUM CLIENT VERSION ============
 MIN_CLIENT_VERSION_FILE = CHECKPOINT_DIR / "min_client_version.json"
 _min_client_version = ""
-_block_unversioned = bool(_HF_DIFF.min_client_version) or os.getenv("CROWDGPT_BLOCK_UNVERSIONED", "1") == "1"
+_block_unversioned = bool(_HF_DIFF.min_client_version) or _env_bool("CROWDGPT_BLOCK_UNVERSIONED", "1")
 # Deltas must carry the 4.13 projection once the anchor has passed. The version header alone
 # is not enough: a build that omits it, or a task whose createdAt the client ignored, still
 # uploads a `plain` delta and the pool silently pairs it with an `embproj1` one. The server
@@ -5323,20 +5344,23 @@ def _activate_pool(pool: dict):
 #   * only logged-in accounts can be power users (never anonymous ip: clients),
 #   * the usual submit-time checks still apply (finite, norm clamp, token clamp, ban/quota),
 #   * the aggregation re-checks norms, clips, and the loss ratchet can still roll everything back,
-#   * ALL solo power deltas of a round are merged into ONE pseudo-pool, so however often a power user submits,
-#     the group counts once, scaled by POWER_SOLO_WEIGHT (default 0.5 = half a cross-checked pool).
+#   * every solo delta is scaled by POWER_SOLO_WEIGHT (default 1.0, the same as a cross-checked pool).
+#     In round mode all solo power deltas of a round are merged into one pseudo-pool that counts once.
+#     In online mode (the default CROWDGPT_AGG_MODE) each solo delta is applied on its own.
 POWER = {
     "SOLO_WEIGHT": min(1.0, max(0.05, _env_float("CROWDGPT_POWER_SOLO_WEIGHT", 1.0))),
     # Solo has no cross-check partner, so it is accepted after the finite/norm sanity check.
     # On by default; set CROWDGPT_POWER_SOLO_ENABLED=0 to require a peer.
-    "SOLO_ENABLED": os.getenv("CROWDGPT_POWER_SOLO_ENABLED", "1") == "1",
-    # 1 (default): a power user joins ANY compatible forming pool that already has someone in it.
-    # 0: only join a pool that their arrival completes; otherwise train solo right away (never waits).
-    "JOIN_ANY_POOL": os.getenv("CROWDGPT_POWER_JOIN_ANY_POOL", "0") == "1",
+    "SOLO_ENABLED": _env_bool("CROWDGPT_POWER_SOLO_ENABLED", "1"),
+    # Off by default, so a power user only joins a pool that their arrival completes and
+    # otherwise trains solo right away without waiting. Set CROWDGPT_POWER_JOIN_ANY_POOL=1 to
+    # let them join ANY compatible forming pool that already has someone in it.
+    "JOIN_ANY_POOL": _env_bool("CROWDGPT_POWER_JOIN_ANY_POOL", "0"),
 }
 POWER_POOL_ID = "power_solo"
 
-# A delta with no partner has no second opinion: it is discarded, never down-weighted.
+# In an ordinary cross-check pool a delta with no partner has no second opinion, so it is discarded.
+# Power solo and adaptive solo deltas are the exceptions and have their own checks.
 
 def _is_power_client(client_key: str) -> bool:
     uid = _user_id_from_key(client_key)
@@ -7925,7 +7949,7 @@ HF_UPLOAD_MIN_INTERVAL_S = max(60.0, _env_float("CROWDGPT_HF_UPLOAD_MIN_MINUTES"
 HF_RETRY_BASE_S = max(60.0, _env_float("CROWDGPT_HF_RETRY_BASE_SECONDS", 300.0))
 HF_RETRY_MAX_S = max(HF_RETRY_BASE_S, _env_float("CROWDGPT_HF_RETRY_MAX_SECONDS", 1800.0))
 _last_periodic_hf_attempt = 0.0
-BLOCK_COORDINATOR_WEIGHT_STREAMS = os.getenv("CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS", "0") == "1"
+BLOCK_COORDINATOR_WEIGHT_STREAMS = _env_bool("CROWDGPT_BLOCK_COORDINATOR_WEIGHT_STREAMS", "0")
 _HF_UPLOAD_TIMESTAMPS = {"fp32": 0.0, "ema": 0.0}
 _HF_PUBLISHED_EMA = {"step": 0, "updates": 0, "mode": None}
 _HF_UPLOAD_STATE = {
@@ -10161,7 +10185,7 @@ def anchor_state_now() -> dict:
 def outer_momentum() -> float:
     """Configured outer momentum for the round, re-read each time.
 
-    ``CROWDGPT_OUTER_MOMENTUM`` is the DiLoCo beta (default 0.7, overridable via the
+    ``CROWDGPT_OUTER_MOMENTUM`` is the DiLoCo beta (default 0.5, overridable via the
     ``CROWDGPT_OUTER_MOMENTUM`` environment variable).  The buffer below is a disk memmap
     so the carried gradient survives a restart under the same schedule, and auto-zeros
     whenever ``momentum``, ``TARGET_LR``, or ``ONLINE_STEP_TOKENS`` changes.
@@ -12008,6 +12032,26 @@ def release_task(request: Request, taskId: str):
         raise HTTPException(status_code=409, detail="already_submitted")
     return {"status": "ok", "released": status == "released"}
 
+def _client_max_round_hours(round_elapsed_hours: float, now: float) -> float:
+    """The round hour by which a polling client should be done.
+
+    An admin force_end_at pulls it in, the same way _round_time_left_s does for task refusal."""
+    time_left = round_state["round_duration_hours"] - round_elapsed_hours
+    if time_left < 0.25:
+        client_max = round_state["round_duration_hours"]
+    else:
+        client_max = round_elapsed_hours + ROUND_CONFIG["TARGET_SUBMISSION_HOURS"]
+    forced = round_state.get("force_end_at")
+    if forced is not None:
+        try:
+            forced_left_h = (float(forced) - now) / 3600.0
+        except (TypeError, ValueError):
+            forced_left_h = float("inf")
+        if math.isfinite(forced_left_h):
+            # A forced end that is already past must not send a budget that lies behind now.
+            client_max = min(client_max, round_elapsed_hours + max(0.0, forced_left_h))
+    return client_max
+
 @app.get("/fl/round_status")
 def get_round_status(request: Request):
     _reason = _banned_reason(request)
@@ -12022,8 +12066,7 @@ def get_round_status(request: Request):
                 _persist_round_state()
     in_cooldown = (time.time() - round_state["last_aggregation_time"]) < ROUND_CONFIG["AGGREGATION_COOLDOWN_SEC"]
     round_elapsed_hours = (time.time() - round_state["round_start_time"]) / 3600
-    time_left = round_state["round_duration_hours"] - round_elapsed_hours
-    client_max_round = round_state["round_duration_hours"] if time_left < 0.25 else round_elapsed_hours + ROUND_CONFIG["TARGET_SUBMISSION_HOURS"]
+    client_max_round = _client_max_round_hours(round_elapsed_hours, time.time())
     with pool_lock:
         mm = {"poolSize": MATCHMAKING["POOL_SIZE"], "activePools": len(pools),
             "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
@@ -12064,7 +12107,8 @@ def get_round_status(request: Request):
                      "hfLag": max(0, int(global_step) - int(hf_revision_global_step)) if current_hf_revision else None,
                      "hfStaleSteps": HF_STALE_STEPS},
         "minClientVersion": _min_client_version or None, "hfPatchMode": _HF_DIFF.mode,
-        "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
+        "cohortSize": MATCHMAKING["POOL_SIZE"],
+        "maxCohortSize": POOL_POLICY.hard_cap(MATCHMAKING["POOL_SIZE"], MATCHMAKING["POOL_OVERFLOW_MAX"]),
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
         "refusals": refusals, "denseDeltaPolicy": DENSE_DELTA_POLICY, "denseDeltas": dense_senders,
         "objectiveGate": objective_gate_state(), "anchor": anchor_state_now()}
@@ -14854,7 +14898,8 @@ async def startup():
                     f"training cycle is not discarded for it; it is recorded in the delta "
                     f"metadata and listed under denseDeltas in /fl/round_status.")
     log.info(f"👥 Matchmaking: pool_size={MATCHMAKING['POOL_SIZE']} "
-             f"overflow={MATCHMAKING['POOL_OVERFLOW_MAX']} (duos only) "
+             f"overflow={MATCHMAKING['POOL_OVERFLOW_MAX']}"
+             f"{' (duos only)' if MATCHMAKING['POOL_OVERFLOW_MAX'] == 0 else ''} "
              f"ticket_ttl={MATCHMAKING['POOL_TIMEOUT_S']}s "
              f"complete_by={MATCHMAKING['POOL_COMPLETE_S']}s")
     _gcfg = globals().get("_get_adaptive_cfg")
@@ -14934,7 +14979,7 @@ def main():
     log.info(f"🔧 Threads: cpu={os.cpu_count()} torch={torch.get_num_threads()} active={_th.active_count()} "
              f"nproc_soft={_np}")
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info",
-                access_log=os.environ.get("CROWDGPT_ACCESS_LOG", "1") == "1")
+                access_log=_env_bool("CROWDGPT_ACCESS_LOG", "1"))
 
 
 if __name__ == "__main__":
