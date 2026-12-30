@@ -4,6 +4,12 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.45 - 2026-12-30
+
+### New
+- Added optional auxiliary binary dataset pool mixing through `CROWDGPT_AUX_DATASET_REPO_ID` and `CROWDGPT_AUX_POOL_PROB` (disabled when unset or `0.0`), with an independent auxiliary chunk discovery/permutation/pointer, persisted per-pool dataset metadata, identical `datasetConfig` for every cohort member and graceful fallback to the primary dataset. Rebased from draft PR #194 by drluc1.
+- Added `CROWDGPT_POWER_SOLO_MATHMIX=1` so a power user's solo pool always trains on the auxiliary dataset (defaulting to `CrowdGPT/CrowdGPT-v2-MathMix-10B` when `CROWDGPT_AUX_DATASET_REPO_ID` is unset) without joining public pools or moving the primary network dataset. `auxDataset.powerSolo` is exposed in the dataset telemetry.
+
 ## 3.44 - 2026-12-30
 
 ### Fixed
