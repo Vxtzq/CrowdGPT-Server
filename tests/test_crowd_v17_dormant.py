@@ -67,8 +67,8 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
             "MODEL_CONFIG": dict(self.presets["v1.6"]),
         }
         _load((
-            "_normalize_model_version", "_is_v17_config", "_v17_effective_layers",
-            "_v17_param_layout", "calculate_model_size", "flat_ln_slices",
+            "_normalize_model_version", "_is_v17_config", "_is_v18_config", "_is_v17_family_config",
+            "_v17_effective_layers", "_v17_param_layout", "calculate_model_size", "flat_ln_slices",
             "flat_residual_out_slices", "flat_extra_scaled_slices",
             "residual_init_gain", "expected_init_norm", "flat_norm", "build_init_weights",
         ), self.ns)
@@ -82,8 +82,10 @@ class CrowdV17ConfigAndInitTests(unittest.TestCase):
         self.assertEqual(norm("V1.6"), "v1.6")
         self.assertEqual(norm("1.7"), "v1.7")
         self.assertEqual(norm("v1.7"), "v1.7")
+        self.assertEqual(norm("1.8"), "v1.8")
+        self.assertEqual(norm("v1.8"), "v1.8")
         with self.assertRaises(ValueError):
-            norm("v1.8")
+            norm("v1.9")
 
     def test_missing_model_flag_selects_v17_repos_and_explicit_v16_still_works(self):
         names = {"MODEL_VERSION", "HF_REPO_ID", "DATASET_REPO_ID"}

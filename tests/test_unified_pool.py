@@ -167,7 +167,7 @@ def _hw(backend="CUDA", gpu="NVIDIA GeForce RTX 4090", cc="sm_89", autocast="bf1
 class UnifiedPoolConfigTests(unittest.TestCase):
     def test_server_defaults_unified_pool_on_for_v17_and_off_for_v16(self):
         self.assertIn('os.getenv("CROWDGPT_UNIFIED_POOL")', SOURCE)
-        self.assertIn('UNIFIED_POOL = (MODEL_VERSION == "v1.7")', SOURCE)
+        self.assertIn('UNIFIED_POOL = (MODEL_VERSION in ("v1.7", "v1.8"))', SOURCE)
         self.assertIn('CROWDGPT_SPEED_MATCH_MAX_RATIO', SOURCE)
         # Execute the actual top-level env-parsing block from server.py across all combinations
         lines = SOURCE.splitlines()
@@ -175,8 +175,10 @@ class UnifiedPoolConfigTests(unittest.TestCase):
         block = "\n".join(lines[i0 : i0 + 7])
         for mv, env_val, expected in (
             ("v1.7", "", True),
+            ("v1.8", "", True),
             ("v1.6", "", False),
             ("v1.7", "0", False),
+            ("v1.8", "0", False),
             ("v1.7", "false", False),
             ("v1.6", "1", True),
             ("v1.6", "on", True),

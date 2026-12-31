@@ -114,7 +114,7 @@ except ImportError:
 from crowdgpt_server.anchor_step import (anchor_state as _anchor_state, resolve_every as _resolve_anchor_every,
                          should_anchor as _should_anchor)
 from crowdgpt_server.outer_step import nesterov_update as _outer_nesterov_update, resolve_momentum as _resolve_outer_momentum, \
-    streaming_scales as _outer_scales, buffer_bytes as _outer_buffer_bytes
+    resolve_mla_alpha as _resolve_outer_mla_alpha, streaming_scales as _outer_scales, buffer_bytes as _outer_buffer_bytes
 from crowdgpt_server import pool_policy as POOL_POLICY
 from crowdgpt_server import adaptive_replication as ADAPTIVE_POLICY
 from crowdgpt_server import canary as CANARY_POLICY
@@ -145,13 +145,15 @@ def _env_bool(name, default):
     return bool(default)
 
 def _normalize_model_version(raw: Optional[str]) -> str:
-    """Default to Crowd-v1.7. Legacy runs must explicitly select v1.6."""
+    """Default to Crowd-v1.7. Legacy v1.6 or canary v1.8 runs must select explicitly."""
     v = (raw or "").strip().lower() or "v1.7"
     if v in ("1.6", "v1.6"):
         return "v1.6"
     if v in ("1.7", "v1.7"):
         return "v1.7"
-    raise ValueError(f"Unsupported CROWDGPT_MODEL_VERSION={raw!r} (expected 'v1.6' or 'v1.7')")
+    if v in ("1.8", "v1.8"):
+        return "v1.8"
+    raise ValueError(f"Unsupported CROWDGPT_MODEL_VERSION={raw!r} (expected 'v1.6', 'v1.7', or 'v1.8')")
 
 def _resolve_state_dir(base_dir: Path, model_version: str, env_override: str = "", data_root: str = "") -> Path:
     """Isolate non-v1.6 training state under ``runs/<version>`` so flipping CROWDGPT_MODEL_VERSION
@@ -369,7 +371,8 @@ HF_TOKEN = ""
 # (README, docker-compose.yml).
 HF_TOKEN = HF_TOKEN or os.getenv("HF_TOKEN", "")
 HF_REPO_ID = os.getenv("CROWDGPT_HF_REPO_ID") or (
-    "CrowdGPT/Crowd-v1.7" if MODEL_VERSION != "v1.6" else "Vxtzq/Crowd-v1.6"
+    "CrowdGPT/Crowd-v1.8-cand1" if MODEL_VERSION == "v1.8"
+    else ("CrowdGPT/Crowd-v1.7" if MODEL_VERSION != "v1.6" else "Vxtzq/Crowd-v1.6")
 )
 DATASET_REPO_ID = os.getenv("CROWDGPT_DATASET_REPO_ID") or (
     "CrowdGPT/CrowdGPT-v2-600B" if MODEL_VERSION != "v1.6" else "Vxtzq/CrowdGPT"
@@ -473,6 +476,9 @@ CROWDGPT_OUTER_MOMENTUM = 0.5
 # overshoot on wte.
 # Override via CROWDGPT_WTE_OUTER_MOMENTUM (float in [0, 0.99], or "inherit" to match trunk).
 CROWDGPT_WTE_OUTER_MOMENTUM = 0.0
+# Trunk-only Momentum Lookahead (MLA) async staleness compensation:
+# d_eff = d + alpha * (d - d_prev) on trunk params [wte_end:]. Off (0.0) on v1.6/v1.7; 0.9 on v1.8.
+CROWDGPT_OUTER_MLA_ALPHA = 0.9 if MODEL_VERSION == "v1.8" else 0.0
 
 # Disk-backed weight averaging (EMA) of weights + engram for clean evals/releases.
 # Default mode is continuous-time EDM2 PowerEMA (Karras et al. 2024): over any batched disk
@@ -487,6 +493,7 @@ CROWDGPT_WTE_OUTER_MOMENTUM = 0.0
 # to disable.
 CROWDGPT_WEIGHT_EMA_MODE = "power"
 CROWDGPT_WEIGHT_EMA_POWER_GAMMA = 64.0
+CROWDGPT_V18_WEIGHT_EMA_POWER_GAMMA = 16.97
 CROWDGPT_WEIGHT_EMA_DECAY = 0.95
 # Minimum accumulated effective step fraction before streaming an EMA disk pass in online
 # mode (0.5 = ~25M-90M tokens / ~10 pools; cuts disk I/O ~10x via right-endpoint batching).
@@ -675,9 +682,27 @@ if ENGRAM_CODEC_POLICY not in ("prefer", "reject"): ENGRAM_CODEC_POLICY = "prefe
 def _is_v17_config(cfg: Optional[dict]) -> bool:
     if not cfg:
         return False
-    arch = str(cfg.get("architecture") or "")
-    mv = str(cfg.get("modelVersion") or "").lower()
-    return arch in ("CrowdV17", "CrowdV18") or mv.startswith(("v1.7", "v1.8")) or "numCoreLayers" in cfg
+    arch = str(cfg.get("architecture") or "").strip()
+    if arch:
+        return arch == "CrowdV17"
+    ver = str(cfg.get("modelVersion") or "").strip().lower()
+    if ver == "v1.8" or ver.startswith("v1.8-"):
+        return False
+    return ver == "v1.7" or ver.startswith("v1.7-") or ("numCoreLayers" in cfg)
+
+
+def _is_v18_config(cfg: Optional[dict]) -> bool:
+    if not cfg:
+        return False
+    arch = str(cfg.get("architecture") or "").strip()
+    if arch:
+        return arch == "CrowdV18"
+    ver = str(cfg.get("modelVersion") or "").strip().lower()
+    return ver == "v1.8" or ver.startswith("v1.8-")
+
+
+def _is_v17_family_config(cfg: Optional[dict]) -> bool:
+    return _is_v17_config(cfg) or _is_v18_config(cfg)
 
 MODEL_PRESETS = {
     "v1.6": {
@@ -708,6 +733,46 @@ MODEL_PRESETS = {
             "gatedDeltaNet": True, "loopedTransformer": True,
             "multiTokenPrediction": True, "valueResidual": True,
             "engram23Gram": True,
+        },
+    },
+    "v1.8": {
+        "modelVersion": "v1.8",
+        "architecture": "CrowdV18",
+        "vocabSize": 65536, "dim": 1536, "nLayers": 20,
+        "numEntryLayers": 6, "numCoreLayers": 8, "numExitLayers": 6,
+        "numLoops": 2, "maxLoops": 2, "effectiveLayers": 28,
+        "nHeads": 16, "nKvHeads": 4, "headDim": 96,
+        "maxSeqLen": 4096,
+        "mlpAct": "relu2", "mlpHidden": 6528,
+        "mlpEntryWidths": [6528, 6528, 4864, 4864, 4864, 4864],
+        "mlpCoreWidths": [8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192],
+        "mlpExitWidths": [4864, 4864, 4864, 4864, 6528, 6528],
+        "ropeTheta": 50000.0, "rmsNormEps": 1e-6,
+        "qkNorm": True, "useLoopFilm": True, "useValueResidual": True,
+        "v0RmsNorm": True, "embScale": 1.0,
+        "loopCore": True, "loopAnchors": True, "muddBoundaries": True,
+        "attnGateHeadwise": True, "attnGateBias": 2.0,
+        "useDeltanet": True, "deltanetFullEvery": 4, "deltanetChunkSize": 64,
+        "deltanetBetaScale": 1.90, "deltanetS0Rank": 8, "deltanetS0MaxFrob": 2.2,
+        "deltanetConv": 4, "deltanetConvSilu": True, "deltanetMomentum": True,
+        "loopDistillWeight": 0.25, "mtpWeight": 0.0, "zLossWeight": 1e-4,
+        "chunkedCeTokens": 1024,
+        "engramBuckets": 683593, "engramDim": 512, "engramLayer": 2,
+        "ctxEngram": True, "ctxEngramBias": -2.0, "engramMode": "2only", "engramN1Canon": True,
+        "innerOptimizer": "normuon",
+        "muonLrScale": 1.25 / 1.40, "muonWeightDecay": 0.03,
+        "muonNsMode": "polar_express", "muonCautiousWd": True,
+        "adamBeta2": 0.999,
+        "embShared": float(os.getenv("CROWDGPT_EMB_SHARED", "0.1")),
+        "weightTying": True,
+        "features": {
+            "groupedQueryAttention": True, "rotaryPositionEmbedding": True,
+            "relu2CoreRealloc": True, "weightTying": True, "chunkedAttention": True,
+            "gatedDeltaNetV18": True, "loopedTransformer": True,
+            "muddBoundaries": True, "v0RmsNorm": True, "headwiseAttnGate": True,
+            "loopSelfDistillation": True, "valueResidual": True,
+            "contextGatedEngram2Only": True, "engramN1Canon": True,
+            "norMuonPolarExpressCwd": True, "onlineMlaLookahead": True,
         },
     },
 }
@@ -757,7 +822,9 @@ def _v17_effective_layers(cfg: dict) -> int:
     n_entry = int(cfg.get("numEntryLayers", 6))
     n_core = int(cfg.get("numCoreLayers", 8))
     n_exit = int(cfg.get("numExitLayers", 6))
-    n_loops = int(cfg.get("numLoops", 2))
+    n_loops = max(1, int(cfg.get("numLoops", 2)))
+    if cfg.get("maxLoops") is not None:
+        n_loops = min(n_loops, max(1, int(cfg["maxLoops"])))
     return n_entry + n_core * n_loops + n_exit
 
 
@@ -864,7 +931,208 @@ def _v17_param_layout(cfg: dict):
     return out
 
 
+def _v18_beta_bias_for_scale(beta_scale: float, base_bias: float = -1.6) -> float:
+    p_target = (1.0 / (1.0 + math.exp(-float(base_bias)))) / float(beta_scale)
+    p_target = min(max(p_target, 1e-6), 1.0 - 1e-6)
+    return math.log(p_target / (1.0 - p_target))
+
+
+def _v18_resolve_widths(spec, n: int, default_w: int, default_tuple: tuple) -> list:
+    if spec is None:
+        if len(default_tuple) == n and default_w == 6528:
+            ws = list(default_tuple)
+        else:
+            ws = [int(default_w)] * n
+    elif isinstance(spec, (int, float)):
+        ws = [int(spec)] * n
+    else:
+        ws = [int(v) for v in spec]
+    if len(ws) != n:
+        raise ValueError(f"Expected {n} MLP widths, got {len(ws)} ({ws!r})")
+    if any(w <= 0 for w in ws):
+        raise ValueError(f"MLP widths must be positive, got {ws!r}")
+    return ws
+
+
+def _v18_param_layout(cfg: dict):
+    """Exact flat parameter walk matching ``CrowdV18.core_named_parameters()``."""
+    d = int(cfg["dim"])
+    default_h = int(cfg.get("mlpHidden", 6528))
+    mlp_act = str(cfg.get("mlpAct", "relu2") or "relu2").strip().lower()
+    hd = int(cfg["headDim"])
+    nh = int(cfg["nHeads"])
+    nkv = int(cfg["nKvHeads"])
+    n_entry = int(cfg.get("numEntryLayers", 6))
+    n_core = int(cfg.get("numCoreLayers", 8))
+    n_exit = int(cfg.get("numExitLayers", 6))
+    max_loops = max(1, int(cfg.get("maxLoops", 2)))
+    num_loops = max(1, min(int(cfg.get("numLoops", 2)), max_loops))
+    use_film = bool(cfg.get("useLoopFilm", True))
+    use_vres = bool(cfg.get("useValueResidual", True))
+    qk_norm = bool(cfg.get("qkNorm", True))
+    loop_core = bool(cfg.get("loopCore", True))
+    loop_anchors = bool(cfg.get("loopAnchors", True) and loop_core)
+    mudd_boundaries = bool(cfg.get("muddBoundaries", True))
+    attn_gate_hw = bool(cfg.get("attnGateHeadwise", True))
+    attn_gate_bias = float(cfg.get("attnGateBias", 2.0))
+    use_dn = bool(cfg.get("useDeltanet", True))
+    dn_every = max(1, int(cfg.get("deltanetFullEvery", 4)))
+    beta_scale = float(cfg.get("deltanetBetaScale", 1.90))
+    b_init = _v18_beta_bias_for_scale(beta_scale, -1.6)
+    s0_rank = int(cfg.get("deltanetS0Rank", 8))
+    if s0_rank < 0 or (s0_rank > 0 and (s0_rank % 2) != 0):
+        raise ValueError(f"deltanetS0Rank must be 0 or a positive even integer, got {s0_rank}")
+    gdn_conv = int(cfg.get("deltanetConv", 4))
+    gdn_momentum = bool(cfg.get("deltanetMomentum", True))
+    eng_buckets = int(cfg.get("engramBuckets", 683593))
+    eng_dim = int(cfg.get("engramDim", 512))
+    ctx_eng_bias = float(cfg.get("ctxEngramBias", -2.0))
+
+    entry_ws = _v18_resolve_widths(cfg.get("mlpEntryWidths"), n_entry, default_h, (6528, 6528, 4864, 4864, 4864, 4864))
+    core_ws = _v18_resolve_widths(cfg.get("mlpCoreWidths"), n_core, default_h, (8192,) * 8)
+    exit_ws = _v18_resolve_widths(cfg.get("mlpExitWidths"), n_exit, default_h, (4864, 4864, 4864, 4864, 6528, 6528))
+
+    out = []
+    off = 0
+
+    def _add(n: int, kind: str, val: float = 0.0):
+        nonlocal off
+        out.append((off, n, kind, val))
+        off += n
+
+    # 1. embed_tokens.weight (strictly index 0)
+    _add(int(cfg["vocabSize"]) * d, "rand")
+
+    def _add_block(is_core: bool, is_dn: bool, accept_vres: bool, h_mlp: int):
+        # Direct nn.Parameter attributes on _v18_Block first:
+        if is_core and use_film:
+            _add(max_loops * d, "const", 0.0)        # loop_film_attn
+            _add(max_loops * d, "const", 0.0)        # loop_film_mlp
+        if (not is_dn) and use_vres and accept_vres:
+            _add(max_loops if (is_core and loop_core) else 1, "const", 0.5)
+        if (not is_dn) and attn_gate_hw:
+            _add((max_loops * nh) if (is_core and loop_core) else nh, "const", attn_gate_bias)
+        # Child modules on _v18_Block:
+        _add(d, "const", 1.0)                        # norm1.weight
+        _add(d, "const", 1.0)                        # norm2.weight
+        qkv_d = nh * hd
+        if is_dn:
+            per_loop_ab = is_core and loop_core
+            if per_loop_ab:
+                for _ in range(max_loops):
+                    _add(nh, "const", 2.8)           # ab_bias[lp, :nh]
+                    _add(nh, "const", b_init)        # ab_bias[lp, nh:]
+            if s0_rank > 0:
+                m = s0_rank // 2
+                s0_gain = (hd ** -0.5) / 0.02
+                for _ in range(max_loops * nh):      # s0_a: [:m] ~ N(0, hd^-0.5), [m:] = 0
+                    _add(m * hd, "scaled", s0_gain)
+                    _add(m * hd, "const", 0.0)
+                for _ in range(max_loops * nh):      # s0_b: [:m] = 0, [m:] ~ N(0, hd^-0.5)
+                    _add(m * hd, "const", 0.0)
+                    _add(m * hd, "scaled", s0_gain)
+            if gdn_conv == 4:
+                c_conv = 3 * qkv_d
+                _add(c_conv, "const", 1.0)           # conv_w[0]
+                _add(3 * c_conv, "const", 0.0)       # conv_w[1:4]
+                _add(c_conv, "const", 0.0)           # conv_b
+            if gdn_momentum:
+                _add(max_loops * 2 * nh, "const", 0.0)  # mom_p
+            _add(qkv_d * d, "rand")                  # deltanet.q_proj.weight
+            _add(qkv_d * d, "rand")                  # deltanet.k_proj.weight
+            _add(qkv_d * d, "rand")                  # deltanet.v_proj.weight
+            _add(qkv_d * d, "rand")                  # deltanet.g_proj.weight
+            _add(nh * d, "rand")                     # deltanet.alpha_proj.weight
+            if not per_loop_ab:
+                _add(nh, "const", 2.8)
+            _add(nh * d, "rand")                     # deltanet.beta_proj.weight
+            if not per_loop_ab:
+                _add(nh, "const", b_init)
+            _add(hd, "const", 1.0)                   # deltanet.o_norm.weight
+            _add(d * qkv_d, "res")                   # deltanet.proj.weight
+        else:
+            _add(qkv_d * d, "rand")                  # q_proj.weight
+            _add((nkv * hd) * d, "rand")             # k_proj.weight
+            _add((nkv * hd) * d, "rand")             # v_proj.weight
+            _add(d * qkv_d, "res")                   # o_proj.weight
+            if qk_norm:
+                _add(hd, "const", 1.0)               # q_norm.weight
+                _add(hd, "const", 1.0)               # k_norm.weight
+            if attn_gate_hw:
+                _add(nh * d, "rand")                 # o_gate.weight
+        if mlp_act == "relu2":
+            _add(h_mlp * d, "rand")                  # up_proj.weight
+            _add(d * h_mlp, "res")                   # down_proj.weight
+        else:
+            _add(h_mlp * d, "rand")                  # gate_proj.weight
+            _add(h_mlp * d, "rand")                  # up_proj.weight
+            _add(d * h_mlp, "res")                   # down_proj.weight
+
+    # 2. entry_blocks, core_blocks, exit_blocks
+    for i in range(n_entry):
+        _add_block(False, False, i > 0, entry_ws[i])
+    for i in range(n_core):
+        is_dn = use_dn and ((i + 1) % dn_every != 0)
+        _add_block(True, is_dn, True, core_ws[i])
+    for i in range(n_exit):
+        _add_block(False, False, True, exit_ws[i])
+
+    # 3. loop_cond (+ loop_alpha_vec & scalar core anchors)
+    _add(max_loops * d, "const", 0.0)                # loop_cond.loop_emb
+    if loop_core and max_loops >= 2:
+        _add((max_loops - 1) * d, "const", 0.8)      # loop_cond.loop_alpha_vec
+    else:
+        _add(max_loops, "const", 0.8)                # loop_cond.loop_alpha
+    if loop_anchors:
+        _add(n_core * max_loops, "const", 1.0)       # loop_cond.core_resid_lambda
+        _add(n_core * max_loops, "const", 0.0)       # loop_cond.core_x0_lambda
+    _add(d, "const", 1.0)                            # loop_cond.loop_norm.weight
+
+    # 4. mudd_boundaries generators (L1..L{K-1} + PostCore)
+    if mudd_boundaries:
+        cur_j = 1
+        mudd_js = []
+        for lp in range(num_loops):
+            if lp > 0:
+                cur_j += 1
+                mudd_js.append(cur_j)
+            cur_j += n_core
+        mudd_js.append(cur_j)
+        w1_gain = (d ** -0.5) / 0.02
+        for j_cnt in mudd_js:
+            k_hid = max(16, 2 * j_cnt)
+            _add(j_cnt, "const", 0.0)                # mudd.a
+            _add(d, "const", 1.0)                    # mudd.norm.weight
+            _add(k_hid * d, "scaled", w1_gain)       # mudd.w1.weight (std=d^-0.5)
+            _add(j_cnt * k_hid, "const", 0.0)        # mudd.w2.weight (zero init)
+
+    # 5. final norm + optional untied lm_head
+    _add(d, "const", 1.0)                            # norm.weight
+    if not cfg.get("weightTying", True):
+        _add(int(cfg["vocabSize"]) * d, "rand")
+
+    # 6. optional mtp_head
+    if float(cfg.get("mtpWeight", 0.0) or 0.0) > 0.0:
+        _add(d, "const", 1.0)
+        _add(d, "const", 1.0)
+        _add(d * (2 * d), "rand")
+        _add(d, "const", 1.0)
+
+    # 7. context-gated engram core params (engram.table lives separately)
+    if eng_buckets > 0:
+        _add(d, "const", 1.0)                        # engram.w_k
+        _add(d, "const", 1.0)                        # engram.w_h
+        _add(1, "const", ctx_eng_bias)               # engram.gate_bias (-2.0)
+        _add(eng_dim, "const", 1.0)                  # engram.e_norm.weight
+        _add(d * eng_dim, "scaled", (eng_dim ** -0.5) / 0.02)  # engram.k_proj.weight
+        _add(d * eng_dim, "eng_proj", 0.5)           # engram.v_proj.weight (std=0.01)
+    return out
+
+
 def calculate_model_size(cfg: dict) -> int:
+    if _is_v18_config(cfg):
+        layout = _v18_param_layout(cfg)
+        return (layout[-1][0] + layout[-1][1]) if layout else 0
     if _is_v17_config(cfg):
         layout = _v17_param_layout(cfg)
         return (layout[-1][0] + layout[-1][1]) if layout else 0
@@ -915,6 +1183,8 @@ def flat_ln_slices(cfg: dict):
     constant biases/gates (`v_res_alpha=0.5`, `alpha_proj.bias=2.8`, `beta_proj.bias=-1.6`,
     `loop_alpha=0.8`).
     """
+    if _is_v18_config(cfg):
+        return [(off, n, val) for off, n, kind, val in _v18_param_layout(cfg) if kind == "const"]
     if _is_v17_config(cfg):
         return [(off, n, val) for off, n, kind, val in _v17_param_layout(cfg) if kind == "const"]
     d = cfg["dim"]; h = cfg.get("mlpHidden", 4 * d)
@@ -940,6 +1210,8 @@ def flat_residual_out_slices(cfg: dict):
     Same walk as flat_ln_slices, returning attention out-proj (`wo` / `o_proj` / `deltanet.proj`)
     and MLP out-proj (`w3` / `down_proj`) scaled by `1/sqrt(2*effective_layers)`.
     """
+    if _is_v18_config(cfg):
+        return [(off, n) for off, n, kind, _ in _v18_param_layout(cfg) if kind == "res"]
     if _is_v17_config(cfg):
         return [(off, n) for off, n, kind, _ in _v17_param_layout(cfg) if kind == "res"]
     d = cfg["dim"]; h = cfg.get("mlpHidden", 4 * d)
@@ -960,7 +1232,9 @@ def flat_residual_out_slices(cfg: dict):
 
 
 def flat_extra_scaled_slices(cfg: dict):
-    """(offset, numel, gain) of non-residual projections with custom init std (e.g. v1.7 engram.proj std=0.01)."""
+    """(offset, numel, gain) of non-residual projections with custom init std."""
+    if _is_v18_config(cfg):
+        return [(off, n, val) for off, n, kind, val in _v18_param_layout(cfg) if kind in ("eng_proj", "scaled")]
     if _is_v17_config(cfg):
         return [(off, n, val) for off, n, kind, val in _v17_param_layout(cfg) if kind == "eng_proj"]
     return []
@@ -968,7 +1242,7 @@ def flat_extra_scaled_slices(cfg: dict):
 
 def residual_init_gain(cfg: dict) -> float:
     """1/sqrt(2*effective_layers): the residual-output scale that keeps ||x|| flat across depth."""
-    eff_layers = _v17_effective_layers(cfg) if _is_v17_config(cfg) else cfg["nLayers"]
+    eff_layers = _v17_effective_layers(cfg) if _is_v17_family_config(cfg) else cfg["nLayers"]
     return 1.0 / math.sqrt(2.0 * max(1, eff_layers))
 
 
@@ -2519,7 +2793,7 @@ def _configured_target_lr(model_version: str) -> float:
     """Use the model default unless the operator supplied an explicit peak."""
     raw = os.getenv("CROWDGPT_TARGET_LR", "").strip()
     if not raw:
-        return 4e-4 if model_version == "v1.7" else LEGACY_CLIENT_LR
+        return 4e-4 if model_version in ("v1.7", "v1.8") else LEGACY_CLIENT_LR
     try:
         peak = float(raw)
     except ValueError:
@@ -2608,7 +2882,7 @@ if _unified_raw in ("1", "true", "yes", "on"):
 elif _unified_raw in ("0", "false", "no", "off"):
     UNIFIED_POOL = False
 else:
-    UNIFIED_POOL = (MODEL_VERSION == "v1.7")
+    UNIFIED_POOL = (MODEL_VERSION in ("v1.7", "v1.8"))
 if _BOOT_CANONICAL_OVERRIDE is not None and not _unified_raw:
     UNIFIED_POOL = (MODEL_VERSION != "v1.6")
 # Backends eligible for the unified Crowd-v1.7 pool:
@@ -4040,6 +4314,8 @@ def _parse_client_model_versions(raw: Optional[str]) -> set:
             out.add("v1.6")
         elif p in ("1.7", "v1.7"):
             out.add("v1.7")
+        elif p in ("1.8", "v1.8"):
+            out.add("v1.8")
         elif p:
             if p[0].isdigit() and "." in p:
                 out.add(f"v{p}")
@@ -7875,7 +8151,8 @@ def initialize_model():
     # Distinct seed from build_init_weights() (seed 42) so the first 151,669 engram
     # rows do not start bit-for-bit identical to wte.weight.
     torch.manual_seed(43)
-    engram_init_std = 0.01 if _is_v17_config(MODEL_CONFIG) else 0.02
+    _is_v17_fam = globals().get("_is_v17_family_config") or globals().get("_is_v17_config")
+    engram_init_std = 0.01 if (callable(_is_v17_fam) and _is_v17_fam(MODEL_CONFIG)) else 0.02
     global_engram_weights = (torch.randn(ENG_PARAMS) * engram_init_std).float()
     wn = flat_norm(global_weights)
     exp = expected_init_norm(MODEL_CONFIG)
@@ -8546,7 +8823,8 @@ def upload_to_huggingface(retries: int = 3, *, intermediate: bool = False) -> bo
                             "engramLayer", "mtpWeight", "zLossWeight", "embShared",
                         )
                         if k in mc_snap
-                    } if _is_v17_config(mc_snap) else {}),
+                    } if _is_v17_family_config(mc_snap) else {}),
+                    **({"outerMlaAlpha": outer_mla_alpha()} if _is_v18_config(mc_snap) else {}),
                     "globalStep": step_snap, "modelSize": model_size_snap, "engramParams": eng_params_snap,
                     **wsd_snap,
                     "weightEmaUploaded": bool(_want_ema),
@@ -9008,6 +9286,21 @@ def _finish_with_loss_check(step_before: int) -> bool:
                                 if _om_meta.exists(): _om_meta.unlink()
                             except Exception as e:
                                 log.warning(f"could not remove {_omf.name} on rollback: {e}")
+                        _rst_mla = globals().get("_reset_outer_mla")
+                        if callable(_rst_mla):
+                            _rst_mla("rollback")
+                        else:
+                            _mlaf = globals().get("OUTER_MLA_PREV_FILE")
+                            if _mlaf is not None:
+                                try:
+                                    if _mlaf.exists(): _mlaf.unlink()
+                                    _mla_meta = _mlaf.with_suffix(".meta.json")
+                                    if _mla_meta.exists(): _mla_meta.unlink()
+                                except Exception as e:
+                                    log.warning(f"could not remove {_mlaf.name} on rollback: {e}")
+                            if isinstance(_outer, dict):
+                                _outer.pop("mla_prev", None)
+                                _outer.pop("mla_has_prev", None)
                         _rst_ema = globals().get("_reset_weight_ema")
                         if callable(_rst_ema): _rst_ema()
                         _rst_dig = globals().get("_reset_round_base_digest")
@@ -10432,6 +10725,12 @@ def outer_momentum() -> float:
     return _resolve_outer_momentum(raw if (raw is not None and raw != "") else CROWDGPT_OUTER_MOMENTUM)
 
 
+def outer_mla_alpha() -> float:
+    """Configured trunk-only Momentum Lookahead (MLA) factor ``alpha`` in ``[0.0, 2.0]``."""
+    raw = os.getenv("CROWDGPT_OUTER_MLA_ALPHA")
+    return _resolve_outer_mla_alpha(raw if (raw is not None and raw != "") else CROWDGPT_OUTER_MLA_ALPHA)
+
+
 def wte_outer_momentum() -> float:
     """Outer momentum for the leading ``wte`` embedding slice.
 
@@ -10529,16 +10828,27 @@ def _apply_base_deltas_banded(weights: torch.Tensor, grad_buf: Optional[torch.Te
                               validated: list, model_size: int, lr: float, wd: float,
                               applied_pw: float, mom: float, wte_mom: float, wte_end: int,
                               oscale: Optional[dict], wte_oscale: Optional[dict],
-                              lock=None, band_params: int = _AGG_BAND_PARAMS):
+                              lock=None, band_params: int = _AGG_BAND_PARAMS,
+                              mla_prev_buf: Optional[torch.Tensor] = None,
+                              mla_alpha: float = 0.0,
+                              mla_has_prev: bool = False,
+                              mla_next_buf: Optional[torch.Tensor] = None,
+                              mla_status: Optional[dict] = None):
     """Fused single-pass sequential band aggregation of all validated base deltas.
 
     Accumulates all deltas in a batch into one reusable 16 MB fp32 band buffer outside
-    ``weights_lock``, then touches ``global_weights[b0:b1]`` and disk-backed ``grad_buf[b0:b1]``
-    once sequentially (fusing pre-norm, momentum carry/decay, weight decay, update, and
-    post-norm). Eliminates N x 40M scattered ``index_add_`` writes directly into the 2.45 GiB
-    ``OUTER_MOMENTUM_FILE`` memmap and keeps peak temporary RAM under ~30 MB.
+    ``weights_lock``, optionally applies trunk-only Momentum Lookahead
+    (``d_eff = d + alpha * (d - d_prev)`` on ``[wte_end:]``), then touches
+    ``global_weights[b0:b1]`` and disk-backed ``grad_buf[b0:b1]`` once sequentially
+    (fusing pre-norm, momentum carry/decay, weight decay, update, and post-norm).
+
+    When ``mla_next_buf`` is supplied, updated normalized trunk deltas are written to
+    the staging buffer rather than mutating ``mla_prev_buf`` in place, so a failed
+    post-step norm sanity check never corrupts the previous step's MLA state.
     """
     decoupled_wte = (grad_buf is not None and wte_end > 0 and abs(wte_mom - mom) > 1e-9)
+    mla_out_buf = mla_next_buf if mla_next_buf is not None else mla_prev_buf
+    mla_requested = (mla_out_buf is not None and float(mla_alpha) > 0.0)
     wd_scale = (1.0 - lr * wd * applied_pw) if wd > 0.0 else 1.0
     if grad_buf is not None:
         if not decoupled_wte and "decay" not in oscale:
@@ -10553,24 +10863,32 @@ def _apply_base_deltas_banded(weights: torch.Tensor, grad_buf: Optional[torch.Te
     engram_specs = []
     total_applied = 0
     total_tokens = 0
+    active_pw = 0.0
+    if isinstance(mla_status, dict):
+        mla_status["wrote"] = False
     try:
-        for pool_id, path, weight, df, eff, _pw in validated:
+        for pool_id, path, weight, df, eff, pw in validated:
             try:
                 if weight > 0:
                     reader = _open_base_delta_band_reader(df)
-                    active_readers.append((reader, eff, pool_id, path))
+                    active_readers.append((reader, eff, pool_id, path, float(pw) * float(weight)))
                     engram_specs.append((path, df, weight, eff))
+                    active_pw += float(pw) * float(weight)
                 total_applied += 1
                 total_tokens += df.tokens
             except Exception as e:
                 log.error(f"Failed to open band reader for {path} (pool {pool_id}): {e}")
                 import traceback; traceback.print_exc()
 
+        use_mla = (mla_requested and bool(active_readers) and active_pw > 0.0)
+        mla_skip_wte = (use_mla and wte_end > 0 and wte_mom <= 0.0)
+
         bands = []
         step = max(1, int(band_params))
+        split_wte = decoupled_wte or mla_skip_wte
         for b0 in range(0, model_size, step):
             b1 = min(model_size, b0 + step)
-            if decoupled_wte and b0 < wte_end < b1:
+            if split_wte and b0 < wte_end < b1:
                 bands.append((b0, wte_end))
                 bands.append((wte_end, b1))
             else:
@@ -10578,9 +10896,14 @@ def _apply_base_deltas_banded(weights: torch.Tensor, grad_buf: Optional[torch.Te
 
         max_band = max((b1 - b0 for b0, b1 in bands), default=0)
         acc_full = torch.empty(max_band, dtype=torch.float32) if max_band > 0 else torch.empty(0, dtype=torch.float32)
+        mla_cur_full = torch.empty(max_band, dtype=torch.float32) if (use_mla and max_band > 0) else None
         pre_norm_sq = 0.0
         norm_sq = 0.0
         wte_was_zeroed = bool(_OUTER.get("wte_zeroed"))
+        inv_pw = (1.0 / active_pw) if use_mla else 0.0
+        a_mla = float(mla_alpha) if use_mla else 0.0
+        mla_wrote_any = False
+        mla_had_reader_failure = False
 
         for b0, b1 in bands:
             cnt = b1 - b0
@@ -10588,7 +10911,7 @@ def _apply_base_deltas_banded(weights: torch.Tensor, grad_buf: Optional[torch.Te
             acc.zero_()
             if active_readers:
                 failed = None
-                for i_r, (reader, eff, pool_id, path) in enumerate(active_readers):
+                for i_r, (reader, eff, pool_id, path, _rpw) in enumerate(active_readers):
                     try:
                         reader.accumulate_band(b0, b1, acc, eff)
                     except Exception as e:
@@ -10602,6 +10925,18 @@ def _apply_base_deltas_banded(weights: torch.Tensor, grad_buf: Optional[torch.Te
                         failed.add(i_r)
                 if failed is not None:
                     active_readers = [r for i_r, r in enumerate(active_readers) if i_r not in failed]
+                    active_pw = sum(r[4] for r in active_readers)
+                    inv_pw = (1.0 / active_pw) if active_pw > 0.0 else 0.0
+                    mla_had_reader_failure = True
+
+            if use_mla and not (mla_skip_wte and b1 <= wte_end):
+                if active_readers and active_pw > 0.0:
+                    d_bar = mla_cur_full[:cnt]
+                    torch.mul(acc, inv_pw, out=d_bar)
+                    if mla_has_prev and mla_prev_buf is not None:
+                        acc.mul_(1.0 + a_mla).add_(mla_prev_buf[b0:b1], alpha=-(a_mla * active_pw))
+                    mla_out_buf[b0:b1].copy_(d_bar)
+                    mla_wrote_any = True
 
             if grad_buf is None:
                 has_mom = False; carry = 0.0; decay = 0.0; w_scale = lr; b_scale = 0.0; zero_g = False
@@ -10662,11 +10997,13 @@ def _apply_base_deltas_banded(weights: torch.Tensor, grad_buf: Optional[torch.Te
                     lock.release()
 
         del acc_full
+        if isinstance(mla_status, dict):
+            mla_status["wrote"] = bool(use_mla and mla_wrote_any and not mla_had_reader_failure)
         if decoupled_wte:
             _OUTER["wte_zeroed"] = (wte_mom <= 0.0)
         return math.sqrt(max(0.0, pre_norm_sq)), math.sqrt(max(0.0, norm_sq)), total_applied, total_tokens, engram_specs
     finally:
-        for reader, _eff, _pid, _path in active_readers:
+        for reader, _eff, _pid, _path, _rpw in active_readers:
             try:
                 reader.close()
             except Exception:
@@ -10674,6 +11011,7 @@ def _apply_base_deltas_banded(weights: torch.Tensor, grad_buf: Optional[torch.Te
 
 
 OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
+OUTER_MLA_PREV_FILE = CHECKPOINT_DIR / "outer_mla_prev.f32"
 EMA_WEIGHTS_FILE = CHECKPOINT_DIR / "ema_weights.f32"
 EMA_ENGRAM_FILE = CHECKPOINT_DIR / "ema_engram.f32"
 _EMA = {
@@ -10699,7 +11037,12 @@ def weight_ema_mode() -> str:
 def weight_ema_power_gamma() -> float:
     """EDM2 PowerEMA exponent ``gamma`` (mean lag = T / (gamma + 2)); <= 0 disables power EMA."""
     raw = os.getenv("CROWDGPT_WEIGHT_EMA_POWER_GAMMA")
-    src = raw.strip() if (raw is not None and raw.strip() != "") else globals().get("CROWDGPT_WEIGHT_EMA_POWER_GAMMA", 64.0)
+    default_gamma = (
+        globals().get("CROWDGPT_V18_WEIGHT_EMA_POWER_GAMMA", 16.97)
+        if globals().get("MODEL_VERSION") == "v1.8"
+        else globals().get("CROWDGPT_WEIGHT_EMA_POWER_GAMMA", 64.0)
+    )
+    src = raw.strip() if (raw is not None and raw.strip() != "") else default_gamma
     try:
         val = float(src)
     except (TypeError, ValueError):
@@ -11247,6 +11590,153 @@ def _outer_grad_buffer():
     _OUTER["grad"] = g
     _OUTER["wte_zeroed"] = bool(need_zero)
     return g
+
+
+def _close_outer_mla_memmap(buf, path=None, evict: bool = False) -> None:
+    """Flush, optionally evict page cache, and close a numpy memmap backing an MLA tensor."""
+    if buf is None:
+        return
+    mm_target = getattr(buf, "_outer_mm", None)
+    if evict and path is not None:
+        _ev_fn = globals().get("_evict_memmap")
+        if callable(_ev_fn):
+            try:
+                _ev_fn(buf, path)
+            except Exception:
+                pass
+    elif mm_target is not None and hasattr(mm_target, "flush"):
+        try:
+            mm_target.flush()
+        except Exception:
+            pass
+    if mm_target is not None:
+        backing = getattr(mm_target, "_mmap", None)
+        if backing is not None and hasattr(backing, "close"):
+            try:
+                backing.close()
+            except Exception:
+                pass
+
+
+def _reset_outer_mla(reason: str = "") -> None:
+    """Clear disk and in-memory Momentum Lookahead state without leaving stale keys in _OUTER."""
+    _outer = globals().get("_OUTER")
+    _prev = _outer.pop("mla_prev", None) if isinstance(_outer, dict) else None
+    if isinstance(_outer, dict):
+        _outer.pop("mla_has_prev", None)
+    _close_outer_mla_memmap(_prev)
+    _mlaf = globals().get("OUTER_MLA_PREV_FILE")
+    if _mlaf is not None:
+        try:
+            if _mlaf.exists():
+                _mlaf.unlink()
+            _mla_meta = _mlaf.with_suffix(".meta.json")
+            if _mla_meta.exists():
+                _mla_meta.unlink()
+        except Exception as e:
+            _ctx = f" on {reason}" if reason else ""
+            log.warning(f"could not remove {_mlaf.name}{_ctx}: {e}")
+
+
+def _outer_mla_prev_buffer():
+    """Open read-only previous MLA buffer (if committed) and a fresh staging buffer for this round.
+
+    Returns ``(prev_buf, stage_buf, has_prev, stage_path, cur_sig)``.
+    The previous committed buffer is never mutated in place; the caller commits ``stage_path``
+    atomically over ``OUTER_MLA_PREV_FILE`` only after the post-step norm sanity check passes.
+    """
+    a = outer_mla_alpha()
+    if a <= 0.0:
+        return None, None, False, None, None
+    size_bytes = MODEL_SIZE * 4
+    need = size_bytes / (1024 ** 3)
+    if not _mem_guard(0.3, "outer MLA prev buffer (disk-backed)"):
+        return None, None, False, None, None
+    if _free_disk_bytes() < size_bytes + HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]:
+        log.warning(f"⚠️ Outer MLA disabled this round: {need:.2f} GB staging buffer would eat into disk reserve")
+        return None, None, False, None, None
+    meta_path = OUTER_MLA_PREV_FILE.with_suffix(".meta.json")
+    cur_sig = {**_outer_momentum_config_sig(), "mla_alpha": round(float(a), 6)}
+    has_prev = False
+    prev_buf = None
+    if OUTER_MLA_PREV_FILE.exists() and OUTER_MLA_PREV_FILE.stat().st_size == size_bytes:
+        prev_sig = None
+        try:
+            if meta_path.exists():
+                prev_sig = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            prev_sig = None
+        if isinstance(prev_sig, dict) and prev_sig.get("populated") is True:
+            sig_no_pop = {k: v for k, v in prev_sig.items() if k != "populated"}
+            if sig_no_pop == cur_sig:
+                try:
+                    mm_prev = np.memmap(OUTER_MLA_PREV_FILE, dtype=np.float32, mode="r", shape=(MODEL_SIZE,))
+                    import warnings as _warnings
+                    with _warnings.catch_warnings():
+                        _warnings.simplefilter("ignore", UserWarning)
+                        prev_buf = torch.from_numpy(mm_prev)
+                    if prev_buf is not mm_prev:
+                        try: prev_buf._outer_mm = mm_prev
+                        except Exception: pass
+                    has_prev = True
+                except Exception as e:
+                    log.warning(f"⚠️ Outer MLA previous buffer unreadable, resetting to step 0: {e}")
+                    prev_buf = None
+                    has_prev = False
+    import os as _os, secrets as _secrets
+    stage_path = OUTER_MLA_PREV_FILE.with_name(
+        f".{OUTER_MLA_PREV_FILE.name}.{_os.getpid()}.{_secrets.token_hex(4)}.stage.tmp"
+    )
+    try:
+        with open(stage_path, "wb") as f:
+            f.truncate(size_bytes)
+        mm_next = np.memmap(stage_path, dtype=np.float32, mode="r+", shape=(MODEL_SIZE,))
+        stage_buf = torch.from_numpy(mm_next)
+        if stage_buf is not mm_next:
+            try: stage_buf._outer_mm = mm_next
+            except Exception: pass
+    except Exception as e:
+        log.warning(f"⚠️ Outer MLA disabled this round: cannot create staging buffer: {e}")
+        _close_outer_mla_memmap(prev_buf)
+        try:
+            if stage_path.exists(): stage_path.unlink()
+        except OSError:
+            pass
+        return None, None, False, None, None
+    return prev_buf, stage_buf, has_prev, stage_path, cur_sig
+
+
+def _commit_outer_mla_staged(prev_buf, stage_buf, stage_path: Path, cur_sig: dict) -> bool:
+    """Atomically promote the staged MLA buffer and write ``populated: True`` metadata."""
+    import os as _os, secrets as _secrets
+    meta_path = OUTER_MLA_PREV_FILE.with_suffix(".meta.json")
+    _close_outer_mla_memmap(stage_buf)
+    _close_outer_mla_memmap(prev_buf)
+    _outer = globals().get("_OUTER")
+    if isinstance(_outer, dict):
+        _old = _outer.pop("mla_prev", None)
+        if _old is not None and _old is not prev_buf:
+            _close_outer_mla_memmap(_old)
+    try:
+        _os.replace(stage_path, OUTER_MLA_PREV_FILE)
+    except Exception as e:
+        log.warning(f"⚠️ Failed to commit outer MLA buffer: {e}")
+        return False
+    tmp_meta = meta_path.with_name(f".{meta_path.name}.{_os.getpid()}.{_secrets.token_hex(4)}.tmp")
+    try:
+        payload = {**cur_sig, "populated": True}
+        tmp_meta.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        _os.replace(tmp_meta, meta_path)
+    except Exception as e:
+        log.warning(f"⚠️ Failed to write outer MLA metadata: {e}")
+        return False
+    finally:
+        if tmp_meta.exists():
+            try: tmp_meta.unlink()
+            except OSError: pass
+    if isinstance(_outer, dict):
+        _outer["mla_has_prev"] = True
+    return True
 _LAST_OBJECTIVE_CHECK = {}
 # SOLO module declarations per client, so a round can be checked as a whole
 # ("every module covered exactly once, one shared split"). Advisory only: a delta
@@ -11814,11 +12304,19 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     t_base0 = time.monotonic()
     t_eng = 0.0
     _use_banded = (_open_base_delta_band_reader is not None)
+    _mla_alpha = outer_mla_alpha() if _use_banded else 0.0
+    _mla_prev_buf, _mla_stage_buf, _mla_has_prev, _mla_stage_path, _mla_sig = (
+        _outer_mla_prev_buffer() if _mla_alpha > 0.0 else (None, None, False, None, None)
+    )
+    _mla_status = {"wrote": False}
+    _mla_committed = False
     try:
         if _use_banded:
             pre_norm, norm, total_applied, total_tokens, engram_specs = _apply_base_deltas_banded(
                 global_weights, grad_buf, validated, MODEL_SIZE, lr, wd, applied_pw,
                 mom, wte_mom, wte_end, oscale, wte_oscale, lock=weights_lock,
+                mla_prev_buf=_mla_prev_buf, mla_alpha=_mla_alpha, mla_has_prev=_mla_has_prev,
+                mla_next_buf=_mla_stage_buf, mla_status=_mla_status,
             )
             t_base = time.monotonic() - t_base0
         else:
@@ -11930,6 +12428,13 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                         # The round was discarded, so its velocity is invalid: reset to zero.
                         grad_buf.zero_()
                         log.warning("Outer momentum buffer reset after revert")
+                    if _mla_stage_path is not None or _mla_prev_buf is not None or _mla_alpha > 0.0:
+                        _close_outer_mla_memmap(_mla_stage_buf)
+                        _close_outer_mla_memmap(_mla_prev_buf)
+                        _mla_stage_buf = None
+                        _mla_prev_buf = None
+                        _reset_outer_mla("norm_sanity_revert")
+                        log.warning("Outer MLA buffer reset after revert")
                     with stats_lock: global_step = reverted_step
                     if WSD is not None and reloaded:
                         _load_wsd_checkpoint()
@@ -11939,6 +12444,10 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                     return
                 else:
                     log.info(f"✅ Norm sanity: {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f})")
+            if _mla_stage_path is not None and _mla_status.get("wrote"):
+                _mla_committed = _commit_outer_mla_staged(_mla_prev_buf, _mla_stage_buf, _mla_stage_path, _mla_sig)
+                _mla_prev_buf = None
+                _mla_stage_buf = None
             if norm > mxn:
                 global_weights.mul_(mxn / norm)
                 log.warning(f"⚠️ Weight norm {norm:.2f} clipped to {mxn}")
@@ -11997,6 +12506,17 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
             _evict_below = float(globals().get("OUTER_MEMMAP_EVICT_BELOW_GB", 3.5))
             if CROWDGPT_AGG_MODE != "online" or _avail_mem_gb() < _evict_below:
                 _evict_memmap(grad_buf, OUTER_MOMENTUM_FILE)
+        _evict_below = float(globals().get("OUTER_MEMMAP_EVICT_BELOW_GB", 3.5))
+        _want_evict = (CROWDGPT_AGG_MODE != "online" or _avail_mem_gb() < _evict_below)
+        if _mla_stage_buf is not None:
+            _close_outer_mla_memmap(_mla_stage_buf, _mla_stage_path, evict=False)
+        if _mla_prev_buf is not None:
+            _close_outer_mla_memmap(_mla_prev_buf, OUTER_MLA_PREV_FILE, evict=_want_evict)
+        if _mla_stage_path is not None and (not _mla_committed) and _mla_stage_path.exists():
+            try: _mla_stage_path.unlink()
+            except OSError: pass
+        if _mla_committed and _want_evict and OUTER_MLA_PREV_FILE.exists():
+            _drop_page_cache(OUTER_MLA_PREV_FILE, sync=True)
         gc.collect(); _trim_heap()
     if anchored:
         PUB.event("anchor_step", step=global_step, loss=_ANCHOR["lastLoss"],
@@ -12007,7 +12527,8 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
               poolWeights=[round(x, 4) for x in pool_w], stepScales=sorted(set(step_scales)),
               poolNRefs=pool_n_refs,
               stepScaled=step_scaled, legacySteps=legacy_steps, maxDeltaApplyNorm=cap,
-              outerMomentum=mom, wteOuterMomentum=wte_mom, stepFraction=round(step_fraction, 4),
+              outerMomentum=mom, wteOuterMomentum=wte_mom, outerMlaAlpha=round(float(_mla_alpha), 4),
+              stepFraction=round(step_fraction, 4),
               outerDecay=round(oscale.get("decay", 0.0), 5) if oscale else 0.0,
               poolLag=[l for l, _o in lags],
               poolLagOuter=[round(o, 3) if o is not None else None for _l, o in lags])
@@ -12021,6 +12542,7 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
              f"step_scaled={step_scaled}, legacy_steps={legacy_steps}, "
              f"elapsed={time.monotonic() - t_agg0:.1f}s (val={t_val:.1f}s base={t_base:.1f}s eng={t_eng:.1f}s)"
              + (f", pool_lag={[l for l, _o in lags]}" if lags else "")
+             + (f", outer_mla={_mla_alpha:.2f}" if _mla_alpha > 0.0 else "")
              + (f", outer_momentum={mom} (wte={wte_mom}, dt={step_fraction:.4f}, decay={oscale.get('decay', 0.0):.5f}, x{oscale.get('factor', 1.0):.3f} update)" if ((mom > 0 or decoupled_wte) and oscale) else ""))
     if CROWDGPT_AGG_MODE == "online":
         # A checkpoint is 2.6 GB of model + 1.4 GB of engram.  Writing it per update would be
@@ -13959,6 +14481,20 @@ def reload_checkpoint(request: Request = None, step: int = -1, secret: str = "")
                         if _om_meta.exists(): _om_meta.unlink()
                     except Exception as e:
                         log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on reload: {e}")
+                _rst_mla = globals().get("_reset_outer_mla")
+                if callable(_rst_mla):
+                    _rst_mla("reload")
+                else:
+                    _mlaf = globals().get("OUTER_MLA_PREV_FILE")
+                    if _mlaf is not None:
+                        try:
+                            if _mlaf.exists(): _mlaf.unlink()
+                            _mla_meta = _mlaf.with_suffix(".meta.json")
+                            if _mla_meta.exists(): _mla_meta.unlink()
+                        except Exception as e:
+                            log.warning(f"could not remove {_mlaf.name} on reload: {e}")
+                    _OUTER.pop("mla_prev", None)
+                    _OUTER.pop("mla_has_prev", None)
                 if "_reset_weight_ema" in globals():
                     _reset_weight_ema()
                 if "_reset_round_base_digest" in globals():
@@ -14024,6 +14560,20 @@ def admin_promote_ema(request: Request = None, secret: str = "", push: int = 1):
                         if _om_meta.exists(): _om_meta.unlink()
                     except Exception as e:
                         log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name} on promote_ema: {e}")
+                _rst_mla = globals().get("_reset_outer_mla")
+                if callable(_rst_mla):
+                    _rst_mla("promote_ema")
+                else:
+                    _mlaf = globals().get("OUTER_MLA_PREV_FILE")
+                    if _mlaf is not None:
+                        try:
+                            if _mlaf.exists(): _mlaf.unlink()
+                            _mla_meta = _mlaf.with_suffix(".meta.json")
+                            if _mla_meta.exists(): _mla_meta.unlink()
+                        except Exception as e:
+                            log.warning(f"could not remove {_mlaf.name} on promote_ema: {e}")
+                    _OUTER.pop("mla_prev", None)
+                    _OUTER.pop("mla_has_prev", None)
                 _EMA["pending_dt"] = 0.0
                 _EMA["step"] = int(global_step)
                 _clk_fn = globals().get("_weight_ema_clock")
@@ -14201,8 +14751,8 @@ def _reset_weights_to_init():
     global global_weights, global_engram_weights, global_step, global_stats, lora_stats, _wsd_progress
     global_weights = build_init_weights()
     torch.manual_seed(43)          # same stream as initialize_model: must match it
-    _is_v17 = globals().get("_is_v17_config")
-    engram_init_std = 0.01 if (callable(_is_v17) and _is_v17(globals().get("MODEL_CONFIG"))) else 0.02
+    _is_v17_fam = globals().get("_is_v17_family_config") or globals().get("_is_v17_config")
+    engram_init_std = 0.01 if (callable(_is_v17_fam) and _is_v17_fam(globals().get("MODEL_CONFIG"))) else 0.02
     global_engram_weights = (torch.randn(ENG_PARAMS) * engram_init_std).float()
     global_step = 0
     if globals().get("WSD"):
@@ -14239,6 +14789,20 @@ def _reset_weights_to_init():
         if _om_meta.exists(): _om_meta.unlink()
     except Exception as e:
         log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name}: {e}")
+    _rst_mla = globals().get("_reset_outer_mla")
+    if callable(_rst_mla):
+        _rst_mla("reset")
+    else:
+        _mlaf = globals().get("OUTER_MLA_PREV_FILE")
+        if _mlaf is not None:
+            try:
+                if _mlaf.exists(): _mlaf.unlink()
+                _mla_meta = _mlaf.with_suffix(".meta.json")
+                if _mla_meta.exists(): _mla_meta.unlink()
+            except Exception as e:
+                log.warning(f"could not remove {_mlaf.name}: {e}")
+        _OUTER.pop("mla_prev", None)
+        _OUTER.pop("mla_has_prev", None)
     if "_reset_weight_ema" in globals():
         _reset_weight_ema()
     if "_reset_round_base_digest" in globals():
@@ -15178,6 +15742,21 @@ def admin_restore_from_hf(request: Request = None, secret: str = "", revision: s
                         if _om_meta.exists(): _om_meta.unlink()
                     except Exception as e:
                         log.warning(f"could not remove {_omf.name} on restore_from_hf: {e}")
+                _rst_mla = globals().get("_reset_outer_mla")
+                if callable(_rst_mla):
+                    _rst_mla("restore_from_hf")
+                else:
+                    _mlaf = globals().get("OUTER_MLA_PREV_FILE")
+                    if _mlaf is not None:
+                        try:
+                            if _mlaf.exists(): _mlaf.unlink()
+                            _mla_meta = _mlaf.with_suffix(".meta.json")
+                            if _mla_meta.exists(): _mla_meta.unlink()
+                        except Exception as e:
+                            log.warning(f"could not remove {_mlaf.name} on restore_from_hf: {e}")
+                    if isinstance(_outer, dict):
+                        _outer.pop("mla_prev", None)
+                        _outer.pop("mla_has_prev", None)
                 _rst_ema = globals().get("_reset_weight_ema")
                 if callable(_rst_ema): _rst_ema()
                 if "_reset_round_base_digest" in globals():

@@ -34,6 +34,31 @@ import math
 # every DiLoCo variant uses.
 MAX_MOMENTUM = 0.99
 DEFAULT_MOMENTUM = 0.9
+MAX_MLA_ALPHA = 2.0
+
+
+def resolve_mla_alpha(raw, *, default: float = 0.0) -> float:
+    """Parse Momentum Lookahead (MLA) extrapolation factor ``alpha`` in ``[0.0, 2.0]``.
+
+    ``default=0.0`` disables MLA so existing v1.6/v1.7 deployments remain bit-identical.
+    """
+    if raw is None or raw == "":
+        return float(default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(value):
+        return float(default)
+    return max(0.0, min(MAX_MLA_ALPHA, value))
+
+
+def mla_adjust_delta(delta, prev_delta, alpha: float):
+    """Apply Momentum Lookahead ``d_eff = d + alpha * (d - d_prev)`` for async staleness compensation."""
+    a = resolve_mla_alpha(alpha, default=0.0)
+    if a <= 0.0 or prev_delta is None:
+        return delta
+    return delta + a * (delta - prev_delta)
 
 
 def resolve_momentum(raw, *, default: float = 0.0) -> float:

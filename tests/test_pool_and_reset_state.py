@@ -136,12 +136,13 @@ class ResetClearsMomentumTest(unittest.TestCase):
         for label, cfg, expected_std in (
             ("v1.6", {"architecture": "SotaGPT"}, 0.02),
             ("v1.7", {"architecture": "CrowdV17", "modelVersion": "v1.7"}, 0.01),
+            ("v1.8", {"architecture": "CrowdV18", "modelVersion": "v1.8"}, 0.01),
         ):
             with self.subTest(model=label):
                 scratch = tempfile.TemporaryDirectory()
                 self.addCleanup(scratch.cleanup)
                 fake_torch = _DetTorch()
-                ns = _load(("_is_v17_config", "initialize_model", "_reset_weights_to_init"), {
+                ns = _load(("_is_v17_config", "_is_v18_config", "_is_v17_family_config", "initialize_model", "_reset_weights_to_init"), {
                     "Optional": __import__("typing").Optional,
                     "MODEL_CONFIG": cfg,
                     "MODEL_SIZE": 8,
