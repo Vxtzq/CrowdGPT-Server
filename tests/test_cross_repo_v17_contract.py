@@ -199,6 +199,7 @@ class GetTaskPoolSizeAndLockTests(unittest.TestCase):
             "_round_time_left_s": lambda: 3600.0,
             "_ensure_dataset_initialized": lambda: True,
             "_is_power_client": lambda _ck: False,
+            "_custom_dataset_for_key": lambda _ck: None,
             "_matchmake": lambda _ck, **_kw: pool,
             "_note_task_issued": lambda *_a: None,
             "_issue_ticket": lambda *_a: None,
