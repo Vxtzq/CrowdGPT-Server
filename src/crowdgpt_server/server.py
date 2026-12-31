@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.49"
+SERVER_VERSION = "3.50"
 
 import numpy as np
 import torch
@@ -707,6 +707,10 @@ AUX_DATASET_CONFIG = {
     "powerSolo": POWER_SOLO_MATHMIX,
     "powerSoloMaxTokens": POWER_SOLO_MATHMIX_MAX_TOKENS,
 }
+# Admin-only custom datasets: user_id -> dataset assignment. A match is trained solo
+# and gets its extra dataset spec in /fl/task datasetConfig.custom; no pool mixing.
+CUSTOM_DATASET_ASSIGNMENTS = {}
+CUSTOM_DATASET_LOCK = threading.Lock()
 
 
 def _v17_effective_layers(cfg: dict) -> int:
@@ -4513,6 +4517,75 @@ def _record_aux_applied_tokens(ready_pool_list: list, validated: list) -> int:
     return added
 
 
+def _custom_dataset_for_key(client_key: str) -> Optional[dict]:
+    uid = _user_id_from_key(client_key)
+    if not uid:
+        return None
+    with CUSTOM_DATASET_LOCK:
+        rec = CUSTOM_DATASET_ASSIGNMENTS.get(uid)
+        return dict(rec) if rec else None
+
+
+def _custom_dataset_for_pool(pool: Optional[dict]) -> Optional[dict]:
+    if not isinstance(pool, dict):
+        return None
+    rec = pool.get("custom_dataset")
+    if isinstance(rec, dict) and rec:
+        return dict(rec)
+    clients = pool.get("clients") or []
+    if len(clients) != 1:
+        return None
+    _key_fn = globals().get("_custom_dataset_for_key")
+    rec = _key_fn(clients[0]) if callable(_key_fn) else None
+    if rec:
+        pool["custom_dataset"] = dict(rec)
+    return rec
+
+
+_HF_DATASET_URL_RE = re.compile(
+    r"^https?://huggingface\.co/datasets/([^/?#]+/[^/?#]+)(?:/viewer/([^/?#]+))?", re.I)
+_HF_DATASET_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def _custom_dataset_record_from_payload(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise ValueError("JSON object required")
+    raw = str(payload.get("repo_id") or payload.get("dataset") or "").strip()
+    if not raw:
+        raise ValueError("repo_id required")
+    split = str(payload.get("split") or "").strip()
+    match = _HF_DATASET_URL_RE.match(raw)
+    if match:
+        raw = match.group(1)
+        if not split and match.group(2):
+            split = match.group(2)
+    if not _HF_DATASET_REPO_RE.match(raw):
+        raise ValueError("repo_id must be a Hugging Face dataset id like org/name")
+    try:
+        chunk_idx = max(0, int(payload.get("chunk_idx", 0) or 0))
+        total_chunks = max(1, int(payload.get("total_chunks", 1) or 1))
+        epoch = max(0, int(payload.get("epoch", 0) or 0))
+    except (TypeError, ValueError):
+        raise ValueError("chunk_idx, total_chunks and epoch must be integers")
+    options = payload.get("options") if isinstance(payload.get("options"), dict) else {}
+    try:
+        if len(json.dumps(options, sort_keys=True)) > 8192:
+            raise ValueError("options too large")
+    except (TypeError, ValueError):
+        raise ValueError("options must be a small JSON object")
+    return {
+        "repo_id": raw,
+        "config": str(payload.get("config") or "").strip(),
+        "split": split,
+        "format": str(payload.get("format") or "chat").strip(),
+        "chunk_idx": chunk_idx,
+        "total_chunks": total_chunks,
+        "epoch": epoch,
+        "options": options,
+        "set_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 def _select_pool_dataset_assignment(pool: Optional[dict] = None) -> Tuple[str, int, int, int, bool]:
     """Choose primary vs. auxiliary dataset chunk for a newly activated pool.
 
@@ -4521,6 +4594,18 @@ def _select_pool_dataset_assignment(pool: Optional[dict] = None) -> Tuple[str, i
     gracefully falls back to primary when the auxiliary dataset is disabled,
     uninitialized, or empty.
     """
+    _custom_fn = globals().get("_custom_dataset_for_pool")
+    custom = _custom_fn(pool) if callable(_custom_fn) else None
+    if custom:
+        if isinstance(pool, dict):
+            pool["custom_dataset"] = dict(custom)
+        return (
+            str(custom.get("repo_id") or ""),
+            int(custom.get("chunk_idx") or 0),
+            max(1, int(custom.get("total_chunks") or 1)),
+            int(custom.get("epoch") or 0),
+            True,
+        )
     aux_cfg = globals().get("AUX_DATASET_CONFIG") or {}
     aux_repo = (aux_cfg.get("repoId") or "").strip()
     aux_prob = float(aux_cfg.get("poolProb") or 0.0)
@@ -5954,9 +6039,12 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
                 return rescued
 
         _force_power_solo = bool(
-            power
-            and (globals().get("AUX_DATASET_CONFIG") or {}).get("powerSolo")
-            and not _power_solo_mathmix_exhausted()
+            (globals().get("_custom_dataset_for_key") and _custom_dataset_for_key(client_key))
+            or (
+                power
+                and (globals().get("AUX_DATASET_CONFIG") or {}).get("powerSolo")
+                and not _power_solo_mathmix_exhausted()
+            )
         )
         # Scan candidates, EXCLUDING our own solo pool
         candidates = []
@@ -6375,7 +6463,8 @@ def _build_task_payload(pool: dict, client_key: str) -> dict:
         "datasetConfig": {"repoId": _ds_repo, "chunkIdx": pool["chunk_idx"],
             "totalChunks": _ds_total, "subChunkSize": DATASET_CONFIG["subChunkMB"] * 1024 * 1024,
             "epoch": _ds_epoch, "tokensPerSample": DATASET_CONFIG["tokensPerSample"],
-            "tokenBytes": DATASET_CONFIG["tokenBytes"]},
+            "tokenBytes": DATASET_CONFIG["tokenBytes"],
+            **({"custom": pool["custom_dataset"]} if pool.get("custom_dataset") else {})},
         "shardConfig": {"shardId": pool["pool_id"], "slot": pool["clients"].index(client_key),
             "total": len(pool["clients"])},
         "roundConfig": {"maxHours": round_state["round_duration_hours"],
@@ -12325,7 +12414,8 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
     if not _in_active_training and not dataset_info.get("initialized") and not _ensure_dataset_initialized():
         return Response(content=json.dumps({"status": "wait", "message": "Waiting for dataset chunks"}).encode(),
                         media_type="application/json", headers={"X-Status": "wait"})
-    if _is_power_client(client_key):
+    _custom_dataset = _custom_dataset_for_key(client_key)
+    if _is_power_client(client_key) or _custom_dataset:
         with pool_lock:      # atomic: nobody can slip into the pool between creation and solo activation
             pool = _power_solo_start(client_key, _matchmake(client_key, power=True))
     else:
@@ -14188,6 +14278,57 @@ def admin_power_user(request: Request = None, secret: str = "", user_id: str = "
     try: update_and_save_status(push_hf=False)       # refresh leaderboard.json so the shield shows up
     except Exception as e: log.error(f"status refresh after power_user: {e}")
     return {"status": "power_enabled" if enabled else "power_removed", "user_id": uid, "username": name}
+
+@app.post("/api/admin/custom_dataset")
+async def admin_custom_dataset(request: Request = None, secret: str = ""):
+    """Authorize one account to train solo on an arbitrary HF dataset spec.
+
+    Admin-only; the task payload carries the dataset record under
+    datasetConfig.custom and the account is forced into a power-solo pool.
+    Pass {"clear": true} to remove the assignment.
+    """
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(400, "JSON body required")
+    if not isinstance(payload, dict): raise HTTPException(400, "JSON object required")
+    username = str(payload.get("username") or "").strip()
+    user_id = str(payload.get("user_id") or "").strip()
+    if not username and not user_id: raise HTTPException(400, "user_id or username required")
+    with users_lock:
+        uid = _find_user_uuid(user_id, username)
+        if not uid: raise HTTPException(404, "User not found")
+        name = users_db["users"][uid]["username"]
+    if payload.get("clear") or payload.get("enabled") is False:
+        with CUSTOM_DATASET_LOCK:
+            CUSTOM_DATASET_ASSIGNMENTS.pop(uid, None)
+        log.warning(f"🧪 Admin cleared custom dataset for {name} ({uid})")
+        return {"status": "custom_dataset_cleared", "user_id": uid, "username": name}
+    try:
+        record = _custom_dataset_record_from_payload(payload)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    with CUSTOM_DATASET_LOCK:
+        CUSTOM_DATASET_ASSIGNMENTS[uid] = record
+    log.warning(f"🧪 Admin authorized custom dataset for {name} ({uid}): "
+                f"{record['repo_id']} config={record['config']} split={record['split']}")
+    return {"status": "custom_dataset_enabled", "user_id": uid, "username": name,
+            "dataset": record}
+
+
+@app.get("/api/admin/custom_datasets")
+def admin_list_custom_datasets(request: Request = None, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    with CUSTOM_DATASET_LOCK:
+        snapshot = list(CUSTOM_DATASET_ASSIGNMENTS.items())
+    items = [{"user_id": uid, **rec} for uid, rec in snapshot]
+    with users_lock:
+        names = {uid: users_db["users"].get(uid, {}).get("username", "") for uid, _ in snapshot}
+    for item in items:
+        item["username"] = names.get(item["user_id"], "")
+    return {"count": len(items), "customDatasets": items}
+
 
 @app.get("/api/admin/power_users")
 def admin_list_power_users(request: Request = None, secret: str = ""):
