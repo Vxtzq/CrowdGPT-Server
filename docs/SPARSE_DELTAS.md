@@ -24,6 +24,9 @@ The base block grows from 94,251,185 to 94,836,356 bytes before compression.
 
 ## Original sparse protocol
 
+The sizes in this part and the SPK2 part are for the model of the time, 657,787,392
+parameters. Crowd-v1.7 has 661,049,233.
+
 A dense bf16 delta for this model is `657,787,392 × 2 = 1.26 GB`, and the coordinator used to
 write it **twice** per submission: once as a dense temp expansion of the incoming `SPK1` block,
 then again as the stored delta. At 100 clients that is **367 GB of in-flight disk per round**
@@ -167,6 +170,9 @@ dispatches on the magic.
 
 ## Density: 1/32, which is the point the paper actually measures
 
+The default has since moved to 1/16 (`CLIENT_SPARSE_FRAC = 0.0625`, `CROWDGPT_SPARSE_FRAC`
+overrides it). What follows is the reasoning for 1/32 as it was written.
+
 `CLIENT_SPARSE_FRAC = 0.03125` — 1/32, announced to every client in `targetSparseFrac`.
 
 Table 1 (512M, R=8, H=15, 10B tokens) sweeps dyadic densities and the result is **not
@@ -233,32 +239,25 @@ tensor level (a third of the spread on a Gaussian chunk), not at the loss level.
 
 # Open work — handoff
 
+Status at server 3.50: items 1 and 2 are done, item 3 is still open, and the red tests
+are fixed. The release steps of item 1 are removed, the rest is kept for the reasoning.
+
 Three things are **not** done. Each is written here with the measurement that makes it worth
 doing, the exact place to change it, and how to tell whether it worked, so it can be picked up
 without re-deriving any of it.
 
 ## 1. Release the 4.7 client (blocking, and it has an order)
 
-The SPK2 encoder is in `Vxtzq/CrowdGPT` branch `feat/sk2-2bit` with `CLIENT_VERSION = "4.7"`.
-Before any volunteer can use it:
-
-1. **Merge and deploy the server first** (`server.py` **and** `krum_stream.py`). `main` sets
-   `CLIENT_CODEC = "sparse"`, so a 4.7 client asked for sparse sends a `SPK2` block, and a
-   server without `_parse_spk2` rejects it with 400 — the volunteer loses every delta. The two
-   containers are interchangeable for *reading*, not for producing.
-2. Merge the client PR, then sign: `python sign.py` in a clone whose `CLIENT_VERSION` is 4.7.
-   It rewrites `docs/version.txt`, signs it, and self-verifies. Commit those two files to
-   `main`. The version **must** be 4.7: a 4.6 client compares versions and would never
-   download it.
-3. After that, no further change to `client.py` / `client.html` on `main` without re-signing —
-   the updater rejects a hash that no longer matches.
-
-Windows note: `core.autocrlf=true` makes `tools/sign_release.py verify` fail after any
-checkout, because `docs/version.txt` is rewritten CRLF while the signature covers LF. The
-repository is LF, so what clients download verifies; check the index blobs, not the working
-tree.
+Done. The server reads SPK2 (`krum_stream._parse_spk2`) and SK2 is the client's default
+writer. The release steps that were here (`sign.py`, the `feat/sk2-2bit` branch) no longer
+exist.
 
 ## 2. Move the weight download off the coordinator (~402 GB → ~100 GB per round)
+
+Done, in a slightly different form. `_build_hf_weights_metadata` now hands out the newest
+published HF revision that is at most `CROWDGPT_HF_STALE_STEPS` (128) steps behind instead of
+requiring equality. Checkpoint patches ([CHECKPOINT_DELTAS.md](CHECKPOINT_DELTAS.md)) cut the
+download further. The analysis below is from before.
 
 `server.py:3285`:
 
@@ -290,6 +289,8 @@ and by watching server egress.
 
 ## 3. Quantise the engram rows instead of dropping them (~67 MB → 8–17 MB)
 
+Still open. `krum_stream.read_engram_tail` reads bf16 rows.
+
 The engram tail is the **dominant** part of a submission: 227,865 rows × 1536 × 2 B is a
 668 MB table, and the 10 % row cap is up to 67 MB per delta against a 31 MB SPK2 base block.
 
@@ -314,6 +315,9 @@ plus 2-bit values, same pattern as `SPK2`, keeps the wire self-describing. Verif
 mass coverage must be identical to the bf16 path while the tail bytes fall 4–8×.
 
 ## Pre-existing red tests (not caused by any of the above)
+
+Fixed. `tests/test_aggregation_v2.py` now sets `CROWDGPT_AGG_MODE="round"` for the cases that
+need it, and CI runs the whole suite on every push.
 
 `tests/test_aggregation_v2.py` encodes the arithmetic of `CROWDGPT_AGG_MODE = "round"` while the
 repository ships `"online"`, so ~18 of its cases fail on `main` before any of this work; and

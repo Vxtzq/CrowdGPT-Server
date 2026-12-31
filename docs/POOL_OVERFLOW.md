@@ -1,6 +1,9 @@
 # Two-peer pools, with overflow for starved peers
 
-Status: scoping (not implemented). Target: `CrowdGPT-Server`.
+Status: implemented in `src/crowdgpt_server/pool_policy.py` and the matchmaker. The
+shipped defaults are `CROWDGPT_POOL_SIZE=2`, `CROWDGPT_POOL_OVERFLOW_MAX=0` (duos
+only, no rescue seat) and `CROWDGPT_STARVED_ADMIT_S=600`. The proposal below is kept
+as written.
 
 ## The problem this solves
 
