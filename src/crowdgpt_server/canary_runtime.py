@@ -2612,6 +2612,11 @@ class CanaryRuntime:
                 warmup_steps=int(task_snap["targetWarmupSteps"]),
                 target_lr=float(task_snap["targetLr"]),
             )
+            if not verdict["accepted"] and verdict.get("reason") == "cold_start":
+                # Canary tracks run exclusively poolSize=1 solo tasks from already-graduated /
+                # power / admin-pinned accounts; allow the initial distinct-user submissions
+                # (after finiteness and fleet_cos checks) to bootstrap SoloRefStats.
+                verdict = {**verdict, "accepted": True, "reason": "ok_cold_start"}
 
             # Atomically claim the active task under self._lock so concurrent duplicate submits
             # on the same taskId can NEVER double-credit or double-queue!
@@ -2719,10 +2724,11 @@ class CanaryRuntime:
 
             if rejected_resp is not None:
                 self.registry.mark_task_finished(client_key, task_snap["taskId"], accepted=False, revoke_lease=True)
-                self.host.record_user_violation(
-                    task_snap.get("userId"), client_key, client_ip,
-                    f"canary_solo:{track_id}:{verdict['reason']}", ban_on_nan=False,
-                )
+                if verdict.get("penalize", True):
+                    self.host.record_user_violation(
+                        task_snap.get("userId"), client_key, client_ip,
+                        f"canary_solo:{track_id}:{verdict['reason']}", ban_on_nan=False,
+                    )
                 if pub is not None:
                     pub.event("canary_solo_rejected", track=track_id, reason=verdict["reason"])
                     pub.export_static()
