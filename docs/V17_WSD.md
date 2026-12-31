@@ -1,14 +1,14 @@
 # Optional v1.7 client learning rate schedule
 
-**Install before training and leave WSD off until you decide.** Deploy `server.py`
-and `token_wsd.py` together. The server counts applied training tokens on v1.7
-even while the schedule is off. v1.6 ignores WSD. There is no client upgrade
-specific to this feature.
+**Install before training and leave WSD off until you decide.** The schedule is
+in `src/crowdgpt_server/token_wsd.py` and ships with the package. The server
+counts applied training tokens on v1.7 even while the schedule is off. v1.6
+ignores WSD. There is no client upgrade specific to this feature.
 
 ## Activation for a host with only a Python editor
 
 1. Keep the existing v1.7 model, checkpoint directory and peak LR settings.
-   Start the patched server normally with `python server.py` or the host's restart
+   Start the server normally with `crowdgpt-server` or the host's restart
    control. Leave the commented WSD line alone. Check `/api/model_info` for
    `modelVersion: v1.7`, `wsd.enabled: false`, the intended `wsd.peakLr` and
    `wsd.untrackedThroughStep: 0`. After a successful pool, `wsd.appliedTokens`
@@ -16,7 +16,7 @@ specific to this feature.
 2. With no override, v1.7 defaults to **4e-4** and v1.6 to **1e-4**.
    Check for an existing `CROWDGPT_TARGET_LR` override before upgrading.
    To keep the old peak, set `os.environ["CROWDGPT_TARGET_LR"] = "0.0001"`
-   immediately **above** `CROSS_CHECK = {` in `server.py`. Changing the peak
+   immediately **above** `CROSS_CHECK = {` in `src/crowdgpt_server/server.py`. Changing the peak
    takes effect even with WSD off. The server clears the outer momentum buffer
    on next use when the peak changes. It keeps the model weights.
    Rates above 1e-4 require local warmup and support for both settings from

@@ -1,7 +1,8 @@
 # Orchestrator modules and durable state (P1.1)
 
-The HTTP layer in `server.py` is now a transport adapter over a small,
-HTTP-free package:
+`server.py` still does matchmaking, cross-checks and aggregation itself. It
+writes what has to survive a restart, and the signed records, through a small
+HTTP-free package.
 
 Paths are relative to `src/crowdgpt_server/`.
 
@@ -14,6 +15,14 @@ Paths are relative to `src/crowdgpt_server/`.
 | `orchestrator/verification.py` | one verdict per submission, with evidence |
 | `orchestrator/publication.py` | append-only round publications + JSONL mirror |
 | `orchestrator/service.py` | `Orchestrator` facade that wires the services |
+| `orchestrator/identity.py`, `nodes.py` | node key, node registry with key rotation |
+| `orchestrator/records.py`, `audit.py` | canonical signed round records, Merkle roots, audit view |
+| `orchestrator/objects.py` | presigned object store (`LocalObjectStore`) |
+| `orchestrator/leaderboard.py`, `proposals.py` | verified ledger, proposals and votes |
+| `orchestrator/receipts.py`, `fingerprints.py`, `validation.py` | signed step receipts, activation fingerprints, sampled replay |
+| `orchestrator/adversarial.py` | small plausibility checks (loss, same origin) |
+| `orchestrator/compression.py` | the `NGD1`/`NGD2` 1-bit codec (see P6.5) |
+| `orchestrator/domain.py` | plain view objects shared by the services |
 
 No module imports FastAPI. `tests/test_orchestrator_modules.py` asserts that in
 a subprocess (`fastapi` must not appear in `sys.modules`) and exercises every
@@ -21,7 +30,9 @@ service directly.
 
 ## Storage
 
-Default path: `orchestrator_state.sqlite3` in the server's working directory; override with
+Default path: `orchestrator_state.sqlite3` in the run's state directory
+(`runs/v1.7/` on v1.7, the server's base directory on v1.6, see
+[DEPLOYMENT.md](DEPLOYMENT.md#what-lives-where)); override with
 `CROWDGPT_ORCHESTRATOR_DB`. The database runs in WAL mode with
 `synchronous=NORMAL` and a 5 s busy timeout. One connection is shared through a
 re-entrant lock, which is sufficient for the current single-process
@@ -74,16 +85,6 @@ state `queued` go back to the aggregation queue and their deltas are kept. Pools
 `applying` belong to a batch the restart cut short and are not applied again: the saved
 weights may already hold part of it.
 
-## Evidence
-
-`cd CrowdGPT-Server && pytest tests -q` → 7 passed.
-
-`cd Crowdgpt-ng && pytest tests/test_ng_server_harness.py -q` → 2 passed,
-including a simulated restart that asserts pools, tasks, membership, and live
-tickets are reconstructed rather than dropped.
-
-The server repository has no writable fork yet, so this commit is local.
-
 ## P1.2 — signed tickets and idempotent finalize
 
 Tickets are Ed25519-signed by a persistent node key
@@ -108,13 +109,6 @@ context is gone returns the original body instead of `404`. Submission
 registration uses `sha256(ticketId + upload checksum)` as the unique content
 key, so a duplicate finalize cannot create a second delta.
 
-Evidence:
-
-- `pytest tests -q` in the server checkout → 8 passed.
-- `pytest tests/test_ng_server_harness.py -q` → 6 passed: duplicate finalize,
-  out-of-order chunks, expired ticket (`{"reason":"ticket_expired"}`), and
-  finalize replay after a simulated restart.
-
 ## P1.3 — presigned data plane
 
 `orchestrator/objects.py` implements the grant format. `LocalObjectStore` is
@@ -136,10 +130,6 @@ the development backend and the reference implementation for S3/R2:
   API). The client verifies a fresh download against it and deletes the file
   and raises on mismatch.
 
-Evidence: `pytest tests -q` → 10 passed, including token scope/expiry and hash
-mismatch. `pytest tests/test_ng_server_harness.py -q` → 7 passed, including a
-presigned PUT that does not increment control-plane requests, bad/expired grant
-rejection, and a tampered object rejected at finalize.
 ## P6.2 — held-out evaluation and nutrition label
 
 `_publish_round_record()` now attaches an evaluation instead of `eval=None`:
@@ -182,6 +172,10 @@ proposal payloads hide anonymous addresses.
 
 ## P6.5 — opt-in 1-bit codec on the wire
 
+The server no longer decodes this codec. The `ngd1` branch left `server.py` in
+bf58f53, and only `orchestrator/compression.py` remains. Deltas are sparse
+(`SPK2`/`SPK3`, see [SPARSE_DELTAS.md](SPARSE_DELTAS.md)).
+
 `orchestrator/compression.py` implements the opt-in `NGD1`/`NGD2` delta codec.
 A dense client with `CROWDGPT_DELTA_CODEC=ngd1` writes `4-byte metadata length +
 metadata + NGD2 frames`; the `process_decompressed_payload` branch for
@@ -192,6 +186,6 @@ unchanged. The default `bf16` path is untouched.
 The codec is lossy: one sign bit plus one fp16 mean-absolute scale per
 1024-value block. The client documentation reports a 31.6x ratio (0.126
 bytes/param) on a synthetic 4M-value fixture, projecting ~83.2 MB for
-657,787,392 base parameters; a captured production delta is still unmeasured.
+657,787,392 base parameters (the model of the time, Crowd-v1.7 has 661,049,233); a captured production delta is still unmeasured.
 Malformed, truncated, oversized, or trailing frame data is rejected with a
 `400` reason.

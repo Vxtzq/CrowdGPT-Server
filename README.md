@@ -2,25 +2,19 @@
 
 The coordinator of [CrowdGPT](https://github.com/Vxtzq/CrowdGPT). It matches volunteer clients into pools, hands out training tasks, checks and applies the weight deltas they upload, and publishes the model to Hugging Face ([CrowdGPT/Crowd-v1.7](https://huggingface.co/CrowdGPT/Crowd-v1.7)).
 
-**Upgrading to server 3.7** — Python and Docker Compose default to Crowd-v1.7 when `CROWDGPT_MODEL_VERSION` is missing or blank. Set it to `v1.6` before starting if you intend to continue the legacy run. Keep the same persistent storage and any existing path overrides. The default v1.7 state lives under `runs/v1.7` in the data root or server directory. Verify `modelVersion` and `globalStep` at `/api/model_info` after restart. The version switch does not migrate or erase checkpoints.
-
 ## How it works
 
 A client calls `GET /fl/task` and joins a pool of two (`CROWDGPT_POOL_SIZE`) with matching backend, precision and optimizer; after 90 seconds without a strict match, looser matches are allowed. Every member of a pool gets the same data slice, seed and step count, so honest members produce nearly the same delta. Clients upload their deltas in chunks. Once a pool has all its deltas, the server compares them and queues the pool; queued pools are applied to the global model one update per pool, and the new weights are published to Hugging Face, where clients download them for their next task. A pool has 75 minutes (`CROWDGPT_POOL_COMPLETE_S`) to finish: a member that stops responding is dropped, and at the deadline the pool completes with the deltas it has, or is dissolved if it has none.
 
 The model and the client are described in the [client repository](https://github.com/Vxtzq/CrowdGPT). The server side is explained on [Inside the server](https://crowdgpt.net/docs/inside-the-server/) and [Merging](https://crowdgpt.net/docs/merging/).
 
-### Crowd-v1.7 unified pool matching
+### Crowd-v1.7 unified pool
 
-By default on Crowd-v1.7 (`CROWDGPT_UNIFIED_POOL=1`, disabled on v1.6 or when `CROWDGPT_POOL_BF16=off`), desktop PyTorch backends (`CUDA`, `ROCM`, `MPS`, `XPU`, `DIRECTML`, `CPU` with no custom `X-Client-Engine`) and explicitly allowlisted external engines (`CROWDGPT_UNIFIED_ENGINES`, defaulting to `crowdgpt-v2` on `v1.7` across `CUDA`, `ROCM`, `VULKAN`, `METAL`, `CPU`) match in a single unified pool instead of splitting by backend, GPU architecture, precision, DeltaNet kernel, compilation state, or optimizer. Pool targets stay native (`targetAutocast="any"`, `targetOptimizer="any"`, `targetDeltaNetKernel="auto"`), and the server resolves each client's task payload to its own advertised precision and DeltaNet kernel (`bf16`/`fp32`, `fla`/`torch`, or `any`/`auto` on MPS to preserve `bf16_acts`), eliminating forced BF16→FP32, FLA→Torch, and AdamW8bit→FP32 downgrades with zero client upgrade required. See [docs/UNIFIED_POOL.md](docs/UNIFIED_POOL.md) for the full cross-vendor, cross-generation, cross-precision, cross-optimizer, and cross-engine (`crowdgpt-v2`) SPK3 verification data.
+On Crowd-v1.7 the desktop PyTorch backends (CUDA, ROCm, MPS, XPU, DirectML and CPU) share one pool instead of being split by backend, GPU generation, precision, DeltaNet kernel or optimizer. Each client still trains in its own precision and kernel. `crowdgpt-v2` clients join the same pool through `CROWDGPT_UNIFIED_ENGINES`. Other engines that send `X-Client-Engine` (such as `crowdgpt-rs`), Burn backends and WebGPU browsers only pool with their own kind. `CROWDGPT_UNIFIED_POOL=0` goes back to the old per-backend matching, and `CROWDGPT_UNIFIED_ENGINES=none` keeps the unified pool to PyTorch clients. The unified pool is off on v1.6 and with `CROWDGPT_POOL_BF16=off`.
 
-Peers within `CROWDGPT_SPEED_MATCH_MAX_RATIO` (default `4.0`) of each other's native throughput pair immediately (preferring `<= 2x` measured peers in FIFO order). Extreme speed mismatches (for example a datacenter GPU and a CPU, or any GPU/CPU mismatch) hold up to `CROWDGPT_MATCH_FALLBACK_S` (90 s) for a closer-speed peer before pairing anyway so slow nodes never starve, and the speed hold turns off near round end or once either side reaches starvation. Same-actor anti-Sybil checks, Engram matching, Burn (`BURN-*`) backends, unlisted `X-Client-Engine` isolation (`crowdgpt-rs`), and WebGPU browser isolation remain strictly enforced with their legacy pool targets.
+Inside the pool, peers within 4x of each other's speed (`CROWDGPT_SPEED_MATCH_MAX_RATIO`) pair at once. A bigger gap, such as a fast GPU and a CPU, waits up to 90 seconds for a closer peer before pairing anyway. The cross-check measurements behind this are in [docs/UNIFIED_POOL.md](docs/UNIFIED_POOL.md).
 
-Set `CROWDGPT_UNIFIED_POOL=0` to revert immediately to the legacy per-backend/per-generation matching policy (where `CROWDGPT_V17_FAST_WAIT_S` and `CROWDGPT_V17_PEER_GRACE_S` protect BF16/FLA pairs from forced downgrades), or `CROWDGPT_UNIFIED_ENGINES=none` to restrict unified pooling to PyTorch clients only.
-
-In `/api/stats`, `matchmaking.trainingTargets` counts active pools by assigned precision and kernel (`any-auto` for unified v1.7 pools). The hardware breakdown counts each client under its own backend, precision, and GPU family. For v1.7, `pool_start` includes `deltaNetKernel`, `bf16Capable`, `flaCapable` and `bf16FlaCapable`.
-
-Clients that send `X-Client-Engine` (`crowdgpt-rs`, `crowdgpt-v2`, etc.) are counted per engine in `matchmaking.engines`, and `pool_start` events carry an `engines` field when a member sent one. The name before the slash is part of the hardware signature, so unlisted engines (such as `crowdgpt-rs`) only pool with clients running the same program, while engines explicitly listed in `CROWDGPT_UNIFIED_ENGINES` (default `crowdgpt-v2` on v1.7) participate in the unified pool. The Python client and Burn send no header and behave as before. Verification ignores the header.
+`/api/stats` counts active pools by precision and kernel in `matchmaking.trainingTargets` and clients per engine in `matchmaking.engines`. Verification ignores the engine header.
 
 ## Requirements
 
@@ -40,7 +34,7 @@ export HF_TOKEN=...               # Hugging Face write token, needed to publish 
 crowdgpt-server                   # listens on 0.0.0.0:5006; state is kept in the current directory
 ```
 
-Without `CROWDGPT_ADMIN_SECRET` the `/api/admin/*` routes refuse every call, and without `HF_TOKEN` the weights are not published. A value written into `ADMIN_SECRET`, `HF_TOKEN` or `CROWDGPT_SMTP_PASSWORD` near the top of `src/crowdgpt_server/server.py` takes precedence over the environment. Keep it out of commits: the CI tests and the pre-commit hook fail when any of them has a value.
+Without `CROWDGPT_ADMIN_SECRET` the `/api/admin/*` routes refuse every call, and without `HF_TOKEN` the weights are not published. A value written into `ADMIN_SECRET`, `HF_TOKEN` or `CROWDGPT_SMTP_PASSWORD` near the top of `src/crowdgpt_server/server.py` takes precedence over the environment. Keep it out of commits. The CI tests and the pre-commit hook fail when any of them has a value.
 
 With Docker:
 
@@ -86,7 +80,7 @@ The server has its own version, `SERVER_VERSION` in `src/crowdgpt_server/server.
 
 ## Data on disk
 
-A v1.7 run keeps its state in `runs/v1.7/` under `CROWDGPT_HOME` (or the working directory when unset), or in `runs/v1.7/` under `CROWDGPT_DATA_ROOT` when that is set, as in Docker. `CROWDGPT_STATE_DIR` picks another folder. A v1.6 run uses `CROWDGPT_HOME` (or the working directory) itself. Accounts and the log stay there in both cases.
+A v1.7 run keeps its state in `runs/v1.7/` under `CROWDGPT_HOME` (or the working directory when unset), or in `runs/v1.7/` under `CROWDGPT_DATA_ROOT` when that is set, as in Docker. `CROWDGPT_STATE_DIR` picks another folder. A v1.6 run uses `CROWDGPT_HOME` (or the working directory) itself. Accounts and the log stay there in both cases. `CROWDGPT_MODEL_VERSION` defaults to `v1.7` and picks the run. Switching it neither moves nor deletes checkpoints. After a restart, `/api/model_info` shows which run is live in `modelVersion` and `globalStep`.
 
 | Path | Contents |
 |---|---|
@@ -111,6 +105,7 @@ The open round, its training pools and the pools waiting to be applied are kept 
 | `src/crowdgpt_server/solo_check.py` | Acceptance of a submission by its effect on the loss |
 | `src/crowdgpt_server/krum_stream.py`, `spk3.py` | Streaming delta aggregation, SPK3 control deltas and Krum (reference implementation; a deployment can replace it) |
 | `src/crowdgpt_server/outer_step.py`, `anchor_step.py`, `anchor_runtime.py` | Outer optimizer step and the optional server-side anchor step |
+| `src/crowdgpt_server/checkpoint_diff.py` | Checkpoint patches published to Hugging Face ([docs/CHECKPOINT_DELTAS.md](docs/CHECKPOINT_DELTAS.md)) |
 | `src/crowdgpt_server/token_wsd.py` | Token-based client LR warmup-stable-decay schedule |
 | `src/crowdgpt_server/paths.py` | State directory resolution (`CROWDGPT_HOME`, else working directory) |
 | `src/crowdgpt_server/public_log.py` | Public event log and loss history |
@@ -128,46 +123,26 @@ pip install -e ".[test]"
 python -m pytest
 ```
 
-CI compiles `src/crowdgpt_server/server.py` and runs the tests on every push and pull request.
+CI compiles every Python file, checks that CHANGELOG.md parses for the site and runs the whole test suite on every push and pull request.
 
 ## Security
 
 Do not report vulnerabilities in public issues. Use GitHub's private vulnerability reporting for this repository.
 
-## Local checks (before committing)
+## Local checks
 
-The same checks CI runs (`.github/workflows/checks.yml`) can run locally via the
-stdlib-only runner `scripts/check.py`. Missing tools **SKIP** locally (named in
-the output) while CI stays authoritative; `PASS`/`FAIL`/`SKIP` are the per-check
-results.
-
-macOS/Linux:
+`scripts/check.py` runs checks before you commit or push. It needs only the standard library and skips any tool that is not installed. CI has its own steps, listed under Testing, and does not run pip-audit, hadolint or trivy.
 
 ```sh
 make check        # full tier
-make check-fast   # pre-commit tier
-make fix          # safe ruff autofixes if configured, then checks
-make hooks        # install tiered git hooks (.githooks/)
+make check-fast   # fast tier, what the pre-commit hook runs
+make fix          # ruff autofixes if ruff is configured, then the checks
+make hooks        # use the hooks in .githooks/
 ```
 
-Windows:
+On Windows use `.\check.cmd`, `.\check.cmd --fast` and `python scripts\check.py --install-hooks`. `python scripts/check.py --list` prints the checks.
 
-```bat
-.\check.cmd
-.\check.cmd --fast
-python scripts\check.py --install-hooks
-```
-
-Cross-platform direct form: `python scripts/check.py [--fast|--fix|--list|--tests]`
-(`--list` prints every check and exits without running them).
-
-Fast tier: `py_compile` (`src/crowdgpt_server/server.py`), `yaml_parse` (workflows +
-`renovate.json`), `secret_literals` (`HF_TOKEN`, `ADMIN_SECRET` and `CROWDGPT_SMTP_PASSWORD` are empty in
-what you commit), `shellcheck` (only if `*.sh` files exist in the repo root; listed as
-`absent` when none do).
-Full tier adds: `pip_audit` (`requirements.txt`), `docker_compose_config`,
-`hadolint`, `trivy_fs`.
-The unittest suite is opt-in only: server suite excluded by default (red baseline); pass --tests to run anyway.
+The fast tier compiles the Python files, parses the workflows and `renovate.json`, checks that `HF_TOKEN`, `ADMIN_SECRET` and `CROWDGPT_SMTP_PASSWORD` are empty, and runs shellcheck if the repo root has shell scripts. The full tier adds pip-audit, `docker compose config`, hadolint and trivy. The test suite only runs with `--tests`.
 
 ## License
 
