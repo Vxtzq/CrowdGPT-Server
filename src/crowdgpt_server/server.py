@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # Bumped on every merge into main, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
-SERVER_VERSION = "3.51"
+SERVER_VERSION = "3.52"
 
 import numpy as np
 import torch
@@ -14279,6 +14279,12 @@ def admin_power_user(request: Request = None, secret: str = "", user_id: str = "
     except Exception as e: log.error(f"status refresh after power_user: {e}")
     return {"status": "power_enabled" if enabled else "power_removed", "user_id": uid, "username": name}
 
+def _custom_dataset_user(user_id: str, username: str):
+    with users_lock:
+        uid = _find_user_uuid(user_id, username)
+        return uid, (users_db["users"][uid]["username"] if uid else "")
+
+
 @app.post("/api/admin/custom_dataset")
 async def admin_custom_dataset(request: Request = None, secret: str = ""):
     """Authorize one account to train solo on an arbitrary HF dataset spec.
@@ -14296,10 +14302,9 @@ async def admin_custom_dataset(request: Request = None, secret: str = ""):
     username = str(payload.get("username") or "").strip()
     user_id = str(payload.get("user_id") or "").strip()
     if not username and not user_id: raise HTTPException(400, "user_id or username required")
-    with users_lock:
-        uid = _find_user_uuid(user_id, username)
-        if not uid: raise HTTPException(404, "User not found")
-        name = users_db["users"][uid]["username"]
+    # users_lock is a threading lock, so the lookup runs off the event loop
+    uid, name = await run_in_threadpool(_custom_dataset_user, user_id, username)
+    if not uid: raise HTTPException(404, "User not found")
     if payload.get("clear") or payload.get("enabled") is False:
         with CUSTOM_DATASET_LOCK:
             CUSTOM_DATASET_ASSIGNMENTS.pop(uid, None)
