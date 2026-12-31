@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.51 - 2026-12-31
+
+### Fixed
+- The admin custom dataset route no longer holds the users lock on the event loop, so it can't stall other requests, and the task contract tests know about the new custom dataset helper (#203).
+
 ## 3.50 - 2026-12-31
 
 ### New
