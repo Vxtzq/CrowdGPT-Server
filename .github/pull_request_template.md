@@ -4,4 +4,4 @@
 
 ## Verification
 - [ ] checks green (gh pr checks)
-- [ ] if `client.py` changed: release re-signed (`tools/sign_release.py release`)
+- [ ] `SERVER_VERSION` bumped, `CHANGELOG.md` entry ending in (#N)

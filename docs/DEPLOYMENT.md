@@ -6,26 +6,33 @@ training step. Installing it with scheduling disabled lets you turn it on later.
 ## What lives where
 
 The server derives every path from `CROWDGPT_HOME`, or, when that is unset,
-from the directory it is started from (its working directory): the SQLite database, the
-node key, checkpoints, in-progress uploads, `users.json` and `server.log` are
-created there. Docker starts it in `/app` and the systemd unit in `/opt/crowdgpt`.
-`CROWDGPT_ORCHESTRATOR_DB` and `CROWDGPT_OBJECT_DIR`
-can move the database and the local object store elsewhere; nothing else is
-configurable.
+from the directory it is started from (its working directory). Docker starts it
+in `/app` and the systemd unit in `/opt/crowdgpt`. The node key, the object
+secret, `users.json` and `server.log` always go there.
 
-State that must be backed up:
+A v1.7 run (the default) keeps the rest of its state in `runs/v1.7/` below that
+directory, or below `CROWDGPT_DATA_ROOT` when it is set. The Docker image sets
+`CROWDGPT_DATA_ROOT=/data`, so there it is `/data/runs/v1.7/`. A v1.6 run uses
+the base directory itself, except that with `CROWDGPT_DATA_ROOT` set its
+database and object store go to that directory. `CROWDGPT_STATE_DIR` picks another folder for the run
+state, and `CROWDGPT_ORCHESTRATOR_DB` and `CROWDGPT_OBJECT_DIR` move the
+database and the local object store on their own.
+
+State that must be backed up (`<run>` is `runs/v1.7/` on v1.7, the base
+directory on v1.6):
 
 | Path | Contents |
 |---|---|
-| `orchestrator_state.sqlite3` (+ `-wal`, `-shm`) | rounds, pools, tickets, registry |
+| `<run>/orchestrator_state.sqlite3` (+ `-wal`, `-shm`) | rounds, pools, tickets, registry |
 | `orchestrator_node_key.pem` | node identity — losing it changes the node id |
 | `orchestrator_object_secret` | signs object-store URLs |
-| `checkpoints/` | model and engram checkpoints |
-| `data/` | public round records, dataset cache, object store |
-| `pending_uploads/`, `work_tmp/` | in-flight deltas (expire; safe to drop when stopped) |
+| `<run>/checkpoints/` | model and engram checkpoints, pending deltas |
+| `<run>/data/` | public round records, dataset cache, object store |
+| `<run>/public_log.json`, `<run>/public_events.jsonl`, `<run>/loss_history.json` | public log and loss history |
+| `<run>/pending_uploads/`, `<run>/work_tmp/` | in-flight deltas (expire; safe to drop when stopped) |
 | `users.json` | accounts, stats and flags |
 
-Nothing outside those paths is written.
+The base directory also gets `status.json`, `leaderboard.json` and the log.
 
 ## Docker (recommended)
 
@@ -37,29 +44,25 @@ docker compose logs -f orchestrator
 curl -fsS http://127.0.0.1:5006/api/stats >/dev/null && echo ok
 ```
 
-The compose file puts the orchestrator database and the object store on the
-named volume `crowdgpt-data` (`/data`). Checkpoints, `data/`, `pending_uploads/`,
-`work_tmp/`, `users.json` and logs are written to the working directory, `/app`,
-and do **not** survive container recreation. To keep them, add bind mounts:
+The compose file mounts the named volume `crowdgpt-data` on `/data`. On v1.7
+the whole run lives there (`/data/runs/v1.7/`: checkpoints, database, object
+store, uploads) and survives container recreation. `users.json`, the node key,
+the object secret and `server.log` are written to the working directory,
+`/app`, and do **not** survive it. To keep them, point `CROWDGPT_HOME` at the
+volume as well:
 
 ```yaml
 # docker-compose.override.yml
 services:
   orchestrator:
-    volumes:
-      - crowdgpt-data:/data
-      - ./state/checkpoints:/app/checkpoints
-      - ./state/data:/app/data
-      - ./state/users.json:/app/users.json
+    environment:
+      CROWDGPT_HOME: /data
 ```
 
-Create the host paths and give them to UID 10001 first:
-
-```bash
-mkdir -p state/checkpoints state/data
-touch state/users.json
-sudo chown -R 10001:10001 state
-```
+Copy an existing `users.json` and node key into the volume before the first
+start with that setting. If you use a bind mount instead of the named volume,
+mount a directory, not single files, because the server replaces `users.json`
+by renaming a temporary file next to it.
 
 The image's own `/data` is owned by UID 10001; a root-owned bind mount makes
 SQLite fail with `unable to open database file`.
@@ -93,7 +96,7 @@ curl -fsS http://127.0.0.1:5006/api/stats >/dev/null && echo ok
 ```
 
 The unit runs as `crowdgpt` with `ProtectSystem=strict`; `ReadWritePaths`
-covers both `/opt/crowdgpt` (checkpoints, `users.json`, logs) and
+covers both `/opt/crowdgpt` (`runs/v1.7/`, `users.json`, logs) and
 `/var/lib/crowdgpt` (database, object store). If you move other state, extend
 that list.
 
@@ -199,13 +202,15 @@ With the service stopped, copy the state paths listed above:
 ```bash
 sudo systemctl stop crowdgpt-orchestrator
 sudo rsync -a --delete /var/lib/crowdgpt/ /backup/crowdgpt/var-lib/
-sudo rsync -a --delete /opt/crowdgpt/checkpoints /opt/crowdgpt/data \
-  /opt/crowdgpt/users.json /backup/crowdgpt/app/
+sudo rsync -a --delete /opt/crowdgpt/runs /opt/crowdgpt/users.json \
+  /opt/crowdgpt/orchestrator_node_key.pem /opt/crowdgpt/orchestrator_object_secret \
+  /backup/crowdgpt/app/
 sudo systemctl start crowdgpt-orchestrator
 ```
 
-For Docker, back up the `crowdgpt-data` volume (and the bind mounts, if used)
-the same way. Copying a live SQLite WAL database can produce an inconsistent
-snapshot, so stop the process first.
+On a v1.6 install, copy `/opt/crowdgpt/checkpoints` and `/opt/crowdgpt/data`
+instead of `runs`. For Docker, back up the `crowdgpt-data` volume the same way.
+Copying a live SQLite WAL database can produce an inconsistent snapshot, so
+stop the process first.
 
 The node key is identity: restoring it restores the node id.

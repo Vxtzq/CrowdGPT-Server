@@ -4,6 +4,11 @@ Every version of the CrowdGPT server, newest first. Each merge into main bumps `
 server.py and adds its entry here, and the running server shows its version in `/health` and in
 `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 3.52 - 2026-12-31
+
+### Changed
+- The README, the deployment guide and the notes on sparse deltas, the orchestrator modules, pool overflow and the v1.7 WSD schedule now describe the v1.7 server, and the pull request template asks for the version bump and changelog entry (#202).
+
 ## 3.51 - 2026-12-31
 
 ### Fixed
