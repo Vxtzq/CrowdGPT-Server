@@ -304,7 +304,8 @@ def user_adaptive_summary(stats: Optional[dict], cfg: AdaptiveConfig, *,
 
 def decide_assignment(stats: dict, cfg: AdaptiveConfig, *,
                       verified_submissions: int = 0,
-                      rand: Optional[Callable[[], float]] = None) -> tuple[str, dict]:
+                      rand: Optional[Callable[[], float]] = None,
+                      ref_count: Optional[int] = None) -> tuple[str, dict]:
     """Choose ``"pair"`` or ``"solo"`` for an authenticated volunteer's next task.
 
     Mutates ``stats`` to persist sticky decisions so a volunteer cannot abort
@@ -329,6 +330,11 @@ def decide_assignment(stats: dict, cfg: AdaptiveConfig, *,
             stats["adaptive_solo_granted"] = False
         reason = "floor" if streak >= threshold else "warmup"
         return "pair", {"streak": streak, "pairingRate": 1.0, "reason": reason, "changed": changed}
+    if ref_count is not None and ref_count < cfg.min_ref_pools:
+        # Without enough paired pools to compare against, a solo delta could only be checked
+        # for finite values, so everyone pairs until the reference is rebuilt. A pending solo
+        # grant is kept for later.
+        return "pair", {"streak": streak, "pairingRate": 1.0, "reason": "cold_start", "changed": False}
     if stats.get("adaptive_solo_granted"):
         return "solo", {"streak": streak, "pairingRate": rate, "reason": "sticky_solo", "changed": False}
 
@@ -628,7 +634,9 @@ def evaluate_solo_stats(*, norm: float, opt_steps: int,
 
     cand_profile = normalize_profile(band_norms) if band_norms is not None else None
     if ref_stats.count < cfg.min_ref_pools:
-        return {"accepted": True, "reason": "ok_cold_start", "metrics": metrics}
+        # A solo task handed out before the reference was cleared. It can't be checked, so it
+        # is dropped, but the account did nothing wrong, so it is not a violation.
+        return {"accepted": False, "reason": "cold_start", "metrics": metrics, "penalize": False}
 
     med_rate = ref_stats.median_rate()
     if med_rate is not None and med_rate > 0.0:

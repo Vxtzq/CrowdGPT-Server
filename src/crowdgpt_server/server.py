@@ -5481,6 +5481,9 @@ def _run_power_solo_check(pool: dict) -> Optional[list]:
                 u = users_db["users"].get(uid)
                 if u:
                     u["stats"]["contributions"] = u["stats"].get("contributions", 0) + 1
+                    # Power solo work is not a paired pass. Pin the streak so effective_streak
+                    # never seeds it from these contributions once the power flag is gone.
+                    u["stats"].setdefault("consecutive_valid", 0)
                     save_users_db()
     if not survivors: return None
     log.info(f"⚡ Pool {pool_id}: power solo delta accepted (no cohort cross-check)")
@@ -5559,6 +5562,9 @@ def _adaptive_decide_for_client(client_key: str) -> tuple[str, dict]:
     if not uid:
         return "pair", {"streak": 0, "pairingRate": 1.0, "reason": "anonymous", "changed": False}
     orch_verified = _verified_orch_submissions(uid)
+    # Read before users_lock so the two locks are never nested
+    _grefc = globals().get("_get_adaptive_ref_count")
+    ref_count = _grefc() if callable(_grefc) else 0
     with users_lock:
         if _is_user_banned(uid):
             return "pair", {"streak": 0, "pairingRate": 1.0, "reason": "banned", "changed": False}
@@ -5566,7 +5572,7 @@ def _adaptive_decide_for_client(client_key: str) -> tuple[str, dict]:
         if not u:
             return "pair", {"streak": 0, "pairingRate": 1.0, "reason": "unknown_user", "changed": False}
         mode, info = ADAPTIVE_POLICY.decide_assignment(
-            u["stats"], cfg, verified_submissions=orch_verified
+            u["stats"], cfg, verified_submissions=orch_verified, ref_count=ref_count,
         )
         if info.get("changed"):
             save_users_db()
@@ -5822,7 +5828,7 @@ def _run_adaptive_solo_check(pool: dict) -> Optional[list]:
                   **{k: round(v, 4) for k, v in verdict["metrics"].items() if isinstance(v, float)})
         try: os.remove(path)
         except Exception: pass
-        if uid:
+        if uid and verdict.get("penalize", True):
             with users_lock:
                 u = users_db["users"].get(uid)
                 if u:
@@ -14272,6 +14278,8 @@ def admin_power_user(request: Request = None, secret: str = "", user_id: str = "
             if note: u["power_note"] = note[:200]
         else:
             u.pop("power", None); u.pop("power_since", None); u.pop("power_note", None)
+            # Earn solo again through paired checks, not through power solo contributions
+            u.setdefault("stats", {}).setdefault("consecutive_valid", 0)
         save_users_db()
         name = u["username"]
     log.warning(f"⚡ Admin {'granted' if enabled else 'removed'} power user: {name} ({uid})")

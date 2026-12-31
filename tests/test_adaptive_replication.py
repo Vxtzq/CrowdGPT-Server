@@ -163,6 +163,23 @@ class AdaptiveReplicationPolicyTests(unittest.TestCase):
         self.assertEqual(stats["consecutive_valid"], 0)
         self.assertTrue(stats["adaptive_must_pair"])
 
+    def test_cold_reference_hands_out_pairs_only(self):
+        cfg = AR.AdaptiveConfig(enabled=True, min_streak=5, min_rate=0.10, min_ref_pools=2)
+        stats = {"consecutive_valid": 200, "byzantine_flags": 0}
+        for count in (0, 1):
+            mode, info = AR.decide_assignment(dict(stats), cfg, rand=lambda: 0.99, ref_count=count)
+            self.assertEqual((mode, info["reason"]), ("pair", "cold_start"))
+        granted = dict(stats, adaptive_solo_granted=True)
+        self.assertEqual(AR.decide_assignment(granted, cfg, rand=lambda: 0.99, ref_count=0)[0], "pair")
+        self.assertTrue(granted["adaptive_solo_granted"])
+        self.assertEqual(AR.decide_assignment(dict(stats), cfg, rand=lambda: 0.99, ref_count=2)[0], "solo")
+
+    def test_pinned_streak_is_not_seeded_from_contributions(self):
+        former_power = {"contributions": 40, "byzantine_flags": 0, "consecutive_valid": 0}
+        self.assertEqual(AR.effective_streak(former_power), 0)
+        cfg = AR.AdaptiveConfig(enabled=True, min_streak=5, min_rate=0.10, min_ref_pools=2)
+        self.assertEqual(AR.decide_assignment(former_power, cfg, rand=lambda: 0.99, ref_count=10)[0], "pair")
+
     def test_paired_ref_stats_and_evaluate_solo_stats(self):
         cfg = AR.AdaptiveConfig(
             enabled=True, min_ref_pools=2, max_norm_ratio=4.0,
@@ -171,11 +188,16 @@ class AdaptiveReplicationPolicyTests(unittest.TestCase):
         ref = AR.PairedRefStats(model_size=1024, max_entries=16, profile_bands=16)
         base_profile = [1.0 + 0.1 * (i % 4) for i in range(16)]
 
-        # Cold start (< min_ref_pools): valid finite delta accepted, anti-aligned & replay rejected.
+        # Cold start (< min_ref_pools): nothing to compare with, so the delta is dropped without
+        # counting against the account. Anti-aligned and replay are still flagged as such.
         v_cold = AR.evaluate_solo_stats(norm=10.0, opt_steps=100, band_norms=base_profile,
                                         fleet_cos=0.05, ref_stats=ref, cfg=cfg)
-        self.assertTrue(v_cold["accepted"])
-        self.assertEqual(v_cold["reason"], "ok_cold_start")
+        self.assertFalse(v_cold["accepted"])
+        self.assertEqual(v_cold["reason"], "cold_start")
+        self.assertFalse(v_cold["penalize"])
+        v_nofleet = AR.evaluate_solo_stats(norm=10.0, opt_steps=100, band_norms=base_profile,
+                                           fleet_cos=None, ref_stats=ref, cfg=cfg)
+        self.assertFalse(v_nofleet["accepted"])
 
         v_inv = AR.evaluate_solo_stats(norm=10.0, opt_steps=100, band_norms=base_profile,
                                        fleet_cos=-0.25, ref_stats=ref, cfg=cfg)
