@@ -271,6 +271,12 @@ def stream_init_engram_to_file(
                 pass
 
 
+def _track_wte_slice_end(track: CANARY_POLICY.CanaryTrack) -> int:
+    """Leading ``wte`` slice end matching canonical ``server._wte_param_slice_end``."""
+    n_wte = int(track.model_config.get("vocabSize", 0) or 0) * int(track.model_config.get("dim", 0) or 0)
+    return n_wte if (0 < n_wte < int(track.model_size)) else 0
+
+
 def _outer_momentum_sig_for_track(track: CANARY_POLICY.CanaryTrack) -> dict:
     """Matches canonical ``server._outer_momentum_config_sig`` schema for seamless promotion."""
     mom = round(float(track.outer_momentum), 6)
@@ -279,12 +285,20 @@ def _outer_momentum_sig_for_track(track: CANARY_POLICY.CanaryTrack) -> dict:
         "target_lr": float(track.target_lr),
         "online_step_tokens": int(track.online_step_tokens),
     }
-    wte_end = int(track.model_config.get("vocabSize", 0) or 0) * int(track.model_config.get("dim", 0) or 0)
+    wte_end = _track_wte_slice_end(track)
     if wte_end > 0:
         wm = round(float(track.wte_outer_momentum), 6)
         if abs(wm - mom) > 1e-9:
             sig["wte_momentum"] = wm
     return sig
+
+
+def _outer_mla_sig_for_track(track: CANARY_POLICY.CanaryTrack) -> dict:
+    """Matches canonical ``server._outer_mla_prev_buffer`` signature schema for seamless promotion."""
+    return {
+        **_outer_momentum_sig_for_track(track),
+        "mla_alpha": round(float(track.outer_mla_alpha), 6),
+    }
 
 
 def apply_deltas_disk_banded(
@@ -302,6 +316,9 @@ def apply_deltas_disk_banded(
     step_fraction: float,
     max_weight_norm: float,
     mom_sig: Optional[dict] = None,
+    mla_path: Optional[Path] = None,
+    mla_alpha: float = 0.0,
+    mla_sig: Optional[dict] = None,
     drop_cache_fn: Optional[Callable] = None,
     band_elems: int = _BAND_ELEMS,
 ) -> Tuple[bool, float, float, str]:
@@ -311,9 +328,12 @@ def apply_deltas_disk_banded(
     ``eff = pw * weight * step_scale * clip_scale`` matches
     ``server.apply_round_aggregation``.
 
-    Writes updated weights and outer velocity to atomic ``.tmp`` files with
-    periodic 128 MiB ``fdatasync`` + ``POSIX_FADV_DONTNEED`` eviction, and only
-    commits via ``os.replace`` after the post-step global norm sanity check
+    Optionally applies trunk-only Momentum Lookahead (``d_eff = d + alpha * (d - d_prev)``
+    on ``[wte_end:]`` when ``wte_mom <= 0``) backed by ``mla_path``.
+
+    Writes updated weights, outer velocity, and MLA previous normalized deltas to atomic
+    ``.tmp`` files with periodic 128 MiB ``fdatasync`` + ``POSIX_FADV_DONTNEED`` eviction,
+    and only commits via ``os.replace`` after the post-step global norm sanity check
     passes (``0.70 <= post_norm / pre_norm <= 1.50``, including rejecting a
     collapsed ``post_norm == 0``).
     Returns ``(applied, pre_norm, post_norm, reason)``.
@@ -326,6 +346,8 @@ def apply_deltas_disk_banded(
 
     use_mom = (mom > 0.0) or (wte_end > 0 and wte_mom > 0.0)
     decoupled_wte = use_mom and wte_end > 0 and abs(wte_mom - mom) > 1e-9
+    use_mla = (mla_path is not None and float(mla_alpha) > 0.0 and float(applied_pw) > 0.0)
+    mla_skip_wte = (use_mla and wte_end > 0 and wte_mom <= 0.0)
     oscale = outer_step.streaming_scales(lr=lr, momentum=mom, step_fraction=step_fraction) if use_mom else None
     wte_oscale = (
         outer_step.streaming_scales(lr=lr, momentum=wte_mom, step_fraction=step_fraction)
@@ -343,27 +365,57 @@ def apply_deltas_disk_banded(
             log.info(f"🔄 Canary outer momentum schedule changed ({prev_sig} → {mom_sig}); zeroing stale velocity")
             has_prev_mom = False
 
+    mla_meta_path = mla_path.with_suffix(".meta.json") if mla_path is not None else None
+    has_prev_mla = False
+    if use_mla and mla_path is not None and mla_path.exists() and mla_path.stat().st_size == n_total * 4:
+        try:
+            prev_mla_meta = json.loads(mla_meta_path.read_text(encoding="utf-8")) if (mla_meta_path and mla_meta_path.exists()) else None
+        except (OSError, ValueError):
+            prev_mla_meta = None
+        if isinstance(prev_mla_meta, dict) and prev_mla_meta.get("populated") is True:
+            sig_no_pop = {k: v for k, v in prev_mla_meta.items() if k != "populated"}
+            if mla_sig is None or sig_no_pop == mla_sig:
+                has_prev_mla = True
+            else:
+                log.info(f"🔄 Canary outer MLA schedule changed ({sig_no_pop} → {mla_sig}); resetting prev delta")
+
     model_tmp = model_path.with_name(f".{model_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     mom_tmp = momentum_path.with_name(f".{momentum_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp") if use_mom else None
+    mla_tmp = mla_path.with_name(f".{mla_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp") if (use_mla and mla_path is not None) else None
 
     readers = []
     try:
         for _path, df, eff in validated:
             readers.append((krum_stream.open_base_delta_band_reader(df), float(eff)))
+        if not readers:
+            return False, 0.0, 0.0, "empty"
 
         pre_norm_sq = 0.0
         post_norm_sq = 0.0
         wd_mul = (1.0 - float(lr) * float(wd) * float(applied_pw)) if wd > 0.0 else 1.0
+        inv_pw = (1.0 / float(applied_pw)) if use_mla else 0.0
+        a_mla = float(mla_alpha) if use_mla else 0.0
 
         with open(model_path, "rb") as w_in, open(model_tmp, "wb") as w_out:
-            v_in = open(momentum_path, "rb") if has_prev_mom else None
-            v_out = open(mom_tmp, "wb") if mom_tmp is not None else None
+            v_in = v_out = m_in = m_out = None
             w_in_fd = w_in.fileno()
             w_out_fd = w_out.fileno()
-            v_in_fd = v_in.fileno() if v_in is not None else -1
-            v_out_fd = v_out.fileno() if v_out is not None else -1
+            v_in_fd = v_out_fd = m_in_fd = m_out_fd = -1
             dirty = 0
+            completed = False
             try:
+                if has_prev_mom:
+                    v_in = open(momentum_path, "rb")
+                    v_in_fd = v_in.fileno()
+                if mom_tmp is not None:
+                    v_out = open(mom_tmp, "wb")
+                    v_out_fd = v_out.fileno()
+                if has_prev_mla and mla_path is not None:
+                    m_in = open(mla_path, "rb")
+                    m_in_fd = m_in.fileno()
+                if mla_tmp is not None:
+                    m_out = open(mla_tmp, "wb")
+                    m_out_fd = m_out.fileno()
                 for b0 in range(0, n_total, band_elems):
                     cnt = min(band_elems, n_total - b0)
                     b1 = b0 + cnt
@@ -409,6 +461,20 @@ def apply_deltas_disk_banded(
                     for rdr, eff in readers:
                         rdr.accumulate_band(b0, b1, acc, eff)
 
+                    d_bar = None
+                    if use_mla:
+                        mla_split = max(0, min(cnt, int(wte_end) - b0)) if mla_skip_wte else 0
+                        m_raw = m_in.read(cnt * 4) if m_in is not None else None
+                        if m_raw is not None and len(m_raw) < cnt * 4:
+                            raise RuntimeError("short read from canary outer_mla_prev.f32")
+                        d_bar = torch.zeros(cnt, dtype=torch.float32)
+                        if mla_split < cnt:
+                            torch.mul(acc[mla_split:], inv_pw, out=d_bar[mla_split:])
+                            if m_raw is not None:
+                                prev_m = torch.from_numpy(np.frombuffer(m_raw, dtype="<f4").copy())
+                                acc[mla_split:].mul_(1.0 + a_mla).add_(prev_m[mla_split:], alpha=-(a_mla * float(applied_pw)))
+                                del prev_m
+
                     if not use_mom:
                         w.add_(acc, alpha=float(lr))
                     elif not decoupled_wte:
@@ -440,7 +506,12 @@ def apply_deltas_disk_banded(
                         v_out.write(vb)
                         dirty += len(vb)
                         del vb
-                    del w, v, acc, wb
+                    if m_out is not None and d_bar is not None:
+                        mb_bytes = d_bar.numpy().astype("<f4", copy=False).tobytes()
+                        m_out.write(mb_bytes)
+                        dirty += len(mb_bytes)
+                        del mb_bytes
+                    del w, v, acc, d_bar, wb
 
                     if dirty >= _FADV_FLUSH_BYTES:
                         w_out.flush()
@@ -451,17 +522,38 @@ def apply_deltas_disk_banded(
                             _fadvise_dontneed_fd(v_out_fd, 0, v_out.tell(), sync=True)
                         if v_in is not None:
                             _fadvise_dontneed_fd(v_in_fd, 0, v_in.tell(), sync=False)
+                        if m_out is not None:
+                            m_out.flush()
+                            _fadvise_dontneed_fd(m_out_fd, 0, m_out.tell(), sync=True)
+                        if m_in is not None:
+                            _fadvise_dontneed_fd(m_in_fd, 0, m_in.tell(), sync=False)
                         dirty = 0
+                completed = True
             finally:
-                if v_in is not None:
-                    _fadvise_dontneed_fd(v_in_fd, 0, 0, sync=False)
-                    v_in.close()
-                if v_out is not None:
-                    v_out.flush()
-                    _fadvise_dontneed_fd(v_out_fd, 0, 0, sync=True)
-                    v_out.close()
-            w_out.flush()
-            _fadvise_dontneed_fd(w_out_fd, 0, 0, sync=True)
+                for fh, fd, is_out in (
+                    (v_in, v_in_fd, False),
+                    (v_out, v_out_fd, True),
+                    (m_in, m_in_fd, False),
+                    (m_out, m_out_fd, True),
+                ):
+                    if fh is None:
+                        continue
+                    try:
+                        if is_out and completed:
+                            fh.flush()
+                            _fadvise_dontneed_fd(fd, 0, 0, sync=True)
+                        elif not is_out:
+                            _fadvise_dontneed_fd(fd, 0, 0, sync=False)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            fh.close()
+                        except OSError:
+                            pass
+            if completed:
+                w_out.flush()
+                _fadvise_dontneed_fd(w_out_fd, 0, 0, sync=True)
             _fadvise_dontneed_fd(w_in_fd, 0, 0, sync=False)
 
         pre_norm = math.sqrt(max(0.0, pre_norm_sq))
@@ -516,6 +608,15 @@ def apply_deltas_disk_banded(
                     CANARY_POLICY._write_json_atomic(mom_meta_path, mom_sig)
                 except Exception:
                     pass
+        if mla_tmp is not None and mla_path is not None:
+            os.replace(mla_tmp, mla_path)
+            if callable(drop_cache_fn):
+                drop_cache_fn(mla_path)
+            if mla_meta_path is not None:
+                try:
+                    CANARY_POLICY._write_json_atomic(mla_meta_path, {**(mla_sig or {}), "populated": True})
+                except Exception:
+                    pass
         return True, pre_norm, post_norm, "ok"
     finally:
         for rdr, _ in readers:
@@ -523,7 +624,7 @@ def apply_deltas_disk_banded(
                 rdr.close()
             except Exception:
                 pass
-        for tmp in (model_tmp, mom_tmp):
+        for tmp in (model_tmp, mom_tmp, mla_tmp):
             if tmp is not None and tmp.exists():
                 try:
                     tmp.unlink()
@@ -1019,6 +1120,9 @@ class CanaryRuntime:
     def momentum_file(self, track_id: str) -> Path:
         return self.checkpoint_dir(track_id) / "outer_momentum.f32"
 
+    def mla_file(self, track_id: str) -> Path:
+        return self.checkpoint_dir(track_id) / "outer_mla_prev.f32"
+
     def pending_deltas_dir(self, track_id: str) -> Path:
         return self.checkpoint_dir(track_id) / "pending_deltas"
 
@@ -1249,8 +1353,18 @@ class CanaryRuntime:
                     f"canonical model={cinfo['model_size']}, engram={cinfo['engram_params']})"
                 )
 
-        # Require enough free disk for model + outer_momentum + atomic staging copy + engram + engram staging copy.
-        need_bytes = model_size * 4 * 3 + engram_params * 4 * 2
+        raw_mla = spec.get("outerMlaAlpha", spec.get("outer_mla_alpha", None))
+        norm_mv = CANARY_POLICY.normalize_track_model_version(track_mv)
+        _arch_cfg = str(model_cfg.get("architecture") or "").strip()
+        _is_v18_default = (_arch_cfg == "CrowdV18") if _arch_cfg else (norm_mv == "v1.8" or norm_mv.startswith("v1.8-"))
+        est_mla_alpha = (
+            (0.9 if _is_v18_default else 0.0)
+            if raw_mla is None
+            else CANARY_POLICY._validate_float(raw_mla, "outer_mla_alpha", lo=0.0, hi=2.0)
+        )
+        # Require enough free disk for model + outer_momentum (+ optional mla_prev) + atomic staging copies + engram.
+        mla_extra_bytes = (model_size * 4 * 2) if est_mla_alpha > 0.0 else 0
+        need_bytes = model_size * 4 * 3 + mla_extra_bytes + engram_params * 4 * 2
         if self.host.free_disk_bytes() < need_bytes:
             raise ValueError(f"Insufficient disk space for canary track (need ~{need_bytes / 2**30:.2f} GiB)")
 
@@ -1291,6 +1405,7 @@ class CanaryRuntime:
             server_lr=spec.get("serverLr", spec.get("server_lr", 0.7)),
             outer_momentum=spec.get("outerMomentum", spec.get("outer_momentum", 0.5)),
             wte_outer_momentum=spec.get("wteOuterMomentum", spec.get("wte_outer_momentum", 0.0)),
+            outer_mla_alpha=raw_mla,
             weight_decay=spec.get("weightDecay", spec.get("weight_decay", 0.0)),
             online_step_tokens=spec.get("onlineStepTokens", spec.get("online_step_tokens", 75_000_000)),
             min_agg_deltas=spec.get("minAggDeltas", spec.get("min_agg_deltas", 1)),
@@ -1388,21 +1503,40 @@ class CanaryRuntime:
             "serverLr": "server_lr",
             "outerMomentum": "outer_momentum",
             "wteOuterMomentum": "wte_outer_momentum",
+            "outerMlaAlpha": "outer_mla_alpha",
             "minAggDeltas": "min_agg_deltas",
             "evalUrl": "eval_url",
             "roundDurationHours": "round_duration_hours",
         }
         norm_patch = {key_map.get(k, k): v for k, v in (patch or {}).items()}
-        track, reset_mom = self.registry.update_track(track_id, norm_patch)
-        if reset_mom:
+        if "outer_mla_alpha" in norm_patch and norm_patch["outer_mla_alpha"] is not None:
+            want_mla = CANARY_POLICY._validate_float(norm_patch["outer_mla_alpha"], "outer_mla_alpha", lo=0.0, hi=2.0)
+            cur_track = self.registry.get_track(track_id)
+            if cur_track is not None and float(cur_track.outer_mla_alpha) <= 0.0 and want_mla > 0.0:
+                need_mla_bytes = int(cur_track.model_size) * 4 * 2
+                if self.host.free_disk_bytes() < need_mla_bytes:
+                    raise ValueError(f"Insufficient disk space to enable outerMlaAlpha (need ~{need_mla_bytes / 2**30:.2f} GiB)")
+        rflags: dict = {}
+        track, reset_mom = self.registry.update_track(track_id, norm_patch, reset_flags=rflags)
+        reset_mla = bool(rflags.get("reset_mla", reset_mom))
+        if reset_mom or reset_mla:
             with self.host.apply_lock:
-                mp = self.momentum_file(track.track_id)
-                for fp in (mp, mp.with_suffix(".meta.json")):
-                    if fp.exists():
-                        try:
-                            fp.unlink()
-                        except OSError:
-                            pass
+                if reset_mom:
+                    mp = self.momentum_file(track.track_id)
+                    for fp in (mp, mp.with_suffix(".meta.json")):
+                        if fp.exists():
+                            try:
+                                fp.unlink()
+                            except OSError:
+                                pass
+                if reset_mla:
+                    mlap = self.mla_file(track.track_id)
+                    for fp in (mlap, mlap.with_suffix(".meta.json")):
+                        if fp.exists():
+                            try:
+                                fp.unlink()
+                            except OSError:
+                                pass
         with self._lock:
             self._elig_cache.clear()
             pub = self._track_pubs.get(track.track_id)
@@ -1605,6 +1739,7 @@ class CanaryRuntime:
             "engramCodecPolicy": self.host.engram_codec_policy(),
             "outerMomentum": float(track.outer_momentum),
             "wteOuterMomentum": float(track.wte_outer_momentum),
+            "outerMlaAlpha": round(float(track.outer_mla_alpha), 4),
             "cohortSize": 1,
             "maxCohortSize": 1,
             "matchmaking": {
@@ -2917,7 +3052,7 @@ class CanaryRuntime:
                     return {"applied": False, "reason": "no_readable_deltas"}
 
                 step_fraction = min(1.0, max(0.0, applied_pw))
-                wte_end = int(track.model_config.get("vocabSize", 0) or 0) * int(track.model_config.get("dim", 0) or 0)
+                wte_end = _track_wte_slice_end(track)
                 ok, pre_norm, post_norm, reason = apply_deltas_disk_banded(
                     self.model_file(track_id),
                     self.momentum_file(track_id),
@@ -2932,6 +3067,9 @@ class CanaryRuntime:
                     step_fraction=step_fraction,
                     max_weight_norm=float(track.max_weight_norm),
                     mom_sig=_outer_momentum_sig_for_track(track),
+                    mla_path=self.mla_file(track_id),
+                    mla_alpha=float(track.outer_mla_alpha),
+                    mla_sig=_outer_mla_sig_for_track(track),
                     drop_cache_fn=self.host.drop_page_cache,
                 )
                 if ok and engram_specs and track.engram_params > 0:
@@ -2980,11 +3118,13 @@ class CanaryRuntime:
                 workIds=total_tokens,
                 norm=round(post_norm, 4),
                 dt=round(step_fraction, 4),
+                outerMlaAlpha=round(float(track.outer_mla_alpha), 4),
             )
             pub.export_static()
         log.info(
             f"🐤 Canary {track_id} step {step_now}: applied {len(validated)} solo delta(s), "
-            f"tokens={total_tokens:,}, ‖W‖ {pre_norm:.2f} → {post_norm:.2f} (dt={step_fraction:.4f})"
+            f"tokens={total_tokens:,}, ‖W‖ {pre_norm:.2f} → {post_norm:.2f} (dt={step_fraction:.4f}"
+            + (f", mla={track.outer_mla_alpha:.2f})" if float(track.outer_mla_alpha) > 0.0 else ")")
         )
         return {"applied": True, "step": step_now, "deltas": len(validated), "preNorm": pre_norm, "postNorm": post_norm}
 
@@ -3084,6 +3224,7 @@ class CanaryRuntime:
                     "trackId": tid,
                     "modelVersion": track.model_version,
                     "modelConfig": track.model_config,
+                    "outerMlaAlpha": round(float(track.outer_mla_alpha), 4),
                     "globalStep": step_snap,
                     "round": round_snap,
                     "modelSize": int(track.model_size),
@@ -3263,6 +3404,7 @@ class CanaryRuntime:
                 server_lr=float(track.server_lr),
                 outer_momentum=float(track.outer_momentum),
                 wte_outer_momentum=float(track.wte_outer_momentum),
+                outer_mla_alpha=float(track.outer_mla_alpha),
                 weight_decay=float(track.weight_decay),
                 online_step_tokens=int(track.online_step_tokens),
                 max_delta_apply_norm=float(track.max_delta_apply_norm),

@@ -34,7 +34,8 @@ python tools/svd_init_v18.py \
   --patch-bin /data/runs/canary/tracks/v1.8-cand1/checkpoints/model_latest.bin
 ```
 
-## Canary Server Mode Integration Note (PR #195)
+## Canary Server Mode Integration (Stacked on PR #195)
 
+- `_CanaryHost.is_v17_like_config` delegates to `_is_v17_family_config` so `v1.8` canary tracks initialize Engram with `std = 0.01`, inherit `uint16` dataset defaults, and use streaming 16 MiB disk init with exact `S_0 == 0` step-0 parity.
 - `_is_v18_config(cfg)` and `_is_v17_config(cfg)` treat a non-empty `architecture` field (`"CrowdV18"` vs. `"CrowdV17"`) as authoritative, so a Canary track running `CrowdV17` under a `v1.8-*` label is never misclassified as `CrowdV18`.
-- When rebasing or merging alongside Canary Server Mode (PR #195), update `canary_runtime.is_v17_like_config` to delegate to `_is_v17_family_config` so `v1.8` tracks inherit v1.7+ Engram `std=0.01`, `uint16` dataset, and streaming 16 MiB init cleanly.
+- `CanaryTrack` and `CanonicalOverride` carry `outer_mla_alpha` (JSON API key `outerMlaAlpha`, default `0.9` for `CrowdV18` / `v1.8`, `0.0` for `v1.6`/`v1.7`), wired into disk-streamed `canary_runtime.apply_deltas_disk_banded` (`checkpoints/outer_mla_prev.f32` with atomic `.tmp` staging, `"populated": true` metadata, and 128 MiB page-cache eviction) and preserved seamlessly across live promotion to canonical (`_rebind_canonical_state_paths` + `_apply_canonical_override_hyperparams`, overriding stale env defaults).

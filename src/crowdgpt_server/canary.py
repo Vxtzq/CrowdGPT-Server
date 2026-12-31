@@ -480,6 +480,7 @@ class CanaryTrack:
     server_lr: float = 0.7
     outer_momentum: float = 0.5
     wte_outer_momentum: float = 0.0
+    outer_mla_alpha: float = 0.0
     weight_decay: float = 0.0
     online_step_tokens: int = 75_000_000
     min_agg_deltas: int = 1
@@ -567,6 +568,7 @@ class CanaryTrack:
             "targetLocalSteps": int(self.target_local_steps),
             "serverLr": float(self.server_lr),
             "outerMomentum": float(self.outer_momentum),
+            "outerMlaAlpha": round(float(self.outer_mla_alpha), 4),
             "createdAt": float(self.created_at),
             "updatedAt": float(self.updated_at),
             "promotedAt": self.promoted_at,
@@ -613,6 +615,7 @@ class CanonicalOverride:
     server_lr: float = 0.7
     outer_momentum: float = 0.5
     wte_outer_momentum: float = 0.0
+    outer_mla_alpha: float = 0.0
     weight_decay: float = 0.0
     online_step_tokens: int = 75_000_000
     max_delta_apply_norm: float = 500.0
@@ -836,6 +839,7 @@ class CanaryRegistry:
         server_lr: float = 0.7,
         outer_momentum: float = 0.5,
         wte_outer_momentum: float = 0.0,
+        outer_mla_alpha: Optional[float] = None,
         weight_decay: float = 0.0,
         online_step_tokens: int = 75_000_000,
         min_agg_deltas: int = 1,
@@ -866,6 +870,12 @@ class CanaryRegistry:
         slr = _validate_float(server_lr, "server_lr", lo=1e-4, hi=10.0)
         omom = _validate_float(outer_momentum, "outer_momentum", lo=0.0, hi=0.99)
         wmom = _validate_float(wte_outer_momentum, "wte_outer_momentum", lo=0.0, hi=0.99)
+        if outer_mla_alpha is None:
+            _arch = str((model_config or {}).get("architecture") or "").strip()
+            _is_v18 = (_arch == "CrowdV18") if _arch else (mv == "v1.8" or mv.startswith("v1.8-"))
+            omla = 0.9 if _is_v18 else 0.0
+        else:
+            omla = _validate_float(outer_mla_alpha, "outer_mla_alpha", lo=0.0, hi=2.0)
         wd = _validate_float(weight_decay, "weight_decay", lo=0.0, hi=1.0)
         ost = _validate_int(online_step_tokens, "online_step_tokens", lo=0, hi=10_000_000_000)
         mad = _validate_int(min_agg_deltas, "min_agg_deltas", lo=1, hi=256)
@@ -934,6 +944,7 @@ class CanaryRegistry:
                 server_lr=slr,
                 outer_momentum=omom,
                 wte_outer_momentum=wmom,
+                outer_mla_alpha=omla,
                 weight_decay=wd,
                 online_step_tokens=ost,
                 min_agg_deltas=mad,
@@ -972,7 +983,8 @@ class CanaryRegistry:
             self.save()
             return track
 
-    def update_track(self, track_id: str, patch: dict, *, now: Optional[float] = None) -> Tuple[CanaryTrack, bool]:
+    def update_track(self, track_id: str, patch: dict, *, now: Optional[float] = None,
+                     reset_flags: Optional[dict] = None) -> Tuple[CanaryTrack, bool]:
         """Update track config live. Returns ``(track, reset_momentum)``."""
         tid = validate_track_id(track_id)
         if not isinstance(patch, dict) or not patch:
@@ -1000,6 +1012,7 @@ class CanaryRegistry:
                         f"({MAX_TOTAL_TRAFFIC_SHARE:.2f})"
                     )
             reset_mom = False
+            reset_mla = False
             if "label" in patch and patch["label"] is not None:
                 track.label = str(patch["label"]).strip()[:120] or track.track_id
             if "lease_tasks" in patch and patch["lease_tasks"] is not None:
@@ -1038,6 +1051,11 @@ class CanaryRegistry:
                 if abs(val - track.wte_outer_momentum) > 1e-9:
                     reset_mom = True
                 track.wte_outer_momentum = val
+            if "outer_mla_alpha" in patch and patch["outer_mla_alpha"] is not None:
+                val = _validate_float(patch["outer_mla_alpha"], "outer_mla_alpha", lo=0.0, hi=2.0)
+                if abs(val - track.outer_mla_alpha) > 1e-9:
+                    reset_mla = True
+                track.outer_mla_alpha = val
             if "min_agg_deltas" in patch and patch["min_agg_deltas"] is not None:
                 track.min_agg_deltas = _validate_int(patch["min_agg_deltas"], "min_agg_deltas", lo=1, hi=256)
             if "eval_url" in patch and patch["eval_url"] is not None:
@@ -1062,6 +1080,9 @@ class CanaryRegistry:
                     if l.track_id == tid and not l.active_task_id and not l.pinned:
                         self.leases.pop(ck, None)
             self.save()
+            if isinstance(reset_flags, dict):
+                reset_flags["reset_mom"] = bool(reset_mom)
+                reset_flags["reset_mla"] = bool(reset_mom or reset_mla)
             return track, reset_mom
 
     def set_pin(self, target_key: str, track_id: Optional[str]) -> dict:

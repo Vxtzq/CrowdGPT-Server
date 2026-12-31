@@ -932,7 +932,10 @@ def _v17_param_layout(cfg: dict):
 
 
 def _v18_beta_bias_for_scale(beta_scale: float, base_bias: float = -1.6) -> float:
-    p_target = (1.0 / (1.0 + math.exp(-float(base_bias)))) / float(beta_scale)
+    s = float(beta_scale)
+    if not math.isfinite(s) or s <= 0.0:
+        raise ValueError(f"deltanetBetaScale must be a positive finite number, got {beta_scale!r}")
+    p_target = (1.0 / (1.0 + math.exp(-float(base_bias)))) / s
     p_target = min(max(p_target, 1e-6), 1.0 - 1e-6)
     return math.log(p_target / (1.0 - p_target))
 
@@ -986,6 +989,19 @@ def _v18_param_layout(cfg: dict):
     gdn_momentum = bool(cfg.get("deltanetMomentum", True))
     eng_buckets = int(cfg.get("engramBuckets", 683593))
     eng_dim = int(cfg.get("engramDim", 512))
+    vocab_size = int(cfg["vocabSize"])
+    if vocab_size <= 0 or d <= 0 or hd <= 0 or nh <= 0 or nkv <= 0:
+        raise ValueError(f"Invalid CrowdV18 geometry: vocabSize={vocab_size}, dim={d}, headDim={hd}, nHeads={nh}, nKvHeads={nkv}")
+    if n_entry < 0 or n_core < 0 or n_exit < 0:
+        raise ValueError(f"Invalid CrowdV18 layer counts: entry={n_entry}, core={n_core}, exit={n_exit}")
+    if s0_rank > hd:
+        raise ValueError(f"deltanetS0Rank ({s0_rank}) cannot exceed headDim ({hd})")
+    if gdn_conv not in (0, 4):
+        raise ValueError(f"deltanetConv must be 0 or 4, got {gdn_conv}")
+    if eng_buckets < 0:
+        raise ValueError(f"engramBuckets must be >= 0, got {eng_buckets}")
+    if eng_buckets > 0 and eng_dim <= 0:
+        raise ValueError(f"engramDim must be > 0 when engramBuckets={eng_buckets}")
     ctx_eng_bias = float(cfg.get("ctxEngramBias", -2.0))
 
     entry_ws = _v18_resolve_widths(cfg.get("mlpEntryWidths"), n_entry, default_h, (6528, 6528, 4864, 4864, 4864, 4864))
@@ -2818,10 +2834,14 @@ CROSS_CHECK = {
 }
 
 
+_CANONICAL_OVERRIDE_ACTIVE = (_BOOT_CANONICAL_OVERRIDE is not None)
+
+
 def _apply_canonical_override_hyperparams(ov) -> None:
     """Apply all persisted Canary->Canonical hyperparameters (used at boot and live promotion)."""
     if ov is None:
         return
+    globals()["_CANONICAL_OVERRIDE_ACTIVE"] = True
     CROSS_CHECK["TARGET_LR"] = float(ov.target_lr)
     CROSS_CHECK["TARGET_WARMUP_STEPS"] = int(ov.target_warmup_steps)
     CROSS_CHECK["TARGET_LOCAL_STEPS"] = int(ov.target_local_steps)
@@ -2837,6 +2857,8 @@ def _apply_canonical_override_hyperparams(ov) -> None:
     FL_CONFIG["MAX_WEIGHT_NORM"] = float(ov.max_weight_norm)
     globals()["CROWDGPT_OUTER_MOMENTUM"] = float(ov.outer_momentum)
     globals()["CROWDGPT_WTE_OUTER_MOMENTUM"] = float(ov.wte_outer_momentum)
+    _default_mla = 0.9 if _is_v18_config(ov.model_config) else 0.0
+    globals()["CROWDGPT_OUTER_MLA_ALPHA"] = float(getattr(ov, "outer_mla_alpha", _default_mla))
     globals()["ONLINE_STEP_TOKENS"] = int(ov.online_step_tokens)
     dim_v = int((ov.model_config or {}).get("dim") or LORA_CONFIG["FULL_RANK"])
     LORA_CONFIG["FULL_RANK"] = dim_v
@@ -10717,16 +10739,20 @@ def outer_momentum() -> float:
     """Configured outer momentum for the round, re-read each time.
 
     ``CROWDGPT_OUTER_MOMENTUM`` is the DiLoCo beta (default 0.5, overridable via the
-    ``CROWDGPT_OUTER_MOMENTUM`` environment variable).  The buffer below is a disk memmap
-    so the carried gradient survives a restart under the same schedule, and auto-zeros
-    whenever ``momentum``, ``TARGET_LR``, or ``ONLINE_STEP_TOKENS`` changes.
+    ``CROWDGPT_OUTER_MOMENTUM`` environment variable unless a promoted Canary override is active).
+    The buffer below is a disk memmap so the carried gradient survives a restart under the same
+    schedule, and auto-zeros whenever ``momentum``, ``TARGET_LR``, or ``ONLINE_STEP_TOKENS`` changes.
     """
+    if globals().get("_CANONICAL_OVERRIDE_ACTIVE"):
+        return _resolve_outer_momentum(CROWDGPT_OUTER_MOMENTUM)
     raw = os.getenv("CROWDGPT_OUTER_MOMENTUM")
     return _resolve_outer_momentum(raw if (raw is not None and raw != "") else CROWDGPT_OUTER_MOMENTUM)
 
 
 def outer_mla_alpha() -> float:
     """Configured trunk-only Momentum Lookahead (MLA) factor ``alpha`` in ``[0.0, 2.0]``."""
+    if globals().get("_CANONICAL_OVERRIDE_ACTIVE"):
+        return _resolve_outer_mla_alpha(CROWDGPT_OUTER_MLA_ALPHA)
     raw = os.getenv("CROWDGPT_OUTER_MLA_ALPHA")
     return _resolve_outer_mla_alpha(raw if (raw is not None and raw != "") else CROWDGPT_OUTER_MLA_ALPHA)
 
@@ -10737,6 +10763,8 @@ def wte_outer_momentum() -> float:
     Defaults to ``CROWDGPT_WTE_OUTER_MOMENTUM`` (0.0). Set env ``CROWDGPT_WTE_OUTER_MOMENTUM``
     to ``"inherit"`` (or ``"same"``) to match the trunk ``outer_momentum()``.
     """
+    if globals().get("_CANONICAL_OVERRIDE_ACTIVE"):
+        return _resolve_outer_momentum(CROWDGPT_WTE_OUTER_MOMENTUM)
     raw = os.getenv("CROWDGPT_WTE_OUTER_MOMENTUM")
     if raw is not None and raw.strip().lower() in ("inherit", "same"):
         return outer_momentum()
@@ -11037,17 +11065,24 @@ def weight_ema_mode() -> str:
 def weight_ema_power_gamma() -> float:
     """EDM2 PowerEMA exponent ``gamma`` (mean lag = T / (gamma + 2)); <= 0 disables power EMA."""
     raw = os.getenv("CROWDGPT_WEIGHT_EMA_POWER_GAMMA")
+    _is_v18_fn = globals().get("_is_v18_config")
+    _mc = globals().get("MODEL_CONFIG")
+    _is_v18 = (
+        bool(_is_v18_fn(_mc))
+        if (callable(_is_v18_fn) and isinstance(_mc, dict))
+        else (globals().get("MODEL_VERSION") == "v1.8")
+    )
     default_gamma = (
         globals().get("CROWDGPT_V18_WEIGHT_EMA_POWER_GAMMA", 16.97)
-        if globals().get("MODEL_VERSION") == "v1.8"
+        if _is_v18
         else globals().get("CROWDGPT_WEIGHT_EMA_POWER_GAMMA", 64.0)
     )
     src = raw.strip() if (raw is not None and raw.strip() != "") else default_gamma
     try:
         val = float(src)
     except (TypeError, ValueError):
-        log.warning(f"⚠️ Invalid CROWDGPT_WEIGHT_EMA_POWER_GAMMA={src!r}; falling back to 64.0")
-        return 64.0
+        log.warning(f"⚠️ Invalid CROWDGPT_WEIGHT_EMA_POWER_GAMMA={src!r}; falling back to {default_gamma}")
+        return float(default_gamma)
     if not math.isfinite(val) or val <= 0.0:
         return 0.0
     return min(10000.0, val)
@@ -11633,6 +11668,12 @@ def _reset_outer_mla(reason: str = "") -> None:
             _mla_meta = _mlaf.with_suffix(".meta.json")
             if _mla_meta.exists():
                 _mla_meta.unlink()
+            if _mlaf.parent.exists():
+                for _stmp in _mlaf.parent.glob(f".{_mlaf.name}.*.stage.tmp"):
+                    try:
+                        _stmp.unlink()
+                    except OSError:
+                        pass
         except Exception as e:
             _ctx = f" on {reason}" if reason else ""
             log.warning(f"could not remove {_mlaf.name}{_ctx}: {e}")
@@ -12394,9 +12435,9 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                 norm = math.sqrt(norm_sq)
             t_base = time.monotonic() - t_base0
         with weights_lock:
-            if pre_norm > 0 and norm > 0:
-                ratio = norm / pre_norm
-                if ratio < 0.70 or ratio > 1.50:
+            if pre_norm > 0:
+                ratio = (norm / pre_norm) if math.isfinite(norm) else float("nan")
+                if (not math.isfinite(ratio)) or ratio < 0.70 or ratio > 1.50:
                     PUB.event("aggregation_reverted", step=step_before, norm_before=pre_norm, norm_after=norm, ratio=ratio)
                     log.error(f"🚨🚨 AGGREGATION SANITY FAIL: norm {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f}). Reverting, NOT advancing step.")
                     reverted_step = step_before
@@ -12866,6 +12907,7 @@ def get_round_status(request: Request):
         "requiredDeltaCodec": CLIENT_CODEC, "sparseFrac": CLIENT_SPARSE_FRAC,
         "engramCodec": CLIENT_ENGRAM_CODEC, "engramCodecPolicy": ENGRAM_CODEC_POLICY,
         "outerMomentum": outer_momentum(), "wteOuterMomentum": wte_outer_momentum(),
+        "outerMlaAlpha": round(float(outer_mla_alpha()), 4),
         "weightEma": {"enabled": weight_ema_enabled(), "mode": weight_ema_mode(),
                       "diskMode": _EMA.get("mode"), "clockUnit": _EMA.get("clock_unit"),
                       "powerGamma": weight_ema_power_gamma(), "decay": weight_ema_decay(),
@@ -15811,7 +15853,7 @@ def _rebind_canonical_state_paths(new_state_dir: Path) -> None:
     global SNAPSHOT_DIR, USER_COUNTRIES_FILE, MIN_CLIENT_VERSION_FILE
     global ADAPTIVE_CONFIG_FILE, ADAPTIVE_REF_FILE, LOSS_STATE_FILE
     global CANDIDATE_MODEL_FILE, CANDIDATE_ENGRAM_FILE
-    global OUTER_MOMENTUM_FILE, EMA_WEIGHTS_FILE, EMA_ENGRAM_FILE
+    global OUTER_MOMENTUM_FILE, OUTER_MLA_PREV_FILE, EMA_WEIGHTS_FILE, EMA_ENGRAM_FILE
     global _ROUND_TOKENS_FILE, ORCH_DB_PATH, PUB, ORCH
 
     STATE_DIR = Path(new_state_dir)
@@ -15838,6 +15880,7 @@ def _rebind_canonical_state_paths(new_state_dir: Path) -> None:
     CANDIDATE_MODEL_FILE = CHECKPOINT_DIR / "candidate_model_bf16.bin"
     CANDIDATE_ENGRAM_FILE = CHECKPOINT_DIR / "candidate_engram_bf16.bin"
     OUTER_MOMENTUM_FILE = CHECKPOINT_DIR / "outer_momentum.f32"
+    OUTER_MLA_PREV_FILE = CHECKPOINT_DIR / "outer_mla_prev.f32"
     EMA_WEIGHTS_FILE = CHECKPOINT_DIR / "ema_weights.f32"
     EMA_ENGRAM_FILE = CHECKPOINT_DIR / "ema_engram.f32"
     _ROUND_TOKENS_FILE = str(CHECKPOINT_DIR / "round_tokens.json")
@@ -15879,7 +15922,8 @@ def _promote_canary_to_canonical(
     global current_hf_revision, hf_revision_global_step, hf_files_info, _HF_DIFF
     global _last_periodic_hf_attempt
     global _ADAPTIVE_REF, WSD, _wsd_progress, _LAST_SAVED_STEP
-    global CROWDGPT_OUTER_MOMENTUM, CROWDGPT_WTE_OUTER_MOMENTUM, ONLINE_STEP_TOKENS
+    global CROWDGPT_OUTER_MOMENTUM, CROWDGPT_WTE_OUTER_MOMENTUM, CROWDGPT_OUTER_MLA_ALPHA, ONLINE_STEP_TOKENS
+    global _CANONICAL_OVERRIDE_ACTIVE
 
     # Pre-validate checkpoint files, SPK3 invariants, and available memory BEFORE mutating any global.
     t_ckpt = Path(track_dir) / "checkpoints"
@@ -15963,7 +16007,9 @@ def _promote_canary_to_canonical(
                             "LORA_CONFIG": {**LORA_CONFIG, "RANK_TIERS": dict(LORA_CONFIG["RANK_TIERS"])},
                             "CROWDGPT_OUTER_MOMENTUM": CROWDGPT_OUTER_MOMENTUM,
                             "CROWDGPT_WTE_OUTER_MOMENTUM": CROWDGPT_WTE_OUTER_MOMENTUM,
+                            "CROWDGPT_OUTER_MLA_ALPHA": CROWDGPT_OUTER_MLA_ALPHA,
                             "ONLINE_STEP_TOKENS": ONLINE_STEP_TOKENS,
+                            "_CANONICAL_OVERRIDE_ACTIVE": _CANONICAL_OVERRIDE_ACTIVE,
                             "WSD": WSD,
                             "_wsd_progress": _wsd_progress,
                             "_LAST_SAVED_STEP": _LAST_SAVED_STEP,
@@ -16001,6 +16047,9 @@ def _promote_canary_to_canonical(
                             global_weights = None
                             global_engram_weights = None
                             _OUTER.update(grad=None, rounds=0, wte_zeroed=False)
+                            _prev_mla = _OUTER.pop("mla_prev", None)
+                            _OUTER.pop("mla_has_prev", None)
+                            _close_outer_mla_memmap(_prev_mla)
                             gc.collect()
                             _trim_heap()
 
@@ -16177,7 +16226,9 @@ def _promote_canary_to_canonical(
                             LORA_CONFIG.update(snap["LORA_CONFIG"])
                             CROWDGPT_OUTER_MOMENTUM = snap["CROWDGPT_OUTER_MOMENTUM"]
                             CROWDGPT_WTE_OUTER_MOMENTUM = snap["CROWDGPT_WTE_OUTER_MOMENTUM"]
+                            CROWDGPT_OUTER_MLA_ALPHA = snap["CROWDGPT_OUTER_MLA_ALPHA"]
                             ONLINE_STEP_TOKENS = snap["ONLINE_STEP_TOKENS"]
+                            _CANONICAL_OVERRIDE_ACTIVE = snap["_CANONICAL_OVERRIDE_ACTIVE"]
                             WSD = snap["WSD"]
                             _wsd_progress = snap["_wsd_progress"]
                             _LAST_SAVED_STEP = snap["_LAST_SAVED_STEP"]
@@ -16282,7 +16333,7 @@ class _CanaryHost:
         return int(calculate_model_size(cfg))
 
     def is_v17_like_config(self, cfg: dict) -> bool:
-        return bool(_is_v17_config(cfg))
+        return bool(_is_v17_family_config(cfg))
 
     def init_slices_for_config(self, cfg: dict):
         return (
@@ -16875,6 +16926,12 @@ async def startup():
             for f in SNAPSHOT_DIR.iterdir():
                 if f.is_file(): f.unlink(missing_ok=True)
             log.info("🧹 Cleared old bf16 snapshot files")
+    except Exception: pass
+    try:
+        if CHECKPOINT_DIR.exists():
+            for pat in (f".{OUTER_MLA_PREV_FILE.name}.*.stage.tmp", f".{OUTER_MOMENTUM_FILE.name}.*.tmp"):
+                for f in CHECKPOINT_DIR.glob(pat):
+                    if f.is_file(): f.unlink(missing_ok=True)
     except Exception: pass
     _load_weight_ema_meta()
     sync_huggingface_state(); update_and_save_status(push_hf=True)

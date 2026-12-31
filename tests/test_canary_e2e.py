@@ -148,6 +148,112 @@ class DiskBandedAggregationMathTests(unittest.TestCase):
                             f"step {step} velocity max diff={(got_v - v_ref).abs().max().item()}")
             self.assertAlmostEqual(post_n, float(w_ref.norm().item()), places=3)
 
+    def test_disk_banded_trunk_only_mla_matches_reference_and_survives_revert_and_sig_change(self):
+        torch.manual_seed(456)
+        model_size = 3000
+        wte_end = 1300  # Crosses band_elems=1024 boundary!
+        w_init = torch.randn(model_size, dtype=torch.float32) * 0.5
+        mpath = self.root / "model_latest.bin"
+        vpath = self.root / "outer_momentum.f32"
+        mla_path = self.root / "outer_mla_prev.f32"
+        w_init.numpy().astype("<f4").tofile(mpath)
+
+        w_ref = w_init.clone()
+        v_ref = torch.zeros_like(w_ref)
+        mla_prev_ref = None
+        lr = 0.7
+        mom = 0.5
+        wte_mom = 0.0
+        alpha = 0.9
+        sig = {"momentum": 0.5, "target_lr": 4e-4, "online_step_tokens": 75_000_000, "wte_momentum": 0.0, "mla_alpha": 0.9}
+
+        for step in range(3):
+            d_raw = torch.randn(model_size, dtype=torch.float32) * 0.015
+            d_q = d_raw.to(torch.bfloat16).float()
+            dp = self.root / f"mla_d_{step}.bin"
+            _write_dense_delta_file(dp, d_q, {"tokensProcessed": 1000, "delta_norm": float(d_q.norm())})
+            eff = 0.25 if step != 1 else 0.5
+            applied_pw = eff
+            dt = min(1.0, applied_pw)
+            df = krum_stream.open_delta(str(dp), model_size)
+
+            ok, _pre, post_n, reason = CR.apply_deltas_disk_banded(
+                mpath, vpath, [(str(dp), df, eff)],
+                model_size=model_size, lr=lr, wd=0.0, applied_pw=applied_pw,
+                mom=mom, wte_mom=wte_mom, wte_end=wte_end, step_fraction=dt,
+                max_weight_norm=2000.0, mom_sig=sig,
+                mla_path=mla_path, mla_alpha=alpha, mla_sig=sig, band_elems=1024,
+            )
+            self.assertTrue(ok, reason)
+
+            d_bar = d_q.clone()
+            d_bar[:wte_end].zero_()
+            s = eff * d_q.clone()
+            if mla_prev_ref is not None:
+                s[wte_end:] = eff * (d_bar[wte_end:] + alpha * (d_bar[wte_end:] - mla_prev_ref[wte_end:]))
+            mla_prev_ref = d_bar.clone()
+
+            sc = outer_step.streaming_scales(lr=lr, momentum=mom, step_fraction=dt)
+            w_ref[wte_end:].add_(v_ref[wte_end:], alpha=sc["carry"])
+            v_ref[wte_end:].mul_(sc["decay"])
+            v_ref[:wte_end].zero_()
+            w_ref[:wte_end].add_(s[:wte_end], alpha=lr)
+            w_ref[wte_end:].add_(s[wte_end:], alpha=sc["weight"])
+            v_ref[wte_end:].add_(s[wte_end:], alpha=sc["buffer"])
+
+            got_w = torch.from_numpy(np.fromfile(mpath, dtype="<f4").copy())
+            got_v = torch.from_numpy(np.fromfile(vpath, dtype="<f4").copy())
+            got_m = torch.from_numpy(np.fromfile(mla_path, dtype="<f4").copy())
+            self.assertTrue(torch.allclose(got_w, w_ref, atol=1e-5, rtol=1e-5))
+            self.assertTrue(torch.allclose(got_v, v_ref, atol=1e-5, rtol=1e-5))
+            self.assertTrue(torch.equal(got_m[:wte_end], torch.zeros(wte_end)))
+            self.assertTrue(torch.allclose(got_m[wte_end:], mla_prev_ref[wte_end:], atol=1e-6))
+            meta = json.loads(mla_path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+            self.assertIs(meta.get("populated"), True)
+
+        # Norm-sanity failure must leave model, momentum, and MLA prev files bit-for-bit intact!
+        m_before, v_before, mla_before = mpath.read_bytes(), vpath.read_bytes(), mla_path.read_bytes()
+        huge = torch.ones(model_size, dtype=torch.float32) * 50.0
+        dp_bad = self.root / "mla_bad.bin"
+        _write_dense_delta_file(dp_bad, huge, {"tokensProcessed": 1000, "delta_norm": float(huge.norm())})
+        df_bad = krum_stream.open_delta(str(dp_bad), model_size)
+        ok_bad, _p, _q, reason_bad = CR.apply_deltas_disk_banded(
+            mpath, vpath, [(str(dp_bad), df_bad, 1.0)],
+            model_size=model_size, lr=lr, wd=0.0, applied_pw=1.0,
+            mom=mom, wte_mom=wte_mom, wte_end=wte_end, step_fraction=1.0,
+            max_weight_norm=2000.0, mom_sig=sig,
+            mla_path=mla_path, mla_alpha=alpha, mla_sig=sig, band_elems=1024,
+        )
+        self.assertFalse(ok_bad)
+        self.assertIn("norm_sanity_ratio", reason_bad)
+        self.assertEqual(mpath.read_bytes(), m_before)
+        self.assertEqual(vpath.read_bytes(), v_before)
+        self.assertEqual(mla_path.read_bytes(), mla_before)
+
+        # Unpopulated crash artifact or changed alpha sig must reset prev (no 1.9x overshoot).
+        mla_path.with_suffix(".meta.json").write_text(json.dumps({**sig, "populated": False}), encoding="utf-8")
+        d_next = (torch.randn(model_size, dtype=torch.float32) * 0.01).to(torch.bfloat16).float()
+        dp_n = self.root / "mla_next.bin"
+        _write_dense_delta_file(dp_n, d_next, {"tokensProcessed": 1000, "delta_norm": float(d_next.norm())})
+        df_n = krum_stream.open_delta(str(dp_n), model_size)
+        ok_n, _pn, _qn, rn = CR.apply_deltas_disk_banded(
+            mpath, vpath, [(str(dp_n), df_n, 0.5)],
+            model_size=model_size, lr=lr, wd=0.0, applied_pw=0.5,
+            mom=mom, wte_mom=wte_mom, wte_end=wte_end, step_fraction=0.5,
+            max_weight_norm=2000.0, mom_sig=sig,
+            mla_path=mla_path, mla_alpha=alpha, mla_sig=sig, band_elems=1024,
+        )
+        self.assertTrue(ok_n, rn)
+        # Because populated was False, trunk update must use plain d_next (not 1.9*d_next - 0.9*old).
+        sc_n = outer_step.streaming_scales(lr=lr, momentum=mom, step_fraction=0.5)
+        w_ref[wte_end:].add_(v_ref[wte_end:], alpha=sc_n["carry"])
+        v_ref[wte_end:].mul_(sc_n["decay"])
+        v_ref[:wte_end].zero_()
+        w_ref[:wte_end].add_(0.5 * d_next[:wte_end], alpha=lr)
+        w_ref[wte_end:].add_(0.5 * d_next[wte_end:], alpha=sc_n["weight"])
+        got_w_n = torch.from_numpy(np.fromfile(mpath, dtype="<f4").copy())
+        self.assertTrue(torch.allclose(got_w_n, w_ref, atol=1e-5, rtol=1e-5))
+
     def test_norm_sanity_revert_leaves_disk_files_untouched(self):
         model_size = 512
         w_init = torch.ones(model_size, dtype=torch.float32) * 0.1
@@ -500,7 +606,8 @@ try:
     # 5a. Wire security checks: wrong ticket -> 403, missing deltaSchema -> 426, MIN_TRAIN_TIME_S -> 429,
     #     and canonical is_aggregating=True must NOT block leased canary tasks or uploads!
     torch.manual_seed(7)
-    d_good_1 = torch.randn(srv.MODEL_SIZE, dtype=torch.float32) * 0.005
+    track_model_size = int(t_info["modelSize"])
+    d_good_1 = torch.randn(track_model_size, dtype=torch.float32) * 0.005
     h1, md1 = _acquire_canary_task("u_vet1")
     srv.round_state["is_aggregating"] = True
     try:
@@ -537,7 +644,7 @@ try:
 
     # 5b. Concurrent double-submit race on the same canary taskId from u_vet2:
     #     Only ONE submission is accepted, triggering background banded aggregation -> globalStep becomes 1!
-    d_good_2 = torch.randn(srv.MODEL_SIZE, dtype=torch.float32) * 0.005
+    d_good_2 = torch.randn(track_model_size, dtype=torch.float32) * 0.005
     h2, md2 = _acquire_canary_task("u_vet2")
     sm2, gz2, sha2 = _build_gz(md2, d_good_2, loss_val=3.25, sparse=True)
     # Prepare two uploadIds for the same taskId before finalizing concurrently.
@@ -583,7 +690,7 @@ try:
     assert torch.equal(srv.global_weights, canon_w_before)
 
     # 6. Poisoned solo delta from u_bad (100x norm spike + inflated optimizerSteps attempt -> clamped & rejected!).
-    d_bad = torch.randn(srv.MODEL_SIZE, dtype=torch.float32) * 0.8
+    d_bad = torch.randn(track_model_size, dtype=torch.float32) * 0.8
     h_bad, md_bad = _acquire_canary_task("u_bad")
     sm_bad, gz_bad, sha_bad = _build_gz(md_bad, d_bad, loss_val=3.10, sparse=False, opt_steps_override=9999)
     res_bad, _ = _upload_and_finalize(h_bad, md_bad, sm_bad, gz_bad, sha_bad)
@@ -1012,6 +1119,193 @@ finally:
             f"Hardening test failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
         self.assertIn("HARDENING_OK", proc.stdout)
+
+    def test_v18_canary_track_e2e_preset_mla_and_promotion(self):
+        """E2E: basePreset='v1.8' creation, engram std=0.01, per-track atomic MLA, PATCH, and promotion."""
+        script = r'''
+import json, os, shutil, struct, tempfile
+from pathlib import Path
+import numpy as np
+import torch
+
+tmp = Path(tempfile.mkdtemp(prefix="canary_v18_e2e_"))
+try:
+    os.environ["CROWDGPT_HOME"] = str(tmp)
+    os.environ["CROWDGPT_ADMIN_SECRET"] = "test-admin-secret"
+    os.environ["CROWDGPT_MODEL_VERSION"] = "v1.7"
+    os.environ["CROWDGPT_FALLBACK_CHUNKS"] = "8"
+    os.environ["CROWDGPT_DATASET_REFRESH_S"] = "0"
+    os.environ["HF_TOKEN"] = ""
+    os.environ["CROWDGPT_CANARY_ENABLED"] = "1"
+
+    from fastapi.testclient import TestClient
+    from crowdgpt_server import server as srv
+
+    # Production v1.8 preset check BEFORE shrinking for fast E2E
+    assert srv.calculate_model_size(srv.MODEL_PRESETS["v1.8"]) == 657_959_004
+    host = srv._CanaryHost()
+    assert host.is_v17_like_config(srv.MODEL_PRESETS["v1.8"]) is True
+
+    tiny_v17 = dict(srv.MODEL_PRESETS["v1.7"])
+    tiny_v17.update({
+        "vocabSize": 128, "dim": 32, "mlpHidden": 64,
+        "nHeads": 4, "nKvHeads": 2, "headDim": 8,
+        "numEntryLayers": 2, "numCoreLayers": 4, "numExitLayers": 2,
+        "numLoops": 2, "maxLoops": 2, "effectiveLayers": 12,
+        "maxSeqLen": 64, "engramBuckets": 64, "engramDim": 16,
+    })
+    tiny_v18 = dict(srv.MODEL_PRESETS["v1.8"])
+    tiny_v18.update({
+        "vocabSize": 128, "dim": 32, "mlpHidden": 64,
+        "mlpEntryWidths": [64, 48], "mlpCoreWidths": [80, 80, 80, 80], "mlpExitWidths": [48, 64],
+        "nHeads": 4, "nKvHeads": 2, "headDim": 8,
+        "numEntryLayers": 2, "numCoreLayers": 4, "numExitLayers": 2,
+        "numLoops": 2, "maxLoops": 2, "effectiveLayers": 12,
+        "maxSeqLen": 64, "engramBuckets": 64, "engramDim": 16,
+    })
+    srv.MODEL_PRESETS["v1.7"] = dict(tiny_v17)
+    srv.MODEL_PRESETS["v1.8"] = dict(tiny_v18)
+    srv.MODEL_CONFIG = dict(tiny_v17)
+    srv.MODEL_SIZE = srv.calculate_model_size(tiny_v17)
+    srv.ENG_NUM_BUCKETS = 64
+    srv.ENG_DIM = 16
+    srv.ENG_PARAMS = 64 * 16
+    srv.USE_SPK3 = False
+    srv.dataset_info.update({"initialized": True, "totalChunks": 8, "validChunkIndices": list(range(8))})
+    srv.data_position.update({"permutation": list(range(8)), "permutationPos": 0, "currentChunkIdx": 0, "epoch": 0})
+    srv.initialize_model()
+    srv.save_latest_checkpoint()
+
+    client = TestClient(srv.app)
+    admin_hdr = {"X-Admin-Secret": "test-admin-secret"}
+
+    r_tr = client.post("/api/admin/canary/tracks", headers=admin_hdr, json={
+        "trackId": "v1.8-cand1",
+        "modelVersion": "v1.8",
+        "basePreset": "v1.8",
+        "hfRepoId": "CrowdGPT/Crowd-v1.8-cand1-test",
+        "trafficShare": 0.1,
+        "status": "active",
+    })
+    assert r_tr.status_code == 200, r_tr.text
+    summary = r_tr.json()
+    assert summary["architecture"] == "CrowdV18", summary
+    assert summary["outerMlaAlpha"] == 0.9, summary
+    assert summary["modelSize"] == srv.calculate_model_size(tiny_v18), summary
+
+    # Verify Engram initialized with std ~ 0.01 (not 0.02!) via _is_v17_family_config
+    epath = srv.CANARY_RT.engram_file("v1.8-cand1")
+    e_arr = np.fromfile(epath, dtype="<f4")
+    e_std = float(np.std(e_arr))
+    assert 0.007 < e_std < 0.013, f"Expected v1.8 engram std ~0.01, got {e_std:.5f}"
+
+    # Verify two queued delta aggregations commit outer_mla_prev.f32 with populated=True
+    tr = srv.CANARY_RT.registry.get_track("v1.8-cand1")
+    msize = int(tr.model_size)
+    for step in range(2):
+        d = (torch.randn(msize, dtype=torch.float32) * 0.005).to(torch.bfloat16).float()
+        dp = srv.CANARY_RT.pending_deltas_dir("v1.8-cand1") / f"d_{step}.bin"
+        meta = {"tokensProcessed": 5000, "delta_norm": float(d.norm()), "targetSteps": 10, "targetAccumSteps": 2, "optimizerSteps": 5}
+        mb = json.dumps(meta).encode("utf-8")
+        with open(dp, "wb") as f:
+            f.write(struct.pack("<I", len(mb)))
+            f.write(mb)
+            f.write(d.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes())
+        with srv.CANARY_RT._lock:
+            srv.CANARY_RT._queued_deltas["v1.8-cand1"].append({
+                "path": str(dp), "meta": meta, "tokens": 5000, "opt_steps": 5, "base_step": step,
+            })
+        res = srv.CANARY_RT.apply_queued_deltas("v1.8-cand1", force=True)
+        assert res["applied"] is True, res
+
+    mla_path = srv.CANARY_RT.mla_file("v1.8-cand1")
+    mom_path = srv.CANARY_RT.momentum_file("v1.8-cand1")
+    assert mla_path.exists() and mla_path.stat().st_size == msize * 4
+    assert mom_path.exists() and mom_path.stat().st_size == msize * 4
+    mla_meta = json.loads(mla_path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    assert mla_meta.get("populated") is True and abs(mla_meta.get("mla_alpha") - 0.9) < 1e-6
+
+    # Validate bad inputs return HTTP 400 (never 500)
+    for bad_payload in (
+        {"trackId": "v1.8-bad1", "modelVersion": "v1.8", "basePreset": "v1.8", "outerMlaAlpha": []},
+        {"trackId": "v1.8-bad2", "modelVersion": "v1.8", "basePreset": "v1.8", "outerMlaAlpha": True},
+        {"trackId": "v1.8-bad3", "modelVersion": "v1.8", "basePreset": "v1.8", "modelConfig": {"deltanetBetaScale": 0.0}},
+        {"trackId": "v1.8-bad4", "modelVersion": "v1.8", "basePreset": "v1.8", "modelConfig": {"deltanetConv": 3}},
+    ):
+        r_bad = client.post("/api/admin/canary/tracks", headers=admin_hdr, json=bad_payload)
+        assert r_bad.status_code == 400, (bad_payload, r_bad.status_code, r_bad.text)
+
+    # PATCH outerMlaAlpha clears stale outer_mla_prev.f32 while preserving outer_momentum.f32!
+    r_patch = client.patch("/api/admin/canary/tracks/v1.8-cand1", headers=admin_hdr, json={"outerMlaAlpha": 0.75})
+    assert r_patch.status_code == 200, r_patch.text
+    assert r_patch.json()["outerMlaAlpha"] == 0.75
+    assert not mla_path.exists(), "Changing outerMlaAlpha must unlink stale outer_mla_prev.f32"
+    assert mom_path.exists(), "Changing outerMlaAlpha alone must preserve outer_momentum.f32"
+
+    # Run one more canary step at alpha=0.75 so outer_mla_prev.f32 is freshly committed BEFORE promotion
+    d2 = (torch.randn(msize, dtype=torch.float32) * 0.005).to(torch.bfloat16).float()
+    dp2 = srv.CANARY_RT.pending_deltas_dir("v1.8-cand1") / "d_2.bin"
+    meta2 = {"tokensProcessed": 5000, "delta_norm": float(d2.norm()), "targetSteps": 10, "targetAccumSteps": 2, "optimizerSteps": 5}
+    mb2 = json.dumps(meta2).encode("utf-8")
+    with open(dp2, "wb") as f:
+        f.write(struct.pack("<I", len(mb2)))
+        f.write(mb2)
+        f.write(d2.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes())
+    with srv.CANARY_RT._lock:
+        srv.CANARY_RT._queued_deltas["v1.8-cand1"].append({
+            "path": str(dp2), "meta": meta2, "tokens": 5000, "opt_steps": 5, "base_step": 2,
+        })
+    res2 = srv.CANARY_RT.apply_queued_deltas("v1.8-cand1", force=True)
+    assert res2["applied"] is True, res2
+    assert mla_path.exists()
+
+    # Set stale env var CROWDGPT_OUTER_MLA_ALPHA=0 before promoting: promoted override MUST win!
+    os.environ["CROWDGPT_OUTER_MLA_ALPHA"] = "0"
+    r_prom = client.post("/api/admin/canary/promote", headers=admin_hdr, json={"trackId": "v1.8-cand1", "pushHf": False})
+    assert r_prom.status_code == 200, r_prom.text
+    assert srv.MODEL_VERSION == "v1.8"
+    assert srv.MODEL_CONFIG["architecture"] == "CrowdV18"
+    assert abs(float(srv.outer_mla_alpha()) - 0.75) < 1e-6, srv.outer_mla_alpha()
+    assert srv.OUTER_MLA_PREV_FILE == srv.CHECKPOINT_DIR / "outer_mla_prev.f32"
+    assert srv.weight_ema_power_gamma() == 16.97
+
+    # Promoted canonical _outer_mla_prev_buffer() MUST seamlessly reuse canary's committed outer_mla_prev.f32!
+    prev_b, stage_b, has_prev, stage_p, _sig = srv._outer_mla_prev_buffer()
+    try:
+        assert has_prev is True and prev_b is not None, "Promoted canonical failed to reuse canary MLA buffer!"
+    finally:
+        srv._close_outer_mla_memmap(stage_b)
+        srv._close_outer_mla_memmap(prev_b)
+        if stage_p is not None and stage_p.exists():
+            stage_p.unlink()
+
+    # Canonical /fl/round_status exposes outerMlaAlpha=0.75
+    rs_canon = client.get("/fl/round_status").json()
+    assert abs(float(rs_canon.get("outerMlaAlpha", -1.0)) - 0.75) < 1e-6, rs_canon
+
+    # H2 check: weight_ema_power_gamma keys on architecture, not exact MODEL_VERSION == "v1.8"
+    srv.MODEL_VERSION = "v1.8-cand1"
+    assert srv.weight_ema_power_gamma() == 16.97
+    srv.MODEL_CONFIG = dict(tiny_v17, modelVersion="v1.8")
+    srv.MODEL_VERSION = "v1.8"
+    assert srv.weight_ema_power_gamma() == 64.0
+
+    print("V18_CANARY_E2E_OK")
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+'''
+        env = dict(os.environ)
+        repo_src = str(Path(__file__).resolve().parents[1] / "src")
+        env["PYTHONPATH"] = repo_src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(
+            proc.returncode, 0,
+            f"v1.8 Canary E2E test failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("V18_CANARY_E2E_OK", proc.stdout)
 
 
 if __name__ == "__main__":
