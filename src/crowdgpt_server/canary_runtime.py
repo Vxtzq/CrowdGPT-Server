@@ -1215,6 +1215,10 @@ class CanaryRuntime:
                 raise ValueError("modelConfig must be an object")
             model_cfg.update(overrides)
 
+        track_mv = str(spec.get("modelVersion") or spec.get("model_version") or "v1.8").strip() or "v1.8"
+        if "modelVersion" not in overrides:
+            model_cfg["modelVersion"] = track_mv
+
         explicit_model_size = spec.get("modelSize") or spec.get("model_size")
         if explicit_model_size is not None:
             model_size = int(explicit_model_size)
@@ -1222,11 +1226,19 @@ class CanaryRuntime:
             model_size = int(self.host.calculate_model_size(model_cfg))
         engram_buckets = int(model_cfg.get("engramBuckets", 0) or 0)
         engram_dim = int(model_cfg.get("engramDim", model_cfg.get("dim", 0)) or 0)
+        if engram_buckets > 0 and engram_dim <= 0:
+            raise ValueError(f"engramDim must be > 0 when engramBuckets={engram_buckets}")
         engram_params = engram_buckets * engram_dim
 
         use_spk3 = bool(spec.get("useSpk3", spec.get("use_spk3", False)))
-        if use_spk3 and model_size != spk3.MODEL:
-            raise ValueError(f"use_spk3 requires model_size={spk3.MODEL}, got {model_size}")
+        if use_spk3:
+            if model_size != spk3.MODEL:
+                raise ValueError(f"use_spk3 requires model_size={spk3.MODEL}, got {model_size}")
+            if float(self.host.client_sparse_frac()) != 0.0625:
+                raise ValueError(f"use_spk3 requires client_sparse_frac=0.0625, got {self.host.client_sparse_frac()}")
+            _val_layout = getattr(self.host, "validate_spk3_layout", None)
+            if callable(_val_layout):
+                _val_layout(model_cfg)
 
         init_mode = str(spec.get("initMode") or spec.get("init_mode") or "ln_identity").strip().lower()
         if init_mode == "clone_canonical":
@@ -1360,6 +1372,8 @@ class CanaryRuntime:
         return self.track_summary(track.track_id)
 
     def update_track(self, track_id: str, patch: dict) -> dict:
+        if not isinstance(patch, dict):
+            raise ValueError("Request body must be a JSON object")
         key_map = {
             "trafficShare": "traffic_share",
             "leaseTasks": "lease_tasks",
@@ -1412,21 +1426,27 @@ class CanaryRuntime:
                 self.wait_for_aggregations(tid, timeout=30.0)
             except TimeoutError:
                 raise ValueError(f"Track {tid!r} still has a background aggregation running; retry purge shortly")
-            with self._lock:
-                in_flight = [t for t in self._active_tasks.values() if t.get("trackId") == tid]
-                if in_flight:
-                    raise ValueError(f"Track {tid!r} still has {len(in_flight)} active in-flight task(s)")
-                self._track_pubs.pop(tid, None)
-                self._track_refs.pop(tid, None)
-                self._track_datasets.pop(tid, None)
-                self._queued_deltas.pop(tid, None)
-            tdir_str = os.path.normpath(str(self.track_dir(track.track_id)))
-            root_norm = os.path.normpath(os.path.abspath(str(self.tracks_dir)))
-            root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
-            if not tdir_str.startswith(root_prefix):
-                raise ValueError(f"Invalid track path for {track.track_id!r}")
-            shutil.rmtree(tdir_str, ignore_errors=True)
-            purged = True
+            hf_lk = self._hf_lock_for(tid)
+            if not hf_lk.acquire(blocking=False):
+                raise ValueError(f"Track {tid!r} still has a Hugging Face upload running; retry purge shortly")
+            try:
+                with self._lock:
+                    in_flight = [t for t in self._active_tasks.values() if t.get("trackId") == tid]
+                    if in_flight:
+                        raise ValueError(f"Track {tid!r} still has {len(in_flight)} active in-flight task(s)")
+                    self._track_pubs.pop(tid, None)
+                    self._track_refs.pop(tid, None)
+                    self._track_datasets.pop(tid, None)
+                    self._queued_deltas.pop(tid, None)
+                tdir_str = os.path.normpath(str(self.track_dir(track.track_id)))
+                root_norm = os.path.normpath(os.path.abspath(str(self.tracks_dir)))
+                root_prefix = root_norm if root_norm.endswith(os.sep) else root_norm + os.sep
+                if not tdir_str.startswith(root_prefix):
+                    raise ValueError(f"Invalid track path for {track.track_id!r}")
+                shutil.rmtree(tdir_str, ignore_errors=True)
+                purged = True
+            finally:
+                hf_lk.release()
         return {"status": "retired", "trackId": tid, "purgedFiles": purged}
 
     def purge_user(self, user_id: str) -> int:
@@ -1709,6 +1729,7 @@ class CanaryRuntime:
 
         # Pre-fetch chunk indices OUTSIDE self._lock so HF HTTP never stalls other tracks.
         pre_indices: Optional[List[int]] = None
+        now_pre = time.time()
         with self._lock:
             existing_tid = self._client_task_map.get(client_key)
             existing_task = self._active_tasks.get(existing_tid) if existing_tid else None
@@ -1716,6 +1737,7 @@ class CanaryRuntime:
                 existing_task is not None
                 and existing_task.get("trackId") == track.track_id
                 and existing_task.get("round") == track.round_number
+                and float(existing_task.get("expiresAtS", 0.0)) > now_pre + 60.0
             )
         if need_new:
             pre_indices = self._resolve_chunk_indices_unlocked(track)
@@ -1740,7 +1762,12 @@ class CanaryRuntime:
                     headers={"X-Status": "wait"},
                 )
             track = cur_track
-            if task is not None and task.get("trackId") == track.track_id and task.get("round") == track.round_number:
+            if (
+                task is not None
+                and task.get("trackId") == track.track_id
+                and task.get("round") == track.round_number
+                and float(task.get("expiresAtS", 0.0)) > now + 60.0
+            ):
                 pass
             else:
                 # Clear stale task (e.g. from prior round after rollover) and re-validate full lease
@@ -2713,7 +2740,7 @@ class CanaryRuntime:
                     "canary_solo_accepted",
                     track=track_id,
                     pool=task_snap["poolId"],
-                    tokens=int(tokens_processed),
+                    workIds=int(tokens_processed),
                     loss=round(loss_float, 5) if loss_float is not None else None,
                     norm=round(float(delta_norm), 4),
                 )
@@ -2944,7 +2971,7 @@ class CanaryRuntime:
                 track=track_id,
                 step=step_now,
                 deltas=len(validated),
-                tokens=total_tokens,
+                workIds=total_tokens,
                 norm=round(post_norm, 4),
                 dt=round(step_fraction, 4),
             )
@@ -3020,7 +3047,7 @@ class CanaryRuntime:
             return False
         try:
             track = self.registry.get_track(tid)
-            if track is None or not track.hf_repo_id:
+            if track is None or not track.hf_repo_id or track.status in ("promoting", "promoted", "retired"):
                 return False
             now = time.time()
             if not force and (now - self._hf_upload_ts.get(tid, 0.0)) < _HF_MIN_UPLOAD_INTERVAL_S:
@@ -3034,15 +3061,18 @@ class CanaryRuntime:
             tmp_dir = Path(tempfile.mkdtemp(prefix=f"hf_canary_{tid}_", dir=str(self.checkpoint_dir(tid))))
             try:
                 with self.host.apply_lock:
-                    step_snap = int(track.global_step)
-                    round_snap = track.round_number
+                    cur = self.registry.get_track(tid)
+                    if cur is None or cur.status in ("promoting", "promoted", "retired"):
+                        return False
+                    step_snap = int(cur.global_step)
+                    round_snap = cur.round_number
                     self.host.save_flat_safetensors_from_f32_file(
-                        tmp_dir / "model_bf16.safetensors", mpath, int(track.model_size), torch.bfloat16
+                        tmp_dir / "model_bf16.safetensors", mpath, int(cur.model_size), torch.bfloat16
                     )
                     epath = self.engram_file(tid)
-                    if track.engram_params > 0 and epath.exists() and epath.stat().st_size == int(track.engram_params) * 4:
+                    if cur.engram_params > 0 and epath.exists() and epath.stat().st_size == int(cur.engram_params) * 4:
                         self.host.save_flat_safetensors_from_f32_file(
-                            tmp_dir / "engram_bf16.safetensors", epath, int(track.engram_params), torch.bfloat16
+                            tmp_dir / "engram_bf16.safetensors", epath, int(cur.engram_params), torch.bfloat16
                         )
                 state_json = {
                     "trackId": tid,
@@ -3056,6 +3086,9 @@ class CanaryRuntime:
                     "uploadedAt": datetime.now(timezone.utc).isoformat(),
                 }
                 (tmp_dir / "training_state.json").write_text(json.dumps(state_json, indent=2), encoding="utf-8")
+                cur = self.registry.get_track(tid)
+                if cur is None or cur.status in ("promoting", "promoted", "retired"):
+                    return False
                 rev, files_info = self.host.upload_dir_to_hf(
                     track.hf_repo_id, tmp_dir, f"Canary {tid} step {step_snap} round {round_snap}"
                 )
@@ -3070,7 +3103,9 @@ class CanaryRuntime:
                     return True
                 return False
             except Exception as exc:
-                log.error(f"❌ Canary {tid} HF upload failed: {exc}")
+                _san = getattr(self.host, "sanitize_hf_error", None)
+                err_txt = _san(exc) if callable(_san) else str(exc)
+                log.error(f"❌ Canary {tid} HF upload failed: {err_txt}")
                 return False
             finally:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -3182,6 +3217,11 @@ class CanaryRuntime:
         tid = CANARY_POLICY.validate_track_id(track_id)
         # Exclusive promotion fence: blocks new tasks, submits, and concurrent promotions!
         track, prev_status = self.registry.begin_promotion(tid)
+        hf_lk = self._hf_lock_for(tid)
+        hf_locked = hf_lk.acquire(blocking=False)
+        if not hf_locked:
+            self.registry.abort_promotion(tid, prev_status)
+            raise HTTPException(409, "Canary Hugging Face upload in progress; retry promotion shortly")
         try:
             # Drain any in-flight background aggregation, then flush remaining queued deltas synchronously.
             try:
@@ -3257,6 +3297,8 @@ class CanaryRuntime:
         except Exception:
             self.registry.abort_promotion(tid, prev_status)
             raise
+        finally:
+            hf_lk.release()
 
         # Clear any in-flight canary task pointers and hand PublicLog ownership cleanly to canonical PUB.
         with self._lock:
@@ -3322,8 +3364,16 @@ class CanaryRuntime:
         override = CANARY_POLICY.load_canonical_override(self.root_dir)
         tracks_out = [self.track_summary(t.track_id) for t in self.registry.list_tracks()]
         with self.registry._lock:
-            hist = list(self.registry.promotion_history[-10:])
+            raw_hist = list(self.registry.promotion_history[-10:])
             enabled = bool(self.registry.enabled)
+        # Never expose internal server filesystem paths (previous.stateDir) on the public endpoint.
+        hist = []
+        for entry in raw_hist:
+            item = dict(entry)
+            prev = item.get("previous")
+            if isinstance(prev, dict) and "stateDir" in prev:
+                item["previous"] = {k: v for k, v in prev.items() if k != "stateDir"}
+            hist.append(item)
         return {
             "enabled": enabled,
             "canonical": {
@@ -3349,9 +3399,11 @@ class CanaryRuntime:
             leases = [l.to_dict() for l in self.registry.leases.values()]
             pins = dict(self.registry.pins)
             env_hard_disabled = bool(self.registry._env_hard_disable)
+            full_hist = list(self.registry.promotion_history[-10:])
         override = CANARY_POLICY.load_canonical_override(self.root_dir)
         return {
             **pub,
+            "promotionHistory": full_hist,
             "envHardDisabled": env_hard_disabled,
             "leases": leases,
             "pins": pins,

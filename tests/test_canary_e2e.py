@@ -825,6 +825,194 @@ finally:
         )
         self.assertIn("RESTART_OVERRIDE_OK", proc.stdout)
 
+    def test_review_hardening_invariants_in_isolated_server(self):
+        """Regression suite for H1/H2/H3/H4/M1/M2/L3/L5/L6 invariants in a fresh isolated server."""
+        script = r'''
+import os, shutil, tempfile, time
+from pathlib import Path
+from unittest import mock
+
+tmp = Path(tempfile.mkdtemp(prefix="canary_hardening_"))
+try:
+    os.environ["CROWDGPT_HOME"] = str(tmp)
+    os.environ["CROWDGPT_ADMIN_SECRET"] = "test-admin-secret"
+    os.environ["CROWDGPT_MODEL_VERSION"] = "v1.7"
+    os.environ["CROWDGPT_FALLBACK_CHUNKS"] = "8"
+    os.environ["CROWDGPT_DATASET_REFRESH_S"] = "0"
+    os.environ["HF_TOKEN"] = ""
+    os.environ.pop("CROWDGPT_CANARY_ENABLED", None)
+
+    from fastapi.testclient import TestClient
+    from crowdgpt_server import server as srv
+
+    tiny_v17 = dict(srv.MODEL_PRESETS["v1.7"])
+    tiny_v17.update({
+        "vocabSize": 256, "dim": 32, "mlpHidden": 64,
+        "nHeads": 2, "nKvHeads": 1, "headDim": 16,
+        "numEntryLayers": 1, "numCoreLayers": 2, "numExitLayers": 1,
+        "numLoops": 2, "maxLoops": 2, "effectiveLayers": 6,
+        "maxSeqLen": 64, "engramBuckets": 32, "engramDim": 16,
+    })
+    srv.MODEL_PRESETS["v1.7"] = dict(tiny_v17)
+    srv.MODEL_CONFIG = dict(tiny_v17)
+    srv.MODEL_SIZE = srv.calculate_model_size(tiny_v17)
+    srv.ENG_NUM_BUCKETS = 32
+    srv.ENG_DIM = 16
+    srv.ENG_PARAMS = 32 * 16
+    srv.USE_SPK3 = False
+    srv.dataset_info.update({"initialized": True, "totalChunks": 8, "validChunkIndices": list(range(8))})
+    srv.data_position.update({"permutation": list(range(8)), "permutationPos": 0, "currentChunkIdx": 0, "epoch": 0})
+    srv.initialize_model()
+    srv.save_latest_checkpoint()
+
+    client = TestClient(srv.app)
+    admin_hdr = {"X-Admin-Secret": "test-admin-secret"}
+
+    # H1: Newly registered user (no consecutive_valid key) must NOT graduate canonical effective_streak from canary solo work.
+    uid_new = "new-canary-user"
+    with srv.users_lock:
+        srv.users_db["users"][uid_new] = {
+            "uuid": uid_new, "username": "newbie", "username_lower": "newbie",
+            "stats": {"contributions": 0, "totalTokens": 0, "totalSteps": 0},
+        }
+    host = srv._CanaryHost()
+    for _ in range(6):
+        host.credit_user_submission(uid_new, f"user:{uid_new}", 1_000_000, 10, True)
+    with srv.users_lock:
+        st_new = dict(srv.users_db["users"][uid_new]["stats"])
+    assert st_new["contributions"] == 6, st_new
+    assert st_new["canary_contributions"] == 6, st_new
+    assert st_new["consecutive_valid"] == 0, st_new
+    assert srv.ADAPTIVE_POLICY.effective_streak(st_new) == 0
+
+    # M1/L6: Reject engramBuckets > 0 with engramDim <= 0 and useSpk3 with wrong sparse frac.
+    r_bad_eng = client.post("/api/admin/canary/tracks", headers=admin_hdr, json={
+        "trackId": "v1.8-badeng",
+        "modelVersion": "v1.8",
+        "basePreset": "v1.7",
+        "modelConfig": {"architecture": "CrowdV18", "engramBuckets": 100, "engramDim": 0},
+        "hfRepoId": "CrowdGPT/Crowd-v1.8-badeng",
+    })
+    assert r_bad_eng.status_code == 400, r_bad_eng.text
+    with mock.patch.object(srv, "CLIENT_SPARSE_FRAC", 0.125):
+        r_bad_spk3 = client.post("/api/admin/canary/tracks", headers=admin_hdr, json={
+            "trackId": "v1.8-badspk3",
+            "modelVersion": "v1.8",
+            "basePreset": "v1.7",
+            "modelSize": srv.spk3.MODEL,
+            "useSpk3": True,
+            "hfRepoId": "CrowdGPT/Crowd-v1.8-badspk3",
+        })
+        assert r_bad_spk3.status_code == 400, r_bad_spk3.text
+
+    # Create valid v1.8 track and verify modelConfig.modelVersion was updated from v1.7 preset -> v1.8.
+    srv.CANARY_RT.registry.set_enabled(True)
+    r_tr = client.post("/api/admin/canary/tracks", headers=admin_hdr, json={
+        "trackId": "v1.8-fence",
+        "modelVersion": "v1.8",
+        "basePreset": "v1.7",
+        "modelConfig": {"architecture": "CrowdV18"},
+        "hfRepoId": "CrowdGPT/Crowd-v1.8-fence",
+        "trafficShare": 0.1,
+        "status": "active",
+    })
+    assert r_tr.status_code == 200, r_tr.text
+    tr_obj = srv.CANARY_RT.registry.get_track("v1.8-fence")
+    assert tr_obj.model_config.get("modelVersion") == "v1.8", tr_obj.model_config
+
+    # L5: Non-dict JSON bodies on PATCH/promote must return HTTP 400 (not 500).
+    assert client.patch("/api/admin/canary/tracks/v1.8-fence", headers=admin_hdr, json=["bad"]).status_code == 400
+    assert client.post("/api/admin/canary/promote", headers=admin_hdr, json=["bad"]).status_code == 400
+
+    # M2: Expired cached canary task must be replaced rather than re-served before maintenance_tick.
+    uid_vet = "vet-exp"
+    tok_vet = "tok_vet_exp"
+    with srv.users_lock:
+        srv.users_db["users"][uid_vet] = {
+            "uuid": uid_vet, "username": "vetexp", "username_lower": "vetexp",
+            "stats": {"contributions": 20, "consecutive_valid": 20, "byzantine_flags": 0, "totalTokens": 0, "totalSteps": 0},
+        }
+        srv.users_db["tokens"][srv._session_key(tok_vet)] = uid_vet
+    assert client.post(f"/api/admin/canary/pin?target={uid_vet}&track_id=v1.8-fence", headers=admin_hdr).status_code == 200
+    hdrs = {
+        "Authorization": f"Bearer {tok_vet}",
+        "X-Client-Device": "gpu-exp",
+        "X-Client-Version": "2.99.0",
+        "X-Client-Model-Versions": "v1.6,v1.7,v1.8",
+    }
+    rs = client.get("/fl/round_status", headers=hdrs).json()
+    assert rs.get("canary") is True and rs.get("canaryTrackId") == "v1.8-fence", rs
+    import json, struct
+    def _parse_task(resp):
+        assert resp.status_code == 200, resp.text
+        if "application/json" in (resp.headers.get("content-type") or ""):
+            return resp.json()
+        ml = struct.unpack("<I", resp.content[:4])[0]
+        return json.loads(resp.content[4:4 + ml].decode("utf-8"))
+
+    t1 = _parse_task(client.get("/fl/task?metadata_only=true", headers=hdrs))
+    tid1 = t1["taskId"]
+    with srv.CANARY_RT._lock:
+        srv.CANARY_RT._active_tasks[tid1]["expiresAtS"] = time.time() - 5.0
+    t2 = _parse_task(client.get("/fl/task?metadata_only=true", headers=hdrs))
+    assert t2["taskId"] != tid1, f"Expired canary task {tid1} was re-served!"
+
+    # H3: Held canary HF upload lock must block promote_track (409) and abort promotion cleanly.
+    hf_lk = srv.CANARY_RT._hf_lock_for("v1.8-fence")
+    hf_lk.acquire()
+    try:
+        r_busy = client.post("/api/admin/canary/promote", headers=admin_hdr, json={"trackId": "v1.8-fence", "pushHf": False})
+        assert r_busy.status_code == 409, r_busy.text
+        assert srv.CANARY_RT.registry.get_track("v1.8-fence").status == "active"
+    finally:
+        hf_lk.release()
+
+    # H4: Outgoing flush failure must abort promotion (503) BEFORE dropping global_weights.
+    with mock.patch.object(srv, "save_latest_checkpoint", return_value=False):
+        r_flush_fail = client.post("/api/admin/canary/promote", headers=admin_hdr, json={"trackId": "v1.8-fence", "pushHf": False})
+        assert r_flush_fail.status_code == 503, r_flush_fail.text
+        assert srv.global_weights is not None
+
+    # H2 & H4: Seed outgoing aux budget + HF failure backoff, promote, and verify clean reset + persisted dataset_info.json.
+    srv.aux_dataset_stats.update({"totalTokensTrained": 10_000_000_000, "epochsCompleted": 1})
+    srv._HF_UPLOAD_STATE.update({"consecutive_failures": 4, "last_error": "old-boom", "last_attempt_at": 12345.0})
+    srv._last_periodic_hf_attempt = 12345.0
+    r_ok = client.post("/api/admin/canary/promote", headers=admin_hdr, json={"trackId": "v1.8-fence", "pushHf": False})
+    assert r_ok.status_code == 200, r_ok.text
+    assert srv.aux_dataset_stats["totalTokensTrained"] == 0, srv.aux_dataset_stats
+    assert srv._HF_UPLOAD_STATE["consecutive_failures"] == 0, srv._HF_UPLOAD_STATE
+    assert srv._HF_UPLOAD_STATE["last_error"] is None
+    assert srv._last_periodic_hf_attempt == 0.0
+    assert srv.DATASET_CACHE_FILE.exists(), "dataset_info.json must be persisted on promotion"
+
+    # L3: Public /api/canary/status must NOT expose previous.stateDir, while admin status retains it.
+    pub = client.get("/api/canary/status").json()
+    assert pub["promotionHistory"]
+    assert "stateDir" not in pub["promotionHistory"][-1].get("previous", {}), pub["promotionHistory"][-1]
+    adm = client.get("/api/admin/canary", headers=admin_hdr).json()
+    assert "stateDir" in adm["promotionHistory"][-1].get("previous", {}), adm["promotionHistory"][-1]
+
+    # L2: _disk_report exposes canaryGB.
+    rep = srv._disk_report()
+    assert "canaryGB" in rep
+
+    print("HARDENING_OK")
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+'''
+        env = dict(os.environ)
+        repo_src = str(Path(__file__).resolve().parents[1] / "src")
+        env["PYTHONPATH"] = repo_src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(
+            proc.returncode, 0,
+            f"Hardening test failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("HARDENING_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,7 +28,7 @@ Canary Server Mode lets a single `crowdgpt-server` container run one live **cano
    - Canary routing is therefore decided at `GET /fl/round_status` and held in a **sticky lease** for `leaseTasks` consecutive solo tasks (default `5`, TTL `4 h`):
      - Amortizes the ~2 GB weight download even when deployed clients keep `MAX_CACHED_REVISIONS = 1`.
      - Uses the exact Markov steady-state grant probability `p = f_eff / (f_eff + K * (1 - f_eff))` plus a concurrency cap `ceil(fleet_size * traffic_share)`.
-     - Records a sticky canonical hold on a canonical roll (cleared when the canonical task finishes or is released) so repeated `/fl/round_status` polls during cooldown never re-roll or inflate traffic share.
+     - Records a sticky canonical hold on a canonical roll (cleared when the canonical task finishes) so repeated `/fl/round_status` polls during cooldown never re-roll or inflate traffic share.
    - Each canary track uses a **disjoint round-number namespace** (`ordinal * 100_000 + local_round`), guaranteeing that `HeartbeatManager` immediately notices lease changes (pause, retire, promote) without ever colliding with canonical round numbers.
 
 5. **Distinct-User Solo Statistical Gate & Volunteer Credits:**
@@ -38,7 +38,7 @@ Canary Server Mode lets a single `crowdgpt-server` container run one live **cano
 
 ## Operator Workflow
 
-Canary Server Mode **starts disabled by default** (when `CROWDGPT_CANARY_ENABLED` is unset), so deploying the server introduces zero canary traffic until an operator explicitly turns it on. Stage tracks first, then enable Canary mode live (persisted across restarts) or set `CROWDGPT_CANARY_ENABLED=1` in `.env` (`CROWDGPT_CANARY_ENABLED=0` acts as a hard env kill-switch that blocks enabling via the API):
+Canary Server Mode **starts disabled by default** (when `CROWDGPT_CANARY_ENABLED` is unset), so deploying the server introduces zero canary traffic until an operator explicitly turns it on. Stage tracks first, then enable Canary mode live via `POST /api/admin/canary/enabled?enabled=true` (persisted in `registry.json` across restarts; once saved, an explicit `registry.json` `"enabled"` value takes precedence on restart unless `CROWDGPT_CANARY_ENABLED=0` is set, which acts as a hard env kill-switch blocking API enablement):
 
 ```bash
 curl -fsS -X POST "https://node.example/api/admin/canary/enabled?enabled=true" \
