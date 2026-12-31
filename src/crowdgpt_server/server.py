@@ -205,7 +205,7 @@ BASE_DIR = _home()
 CANARY_ROOT = (Path(DATA_ROOT) / "runs" / "canary") if DATA_ROOT else (BASE_DIR / "runs" / "canary")
 _BOOT_CANONICAL_OVERRIDE = (
     None
-    if os.getenv("CROWDGPT_IGNORE_CANONICAL_PROMOTION", "0") == "1"
+    if _env_bool("CROWDGPT_IGNORE_CANONICAL_PROMOTION", "0")
     else CANARY_POLICY.load_canonical_override(CANARY_ROOT)
 )
 
@@ -369,10 +369,10 @@ HF_TOKEN = ""
 # (README, docker-compose.yml).
 HF_TOKEN = HF_TOKEN or os.getenv("HF_TOKEN", "")
 HF_REPO_ID = os.getenv("CROWDGPT_HF_REPO_ID") or (
-    "CrowdGPT/Crowd-v1.7" if MODEL_VERSION == "v1.7" else "Vxtzq/Crowd-v1.6"
+    "CrowdGPT/Crowd-v1.7" if MODEL_VERSION != "v1.6" else "Vxtzq/Crowd-v1.6"
 )
 DATASET_REPO_ID = os.getenv("CROWDGPT_DATASET_REPO_ID") or (
-    "CrowdGPT/CrowdGPT-v2-600B" if MODEL_VERSION == "v1.7" else "Vxtzq/CrowdGPT"
+    "CrowdGPT/CrowdGPT-v2-600B" if MODEL_VERSION != "v1.6" else "Vxtzq/CrowdGPT"
 )
 
 def _parse_aux_pool_prob(raw: str) -> float:
@@ -8034,13 +8034,14 @@ def save_engram_weights():
 def save_latest_checkpoint():
     global _LAST_SAVED_STEP
     save_global_state()
-    base_ok = save_model_weights()
-    engram_ok = save_engram_weights()
+    base_ok = bool(save_model_weights())
+    engram_ok = True if int(ENG_PARAMS) == 0 else bool(save_engram_weights())
     if not (base_ok and engram_ok):
-        return
+        return False
     if globals().get("WSD"):
         _record_wsd_checkpoint()
     _LAST_SAVED_STEP = int(global_step)
+    return True
 
 # ============ HUGGINGFACE UPLOAD ============
 last_hf_upload_time = 0
@@ -9127,9 +9128,11 @@ def _disk_report() -> dict:
     gb = lambda n: round(n / 1024**3, 2)
     try: du = shutil.disk_usage(str(CHECKPOINT_DIR)); free, tot = du.free, du.total
     except Exception: free = tot = 0
+    _canary_root = globals().get("CANARY_ROOT")
     parts = {"pending_deltas": _dir_size(DELTA_TEMP_DIR), "pending_uploads": _dir_size(UPLOAD_DIR),
              "work_tmp": _dir_size(WORK_TMP), "checkpoints": _dir_size(CHECKPOINT_DIR) - _dir_size(DELTA_TEMP_DIR),
-             "hf_cache": _dir_size(CHECKPOINT_DIR / "hf_cache")}
+             "hf_cache": _dir_size(CHECKPOINT_DIR / "hf_cache"),
+             "canary": _dir_size(_canary_root) if (_canary_root is not None and Path(_canary_root).exists()) else 0}
     hf_sys_dir = _hf_system_cache_dir()
     try:
         same_hf_dir = hf_sys_dir.resolve() == (CHECKPOINT_DIR / "hf_cache").resolve()
@@ -15343,6 +15346,7 @@ def _promote_canary_to_canonical(
     global HF_REPO_ID, DATASET_REPO_ID, USE_SPK3, UNIFIED_POOL, UNIFIED_ENGINES
     global global_weights, global_engram_weights, global_step
     global current_hf_revision, hf_revision_global_step, hf_files_info, _HF_DIFF
+    global _last_periodic_hf_attempt
     global _ADAPTIVE_REF, WSD, _wsd_progress, _LAST_SAVED_STEP
     global CROWDGPT_OUTER_MOMENTUM, CROWDGPT_WTE_OUTER_MOMENTUM, ONLINE_STEP_TOKENS
 
@@ -15355,8 +15359,12 @@ def _promote_canary_to_canonical(
         e_src = t_ckpt / "engram_latest.bin"
         if not e_src.exists() or e_src.stat().st_size != int(track.engram_params) * 4:
             raise ValueError(f"Promoted canary engram checkpoint missing or size mismatch: {e_src}")
-    if override.use_spk3 and int(track.model_size) != spk3.MODEL:
-        raise ValueError(f"Promoted canary use_spk3 requires model_size={spk3.MODEL}, got {track.model_size}")
+    if override.use_spk3:
+        if int(track.model_size) != spk3.MODEL:
+            raise ValueError(f"Promoted canary use_spk3 requires model_size={spk3.MODEL}, got {track.model_size}")
+        if float(CLIENT_SPARSE_FRAC) != 0.0625:
+            raise ValueError(f"Promoted canary use_spk3 requires CLIENT_SPARSE_FRAC=0.0625, got {CLIENT_SPARSE_FRAC}")
+        spk3.layout_bytes((o, n) for o, n, *_ in _v17_param_layout(override.model_config) if n <= spk3.MAX_CONTROL_SIZE)
     if not _mem_guard(0.25, f"promote canary {track.track_id}"):
         raise HTTPException(503, "Insufficient free memory for canary promotion")
 
@@ -15368,11 +15376,14 @@ def _promote_canary_to_canonical(
     try:
         with _apply_lock:
             # Flush the outgoing canonical run to its own disk directory before switching paths.
-            try:
-                if global_weights is not None:
-                    save_latest_checkpoint()
-            except Exception as exc:
-                log.warning(f"⚠️ Could not flush previous canonical checkpoint before promotion: {exc}")
+            if global_weights is not None:
+                try:
+                    flushed = save_latest_checkpoint()
+                except Exception as exc:
+                    log.error(f"❌ Failed to flush previous canonical checkpoint before promotion: {exc}")
+                    flushed = False
+                if not flushed:
+                    raise HTTPException(503, "Failed to flush outgoing canonical checkpoint before promotion")
 
             with pool_lock:
                 with shard_lock:
@@ -15385,6 +15396,10 @@ def _promote_canary_to_canonical(
                                 "hf_revision_global_step": int(hf_revision_global_step),
                                 "hf_files_info": dict(hf_files_info),
                                 "_HF_REVISIONS": [dict(r) for r in _HF_REVISIONS],
+                                "_HF_UPLOAD_STATE": dict(_HF_UPLOAD_STATE),
+                                "_last_periodic_hf_attempt": float(_last_periodic_hf_attempt),
+                                "_HF_UPLOAD_TIMESTAMPS": dict(_HF_UPLOAD_TIMESTAMPS),
+                                "_HF_PUBLISHED_EMA": dict(_HF_PUBLISHED_EMA),
                             }
                         with _adaptive_ref_lock:
                             adaptive_ref_snap = _ADAPTIVE_REF
@@ -15425,6 +15440,12 @@ def _promote_canary_to_canonical(
                             "_HF_DIFF": _HF_DIFF,
                             "data_position": dict(data_position),
                             "dataset_info": dict(dataset_info),
+                            "dataset_stats": dict(dataset_stats),
+                            "aux_data_position": {
+                                **aux_data_position,
+                                "permutation": list(aux_data_position.get("permutation") or []),
+                            },
+                            "aux_dataset_stats": dict(aux_dataset_stats),
                             "loss_ratchet_state": dict(loss_ratchet_state),
                             "_ROUND_TOKENS": dict(_ROUND_TOKENS),
                             "_ROUND_WEIGHT": dict(_ROUND_WEIGHT),
@@ -15479,10 +15500,13 @@ def _promote_canary_to_canonical(
                                 raise RuntimeError("Failed to load promoted canary engram_latest.bin")
                             wnorm = flat_norm(global_weights)
 
-                            load_global_state()
-                            global_step = int(track.global_step)
+                            with stats_lock:
+                                load_global_state()
+                                global_step = int(track.global_step)
 
-                            # Migrate canary track's dataset permutation cursor into canonical data_position.
+                            # Migrate canary track's dataset permutation cursor into canonical data_position
+                            # and reset run-scoped primary/aux dataset stats so outgoing canonical budgets
+                            # (such as MathMix 10B token exhaustion) never leak into the promoted run.
                             track_ds_file = Path(track_dir) / "data" / "dataset_state.json"
                             if override.dataset_repo_id != snap["DATASET_REPO_ID"]:
                                 dataset_info.update({
@@ -15494,6 +15518,25 @@ def _promote_canary_to_canonical(
                                 })
                             else:
                                 dataset_info["repoId"] = override.dataset_repo_id
+                            dataset_stats.update({
+                                "totalShardsProcessed": 0,
+                                "epochsCompleted": 0,
+                                "samplesProcessed": 0,
+                                "lastUpdate": None,
+                            })
+                            aux_data_position.update({
+                                "currentChunkIdx": 0,
+                                "epoch": 0,
+                                "permutation": [],
+                                "permutationPos": 0,
+                                "consumed_through_pos": -1,
+                            })
+                            aux_dataset_stats.update({
+                                "totalShardsProcessed": 0,
+                                "epochsCompleted": 0,
+                                "totalTokensTrained": 0,
+                                "lastUpdate": None,
+                            })
                             if track_ds_file.exists():
                                 try:
                                     tds = json.loads(track_ds_file.read_text(encoding="utf-8"))
@@ -15518,6 +15561,7 @@ def _promote_canary_to_canonical(
                             loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None})
                             _save_loss_state()
                             save_global_state()
+                            save_dataset_state()
                             CANARY_POLICY.save_canonical_override(CANARY_ROOT, override)
 
                             # Point of no return (all fallible I/O succeeded): flip in-memory caches & clear old pools.
@@ -15543,6 +15587,17 @@ def _promote_canary_to_canonical(
                                         "step": hf_revision_global_step,
                                         "files": dict(hf_files_info),
                                     })
+                                _HF_UPLOAD_STATE.update({
+                                    "consecutive_failures": 0,
+                                    "last_error": None,
+                                    "last_error_at": None,
+                                    "last_ok_at": None,
+                                    "last_attempt_at": None,
+                                    "last_step": None,
+                                })
+                                _last_periodic_hf_attempt = 0.0
+                                _HF_UPLOAD_TIMESTAMPS.update({"fp32": 0.0, "ema": 0.0})
+                                _HF_PUBLISHED_EMA.update({"step": 0, "updates": 0, "mode": None})
                             _HF_DIFF = checkpoint_diff.Publisher.from_env(MODEL_VERSION, HF_ENABLED and ENG_PARAMS > 0)
 
                             pools.clear()
@@ -15601,6 +15656,12 @@ def _promote_canary_to_canonical(
                             data_position.update(snap["data_position"])
                             dataset_info.clear()
                             dataset_info.update(snap["dataset_info"])
+                            dataset_stats.clear()
+                            dataset_stats.update(snap["dataset_stats"])
+                            aux_data_position.clear()
+                            aux_data_position.update(snap["aux_data_position"])
+                            aux_dataset_stats.clear()
+                            aux_dataset_stats.update(snap["aux_dataset_stats"])
                             loss_ratchet_state.clear()
                             loss_ratchet_state.update(snap["loss_ratchet_state"])
                             _ROUND_TOKENS.clear()
@@ -15621,6 +15682,13 @@ def _promote_canary_to_canonical(
                                 hf_revision_global_step = snap["hf_snap"]["hf_revision_global_step"]
                                 hf_files_info = snap["hf_snap"]["hf_files_info"]
                                 _HF_REVISIONS[:] = snap["hf_snap"]["_HF_REVISIONS"]
+                                _HF_UPLOAD_STATE.clear()
+                                _HF_UPLOAD_STATE.update(snap["hf_snap"]["_HF_UPLOAD_STATE"])
+                                _last_periodic_hf_attempt = snap["hf_snap"]["_last_periodic_hf_attempt"]
+                                _HF_UPLOAD_TIMESTAMPS.clear()
+                                _HF_UPLOAD_TIMESTAMPS.update(snap["hf_snap"]["_HF_UPLOAD_TIMESTAMPS"])
+                                _HF_PUBLISHED_EMA.clear()
+                                _HF_PUBLISHED_EMA.update(snap["hf_snap"]["_HF_PUBLISHED_EMA"])
                             try:
                                 if snap["prev_override"] is not None:
                                     CANARY_POLICY.save_canonical_override(CANARY_ROOT, snap["prev_override"])
@@ -15832,11 +15900,16 @@ class _CanaryHost:
     def credit_user_submission(self, user_id: str, client_key: str, tokens: int, steps: int, accepted: bool) -> None:
         if not user_id or not accepted:
             return
+        orch_v = _verified_orch_submissions(user_id)
         with users_lock:
             u = users_db["users"].get(user_id)
             if not u:
                 return
             s = u.setdefault("stats", {})
+            # Freeze consecutive_valid BEFORE incrementing contributions so solo canary work can
+            # never silently inflate canonical effective_streak for new or pre-adaptive accounts.
+            if s.get("consecutive_valid") is None:
+                s["consecutive_valid"] = ADAPTIVE_POLICY.effective_streak(s, verified_submissions=orch_v)
             s["totalTokens"] = int(s.get("totalTokens", 0) or 0) + int(tokens)
             s["totalSteps"] = int(s.get("totalSteps", 0) or 0) + int(steps)
             s["contributions"] = int(s.get("contributions", 0) or 0) + 1
@@ -15960,6 +16033,12 @@ class _CanaryHost:
     def save_flat_safetensors_from_f32_file(self, out_path, f32_path, n, dtype):
         return _save_flat_safetensors_from_f32_file(out_path, f32_path, n, dtype)
 
+    def sanitize_hf_error(self, err: object) -> str:
+        return _sanitize_hf_error(err)
+
+    def validate_spk3_layout(self, model_cfg: dict) -> None:
+        spk3.layout_bytes((o, n) for o, n, *_ in _v17_param_layout(model_cfg) if n <= spk3.MAX_CONTROL_SIZE)
+
     def upload_dir_to_hf(self, repo_id: str, tmp_dir: Path, message: str):
         if not HF_ENABLED:
             return None, {}
@@ -15982,7 +16061,7 @@ class _CanaryHost:
                         if sz > 0:
                             info[p] = {"size": sz, "sha256": oid.lower() if oid and len(oid) == 64 else None}
         except Exception as exc:
-            log.warning(f"⚠️ Could not fetch HF tree info for {repo_id}: {exc}")
+            log.warning(f"⚠️ Could not fetch HF tree info for {repo_id}: {_sanitize_hf_error(exc)}")
         return rev, info
 
     def discover_hf_chunk_indices(self, repo_id: str) -> Optional[List[int]]:
@@ -16019,8 +16098,10 @@ class _CanaryHost:
 
 
 _CANARY_ENV_RAW = os.getenv("CROWDGPT_CANARY_ENABLED", "").strip().lower()
-_CANARY_ENV_ENABLED = _CANARY_ENV_RAW in ("1", "true", "yes", "on")
-_CANARY_ENV_DISABLED = _CANARY_ENV_RAW in ("0", "false", "no", "off")
+_CANARY_ENV_ENABLED = _CANARY_ENV_RAW in _ENV_TRUE
+_CANARY_ENV_DISABLED = _CANARY_ENV_RAW in _ENV_FALSE
+if _CANARY_ENV_RAW and not (_CANARY_ENV_ENABLED or _CANARY_ENV_DISABLED):
+    log.warning(f"CROWDGPT_CANARY_ENABLED={_CANARY_ENV_RAW!r} is not an on/off word, treating as unset (default disabled)")
 CANARY_RT = CANARY_RUNTIME.CanaryRuntime(
     CANARY_ROOT,
     _CanaryHost(),
@@ -16102,6 +16183,8 @@ async def admin_update_canary_track(track_id: str, request: Request, secret: str
         body = await request.json()
     except Exception:
         raise HTTPException(400, "Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Request body must be a JSON object")
     try:
         result = await run_in_threadpool(CANARY_RT.update_track, track_id, body)
     except ValueError as exc:
@@ -16173,6 +16256,8 @@ async def admin_promote_canary_track(request: Request, secret: str = ""):
         body = await request.json()
     except Exception:
         raise HTTPException(400, "Invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Request body must be a JSON object")
     tid = body.get("trackId") or body.get("track_id")
     if not tid:
         raise HTTPException(400, "trackId required")
