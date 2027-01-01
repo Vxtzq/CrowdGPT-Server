@@ -4,4 +4,4 @@
 
 ## Verification
 - [ ] checks green (gh pr checks)
-- [ ] `SERVER_VERSION` bumped, `CHANGELOG.md` entry ending in (#N)
+- [ ] if the server changes: a note in `changes/next/` (see `changes/README.md`)

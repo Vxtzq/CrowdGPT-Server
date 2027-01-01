@@ -1,4 +1,4 @@
-"""The server has its own version, bumped on every merge with an entry in CHANGELOG.md."""
+"""The server has its own version, bumped after a merge with an entry in CHANGELOG.md."""
 
 import ast
 import re
@@ -41,7 +41,7 @@ class ServerVersion(unittest.TestCase):
         self.assertTrue(entries, "CHANGELOG.md has no version")
         (major, minor), _day = entries[0]
         self.assertEqual(f"{major}.{minor}", _server_version(),
-                         "bump SERVER_VERSION in server.py and add its entry at the top of CHANGELOG.md")
+                         "leave both to the version workflow and add a note in changes/next/ instead")
 
     def test_versions_and_dates_go_down(self):
         entries = _entries()

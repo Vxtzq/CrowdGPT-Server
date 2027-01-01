@@ -56,7 +56,7 @@ import logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
 log = logging.getLogger(__name__)
 
-# Bumped on every merge into main, with its entry at the top of CHANGELOG.md
+# Bumped by the version workflow after a merge, with its entry at the top of CHANGELOG.md
 # (tests/test_server_version.py checks that the two agree).
 SERVER_VERSION = "3.54"
 
