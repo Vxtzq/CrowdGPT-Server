@@ -70,7 +70,7 @@ class Publisher:
 
     @classmethod
     def from_env(cls, model_version, hf_enabled):
-        if model_version != "v1.7" or not hf_enabled:
+        if model_version == "v1.6" or not hf_enabled:
             return cls("off")
         return cls(os.getenv("CROWDGPT_HF_PATCH_MODE", "").strip() or "paired")
 
