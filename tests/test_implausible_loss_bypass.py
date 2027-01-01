@@ -38,14 +38,14 @@ class ImplausibleLossBypass(unittest.TestCase):
         })
         self.assertTrue(ns["_implausible_loss_bypass"]("ck", None))
 
-    def test_super_power_bypasses(self):
+    def test_super_power_alone_does_not_bypass(self):
         ns = _load_funcs({"_implausible_loss_bypass"}, {
             "_admin_ok": lambda s: False,
             "_admin_secret": lambda r: "",
             "_custom_dataset_for_key": lambda ck: None,
-            "_is_super_power_client": lambda ck: ck == "super-client",
+            "_is_super_power_client": lambda ck: True,
         })
-        self.assertTrue(ns["_implausible_loss_bypass"]("super-client", None))
+        self.assertFalse(ns["_implausible_loss_bypass"]("super-client", None))
 
     def test_normal_client_is_refused(self):
         ns = _load_funcs({"_implausible_loss_bypass"}, {

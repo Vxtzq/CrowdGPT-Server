@@ -9503,12 +9503,6 @@ def _implausible_loss_bypass(client_key: str, request: Optional[Request]) -> boo
             return True
     except Exception:
         pass
-    try:
-        checker = globals().get("_is_super_power_client")
-        if callable(checker) and checker(client_key):
-            return True
-    except Exception:
-        pass
     return False
 
 def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
@@ -9880,7 +9874,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                     log.warning(f"🚫 {client_key}: implausible reported loss {loss_float}")
                     PUB.event("implausible_loss", user=PUB.who(client_key), loss=loss_float)
                     raise HTTPException(status_code=400, detail={"reason": "implausible_loss"})
-                log.warning(f"⚠️ {client_key}: implausible loss {loss_float} accepted (admin/custom-dataset/super-power bypass)")
+                log.warning(f"⚠️ {client_key}: implausible loss {loss_float} accepted (admin/custom-dataset bypass)")
                 PUB.event("implausible_loss_bypassed", user=PUB.who(client_key), loss=loss_float)
             max_allowed = compute_max_allowed_norm(local_steps, rank)
             abs_max = max(FL_CONFIG["DELTA_NORM_ABSOLUTE_MAX"], max_allowed * 3)
