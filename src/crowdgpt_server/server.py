@@ -9491,6 +9491,26 @@ def _read_submit_header_task_id(dec_path: str) -> Optional[str]:
     except Exception:
         return None
 
+def _implausible_loss_bypass(client_key: str, request: Optional[Request]) -> bool:
+    """Admin-authorized training may legitimately have a loss below the public floor."""
+    try:
+        if _admin_ok(_admin_secret(request)):
+            return True
+    except Exception:
+        pass
+    try:
+        if _custom_dataset_for_key(client_key):
+            return True
+    except Exception:
+        pass
+    try:
+        checker = globals().get("_is_super_power_client")
+        if callable(checker) and checker(client_key):
+            return True
+    except Exception:
+        pass
+    return False
+
 def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
     _ticket_reason = _ticket_rejection(client_key,
         task_id=((init_meta or {}).get("taskId")),
@@ -9856,9 +9876,12 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                     if math.isnan(loss_float) or math.isinf(loss_float): loss_float = None
             except Exception: loss_float = None
             if loss_float is not None and not plausible_loss(loss_float):
-                log.warning(f"🚫 {client_key}: implausible reported loss {loss_float}")
-                PUB.event("implausible_loss", user=PUB.who(client_key), loss=loss_float)
-                raise HTTPException(status_code=400, detail={"reason": "implausible_loss"})
+                if not _implausible_loss_bypass(client_key, request):
+                    log.warning(f"🚫 {client_key}: implausible reported loss {loss_float}")
+                    PUB.event("implausible_loss", user=PUB.who(client_key), loss=loss_float)
+                    raise HTTPException(status_code=400, detail={"reason": "implausible_loss"})
+                log.warning(f"⚠️ {client_key}: implausible loss {loss_float} accepted (admin/custom-dataset/super-power bypass)")
+                PUB.event("implausible_loss_bypassed", user=PUB.who(client_key), loss=loss_float)
             max_allowed = compute_max_allowed_norm(local_steps, rank)
             abs_max = max(FL_CONFIG["DELTA_NORM_ABSOLUTE_MAX"], max_allowed * 3)
             if submitted_norm > abs_max:
