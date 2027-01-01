@@ -154,7 +154,9 @@ class PublicLog:
                 d = json.loads(self.loss_file.read_text(encoding="utf-8"))
                 if isinstance(d, dict):
                     self.rounds = list(d.get("rounds", []))[-20000:]
-                    for p in d.get("pools", [])[-2000:]: self.pools.append(p)
+                    raw_pools = list(d.get("pools", []))[-2000:]
+                    for p in raw_pools: self.pools.append(p)
+                    self._drop_bogus_0102(raw_pools)
                     self._load_pending_rounds(d)
         except Exception: pass
 
@@ -236,6 +238,71 @@ class PublicLog:
                 entry["poolHashes"] = list(acc["pool_hashes"])
             out[str(rnd)] = entry
         return out
+
+    @classmethod
+    def _is_bogus_0102_pool(cls, pool) -> bool:
+        if not isinstance(pool, dict):
+            return False
+        try:
+            rnd = int(pool.get("round"))
+            step = int(pool.get("step"))
+        except (TypeError, ValueError):
+            return False
+        lf = cls._valid_loss(pool.get("loss"))
+        return rnd == 84 and step == 12534 and lf is not None and lf < 0.5
+
+    def _drop_bogus_0102(self, raw_pools: list) -> None:
+        dropped = [p for p in raw_pools if self._is_bogus_0102_pool(p)]
+        if not dropped:
+            return
+        kept = [p for p in raw_pools if not self._is_bogus_0102_pool(p)]
+        self.pools = collections.deque(kept, maxlen=2000)
+        drop_tokens = 0
+        drop_loss_sum = 0.0
+        drop_pools = 0
+        drop_deltas = 0
+        for p in dropped:
+            tok = self._valid_tokens(p.get("tokens"))
+            lf = self._valid_loss(p.get("loss"))
+            if lf is None:
+                continue
+            drop_tokens += tok
+            drop_loss_sum += lf * tok
+            drop_pools += 1
+            try:
+                drop_deltas += max(1, int(p.get("n", 1)))
+            except (TypeError, ValueError):
+                drop_deltas += 1
+        if drop_tokens <= 0:
+            return
+        survivors = [p for p in kept if isinstance(p, dict) and p.get("round") == 84]
+        survivor_losses = []
+        for p in survivors:
+            lf = self._valid_loss(p.get("loss"))
+            if lf is not None:
+                survivor_losses.append(lf)
+        for row in self.rounds:
+            if not isinstance(row, dict) or row.get("round") != 84:
+                continue
+            old_tokens = self._valid_tokens(row.get("tokens"))
+            old_loss = self._valid_loss(row.get("loss"))
+            if old_loss is None or old_tokens <= drop_tokens:
+                continue
+            new_tokens = old_tokens - drop_tokens
+            row["tokens"] = new_tokens
+            row["loss"] = round((old_loss * old_tokens - drop_loss_sum) / new_tokens, 5)
+            row["pools"] = max(0, int(row.get("pools", 0)) - drop_pools)
+            row["deltas"] = max(0, int(row.get("deltas", 0)) - drop_deltas)
+            if survivor_losses and len(survivors) == row["pools"]:
+                row["lossMin"] = round(min(survivor_losses), 5)
+                row["lossMax"] = round(max(survivor_losses), 5)
+            else:
+                lmin = self._valid_loss(row.get("lossMin"))
+                lmax = self._valid_loss(row.get("lossMax"))
+                if lmin is None or lmin < 0.5:
+                    row["lossMin"] = row["loss"]
+                if lmax is None or lmax < 0.5:
+                    row["lossMax"] = row["loss"]
 
     def _load_pending_rounds(self, data: dict) -> None:
         self._pending_rounds = {}
