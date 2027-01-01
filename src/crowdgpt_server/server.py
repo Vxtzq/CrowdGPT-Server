@@ -9629,6 +9629,8 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
         _tid_hint = (init_meta or {}).get("taskId") or _read_submit_header_task_id(dec_path)
         if _tid_hint and CANARY_POLICY.is_canary_task_id(_tid_hint):
             return _crt.process_decompressed_payload(dec_path, client_ip, client_key, request, init_meta, str(_tid_hint))
+    if round_state.get("is_aggregating", False):
+        raise HTTPException(status_code=503, detail="Server aggregating", headers={"Retry-After": "120"})
     _ticket_reason = _ticket_rejection(client_key,
         task_id=((init_meta or {}).get("taskId")),
         ticket_id=((init_meta or {}).get("ticketId")))
@@ -12799,13 +12801,13 @@ async def submit_delta(request: Request):
     _gate = _version_gate(request)
     if _gate is not None: return _gate
     _crt_sd = globals().get("CANARY_RT")
-    _canary_sub_ok = False
-    if _crt_sd is not None:
-        try:
-            _canary_sub_ok = _crt_sd.has_active_canary_lease_fast(get_client_key(request))
-        except Exception:
-            _canary_sub_ok = False
-    if not _canary_sub_ok and round_state.get("is_aggregating", False):
+    _hdr_tid = request.headers.get("X-Task-Id") or request.headers.get("x-task-id")
+    _is_canary_sub = bool(
+        _crt_sd is not None
+        and _crt_sd.registry.has_tracks()
+        and CANARY_POLICY.is_canary_task_id(_hdr_tid)
+    )
+    if not _is_canary_sub and round_state.get("is_aggregating", False):
         raise HTTPException(status_code=503, detail="Server aggregating", headers={"Retry-After": "120"})
     client_ip = get_client_ip(request)
     client_key = get_client_key(request)
@@ -12914,7 +12916,13 @@ async def submit_init(request: Request):
     try: data = await request.json()
     except ClientDisconnect: raise HTTPException(status_code=499, detail="Client disconnected before init body")
     except Exception: raise HTTPException(status_code=400, detail="Invalid JSON")
-    _is_canary_init = isinstance(data, dict) and CANARY_POLICY.is_canary_task_id(data.get("taskId"))
+    _crt_si = globals().get("CANARY_RT")
+    _is_canary_init = bool(
+        _crt_si is not None
+        and _crt_si.registry.has_tracks()
+        and isinstance(data, dict)
+        and CANARY_POLICY.is_canary_task_id(data.get("taskId"))
+    )
     if not _is_canary_init and round_state.get("is_aggregating", False):
         raise HTTPException(status_code=503, detail="Server aggregating", headers={"Retry-After": "120"})
     # Validation takes pool_lock and uploads_lock (threading locks); keep them off the event loop.
@@ -13285,6 +13293,15 @@ def _start_async_finalize(request: Request, data: dict, upload_id: str):
     # the uploadId must not be able to poison the victim's entry (the spawn thread
     # would store its own 403 as the upload's outcome).
     _assert_upload_owner(up, request)
+    _up_tid = (up.get("meta") or {}).get("taskId")
+    _crt_up = globals().get("CANARY_RT")
+    _is_canary_up = bool(
+        _crt_up is not None
+        and _crt_up.registry.has_tracks()
+        and CANARY_POLICY.is_canary_task_id(_up_tid)
+    )
+    if not _is_canary_up and round_state.get("is_aggregating", False):
+        raise HTTPException(status_code=503, detail="Round ended; retry next round", headers={"Retry-After": "120"})
     with uploads_lock:
         if _FINALIZE_RESULTS.get(upload_id) is not None:
             return JSONResponse({"status": "finalizing"}, status_code=202)
@@ -13353,13 +13370,13 @@ async def submit_finalize(request: Request):
     try: data = await request.json()
     except ClientDisconnect: raise HTTPException(status_code=499, detail="Client disconnected before finalize body")
     except Exception: raise HTTPException(400, "Invalid JSON")
+    if not isinstance(data, dict): raise HTTPException(400, "Invalid JSON")
     _crt_sf = globals().get("CANARY_RT")
-    _is_canary_fin = isinstance(data, dict) and CANARY_POLICY.is_canary_task_id(data.get("taskId"))
-    if not _is_canary_fin and _crt_sf is not None:
-        try:
-            _is_canary_fin = _crt_sf.has_active_canary_lease_fast(get_client_key(request))
-        except Exception:
-            _is_canary_fin = False
+    _is_canary_fin = bool(
+        _crt_sf is not None
+        and _crt_sf.registry.has_tracks()
+        and CANARY_POLICY.is_canary_task_id(data.get("taskId"))
+    )
     if not _is_canary_fin and round_state.get("is_aggregating", False):
         raise HTTPException(status_code=503, detail="Round ended; retry next round", headers={"Retry-After": "120"})
     upload_id = data.get("uploadId")
@@ -13396,6 +13413,15 @@ def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: 
         if not up: raise HTTPException(404, "Unknown uploadId")
         if up.get("status") != "open" and not claimed: raise HTTPException(409, "Upload not open")
         _assert_upload_owner(up, request)
+        _up_tid = (up.get("meta") or {}).get("taskId")
+        _crt_up = globals().get("CANARY_RT")
+        _is_canary_up = bool(
+            _crt_up is not None
+            and _crt_up.registry.has_tracks()
+            and CANARY_POLICY.is_canary_task_id(_up_tid)
+        )
+        if not _is_canary_up and round_state.get("is_aggregating", False):
+            raise HTTPException(status_code=503, detail="Round ended; retry next round", headers={"Retry-After": "120"})
         object_key = up.get("object_key")
         if not object_key or data["objectKey"] != object_key:
             raise HTTPException(400, {"reason": "object_key_mismatch"})
@@ -13439,6 +13465,15 @@ def _finalize_upload(request: Request, data: dict, upload_id: str, slot_wait_s: 
             raise HTTPException(404, "Unknown uploadId")
         if up.get("status") != "open" and not claimed: raise HTTPException(409, "Upload not open")
         _assert_upload_owner(up, request)
+        _up_tid = (up.get("meta") or {}).get("taskId")
+        _crt_up = globals().get("CANARY_RT")
+        _is_canary_up = bool(
+            _crt_up is not None
+            and _crt_up.registry.has_tracks()
+            and CANARY_POLICY.is_canary_task_id(_up_tid)
+        )
+        if not _is_canary_up and round_state.get("is_aggregating", False):
+            raise HTTPException(status_code=503, detail="Round ended; retry next round", headers={"Retry-After": "120"})
         if len(up["received"]) != up["chunks"]: raise HTTPException(400, "Missing chunks")
         up["status"] = "finalizing"; up["last_activity"] = time.time()
     client_ip = get_client_ip(request)
@@ -15853,7 +15888,7 @@ class _CanaryHost:
         with users_lock:
             banned = _is_user_banned(uid) or _is_client_banned(client_key)
             u = users_db["users"].get(uid)
-            rec = {"uuid": u["uuid"], "power": bool(u.get("power")), "stats": dict(u.get("stats") or {})} if u else None
+            rec = {"uuid": u["uuid"], "power": bool(u.get("power") or u.get("super_power")), "stats": dict(u.get("stats") or {})} if u else None
         return {"user_id": uid, "user_record": rec, "banned": banned,
                 "verified_submissions": orch_v, "adaptive_cfg": cfg}
 

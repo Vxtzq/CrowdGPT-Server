@@ -1632,7 +1632,12 @@ class CanaryRuntime:
             return False
         if lease.active_task_id:
             return True
-        return bool(lease.tasks_remaining > 0 and lease.expires_at > time.time() and t.status in ("active", "paused"))
+        return bool(
+            self.registry.enabled
+            and lease.tasks_remaining > 0
+            and lease.expires_at > time.time()
+            and t.status in ("active", "paused")
+        )
 
     def has_compatible_canary_for_request(self, request: Request, client_key: str) -> bool:
         """True if ``client_key`` holds an active canary lease compatible with the request headers."""
@@ -1643,7 +1648,12 @@ class CanaryRuntime:
         if lease is not None:
             t = self.registry.get_track(lease.track_id)
             if t is not None and t.model_version in ctx["supported_versions"]:
-                if lease.active_task_id or (lease.tasks_remaining > 0 and lease.expires_at > time.time()):
+                if lease.active_task_id or (
+                    self.registry.enabled
+                    and lease.tasks_remaining > 0
+                    and lease.expires_at > time.time()
+                    and t.status in ("active", "paused")
+                ):
                     return True
         return False
 

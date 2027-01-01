@@ -1013,6 +1013,272 @@ finally:
         )
         self.assertIn("HARDENING_OK", proc.stdout)
 
+    def test_aggregation_gate_only_allows_canary_task_ids(self):
+        """Regular uploads must still get 503 during canonical aggregation even when the client holds a canary lease."""
+        script = r'''
+import gzip, hashlib, json, os, shutil, struct, tempfile
+from pathlib import Path
+import torch
+
+tmp = Path(tempfile.mkdtemp(prefix="canary_agg_gate_"))
+try:
+    os.environ["CROWDGPT_HOME"] = str(tmp)
+    os.environ["CROWDGPT_ADMIN_SECRET"] = "test-admin-secret"
+    os.environ["CROWDGPT_MODEL_VERSION"] = "v1.7"
+    os.environ["CROWDGPT_FALLBACK_CHUNKS"] = "8"
+    os.environ["CROWDGPT_DATASET_REFRESH_S"] = "0"
+    os.environ["HF_TOKEN"] = ""
+    os.environ.pop("CROWDGPT_CANARY_ENABLED", None)
+
+    from fastapi.testclient import TestClient
+    from crowdgpt_server import server as srv
+
+    tiny_v17 = dict(srv.MODEL_PRESETS["v1.7"])
+    tiny_v17.update({
+        "vocabSize": 256, "dim": 32, "mlpHidden": 64,
+        "nHeads": 2, "nKvHeads": 1, "headDim": 16,
+        "numEntryLayers": 1, "numCoreLayers": 2, "numExitLayers": 1,
+        "numLoops": 2, "maxLoops": 2, "effectiveLayers": 6,
+        "maxSeqLen": 64, "engramBuckets": 32, "engramDim": 16,
+    })
+    srv.MODEL_PRESETS["v1.7"] = dict(tiny_v17)
+    srv.MODEL_CONFIG = dict(tiny_v17)
+    srv.MODEL_SIZE = srv.calculate_model_size(tiny_v17)
+    srv.ENG_NUM_BUCKETS = 32
+    srv.ENG_DIM = 16
+    srv.ENG_PARAMS = 32 * 16
+    srv.USE_SPK3 = False
+    srv.CLIENT_CODEC = "off"
+    srv.HARDEN["MIN_TRAIN_TIME_S"] = 0
+    srv.HARDEN["MIN_SUBMIT_INTERVAL_S"] = 0
+    srv.HARDEN["REQUIRE_TASK_TICKET"] = False
+    srv.ROUND_CONFIG["AGGREGATION_COOLDOWN_SEC"] = 0
+    srv.dataset_info.update({"initialized": True, "totalChunks": 8, "validChunkIndices": list(range(8))})
+    srv.data_position.update({"permutation": list(range(8)), "permutationPos": 0, "currentChunkIdx": 0, "epoch": 0})
+    srv.initialize_model()
+    srv.save_latest_checkpoint()
+
+    uid = "u_agg_vet"
+    tok = "tok_agg_vet"
+    with srv.users_lock:
+        srv.users_db["users"][uid] = {
+            "uuid": uid, "username": "aggvet", "username_lower": "aggvet",
+            "stats": {
+                "contributions": 20, "consecutive_valid": 20,
+                "byzantine_flags": 0, "totalTokens": 0, "totalSteps": 0,
+            },
+        }
+        srv.users_db["tokens"][srv._session_key(tok)] = uid
+        srv.save_users_db()
+
+    client = TestClient(srv.app)
+    admin_hdr = {"X-Admin-Secret": "test-admin-secret"}
+    hdr = {
+        "Authorization": f"Bearer {tok}",
+        "X-Client-Device": "dev_agg",
+        "X-Client-Model-Versions": "v1.6,v1.7,v1.8",
+        "X-Client-Backend": "CUDA",
+        "X-Client-Autocast": "bf16",
+        "X-Client-Optim": "adamw8bit",
+        "X-Client-Optim-Can-Fp32": "1",
+        "X-Client-Optim-Can-8bit": "1",
+        "X-Client-Batch-Size": "2",
+        "X-Client-Batch-Size-V17": "2",
+        "X-Client-Vram-Gb": "24",
+        "X-Client-DeltaNet-Kernel": "fla",
+        "X-Client-Version": "4.60",
+    }
+    client_key = f"user:{uid}:dev:dev_agg"
+
+    def _make_gz(task_id, ticket_id=None, delta_scale=0.005):
+        torch.manual_seed(11)
+        vec = torch.randn(srv.MODEL_SIZE, dtype=torch.float32) * delta_scale
+        meta = {
+            "taskId": task_id,
+            "deltaSchema": "embproj1",
+            "weightFormat": "bf16",
+            "deltaCodec": "off",
+            "baseCodec": "dense",
+            "hasEngram": False,
+            "engramSparseCount": 0,
+            "localSteps": 16,
+            "optimizerSteps": 2,
+            "accum": 8,
+            "tokensProcessed": 16 * 2 * 64,
+            "loss": 3.3,
+        }
+        if ticket_id is not None:
+            meta["ticketId"] = ticket_id
+        mb = json.dumps(meta).encode("utf-8")
+        raw_delta = vec.to(torch.bfloat16).contiguous().view(torch.uint16).numpy().tobytes()
+        gz = gzip.compress(struct.pack("<I", len(mb)) + mb + raw_delta)
+        return meta, gz, hashlib.sha256(gz).hexdigest()
+
+    reg_task_id = "task-reg-1"
+    reg_pool_id = "pool-reg-1"
+    reg_meta, reg_gz, reg_sha = _make_gz(reg_task_id)
+
+    # 1. With canary OFF and no tracks, even a forged canary taskId is rejected with 503 during aggregation.
+    srv.round_state["is_aggregating"] = True
+    try:
+        r0_sub = client.post(
+            "/fl/submit",
+            headers={**hdr, "Content-Type": "application/octet-stream", "X-Task-Id": "canary:v1.8-cand1:100001:p1"},
+            content=reg_gz,
+        )
+        assert r0_sub.status_code == 503, r0_sub.text
+        r0_init = client.post("/fl/submit/init", headers=hdr, json={
+            "taskId": "canary:v1.8-cand1:100001:p1", "totalBytes": len(reg_gz), "chunkSize": len(reg_gz),
+            "chunks": 1, "checksum": reg_sha, "weightFormat": "bf16", "hasEngram": False, "engramSparseCount": 0,
+        })
+        assert r0_init.status_code == 503, r0_init.text
+        r0_fin = client.post("/fl/submit/finalize", headers=hdr, json={
+            "uploadId": "a" * 32, "taskId": "canary:v1.8-cand1:100001:p1",
+        })
+        assert r0_fin.status_code == 503, r0_fin.text
+    finally:
+        srv.round_state["is_aggregating"] = False
+
+    # 2. Seed an open regular chunked upload BEFORE aggregation starts, AND grant the same client a canary lease.
+    srv.db["tasks"][reg_task_id] = {
+        "poolId": reg_pool_id, "shardId": reg_pool_id, "chunkIdx": 0,
+        "round": srv.round_state["current_round"], "targetLocalSteps": 16,
+        "targetBatchSize": 2, "targetSeed": 1, "targetAutocast": "bf16", "targetOptimizer": "any",
+    }
+    with srv.pool_lock:
+        srv.pools[reg_pool_id] = {
+            "pool_id": reg_pool_id, "task_id": reg_task_id, "status": "training",
+            "clients": [client_key], "deltas": {}, "chunk_idx": 0, "round": srv.round_state["current_round"],
+        }
+        srv.client_pool_map[client_key] = reg_pool_id
+
+    init_reg = client.post("/fl/submit/init", headers=hdr, json={
+        "taskId": reg_task_id, "totalBytes": len(reg_gz), "chunkSize": len(reg_gz),
+        "chunks": 1, "checksum": reg_sha, "weightFormat": "bf16", "hasEngram": False,
+        "engramSparseCount": 0, "engramCodec": "bf16", "loss": 3.3,
+    })
+    assert init_reg.status_code == 200, init_reg.text
+    reg_upload_id = init_reg.json()["uploadId"]
+    ch_reg = client.post(
+        f"/fl/submit/chunk?uploadId={reg_upload_id}&index=0",
+        headers={**hdr, "Content-Type": "application/octet-stream", "X-Chunk-Sha256": reg_sha},
+        content=reg_gz,
+    )
+    assert ch_reg.status_code == 200, ch_reg.text
+
+    # Temporarily clear canonical pool lock to acquire a canary lease + active canary task, then restore canonical pool.
+    with srv.pool_lock:
+        saved_pool = srv.pools.pop(reg_pool_id)
+        srv.client_pool_map.pop(client_key, None)
+
+    assert client.post("/api/admin/canary/tracks", headers=admin_hdr, json={
+        "trackId": "v1.8-agg", "modelVersion": "v1.8", "basePreset": "v1.7",
+        "modelConfig": {"architecture": "CrowdV18"}, "hfRepoId": "CrowdGPT/Crowd-v1.8-agg",
+        "trafficShare": 0.10, "leaseTasks": 4, "targetLocalSteps": 16,
+        "targetBatchSize": 2, "targetAccumSteps": 8, "minAggDeltas": 2,
+    }).status_code == 200
+    assert client.post(f"/api/admin/canary/pin?target=user:{uid}&track_id=v1.8-agg", headers=admin_hdr).status_code == 200
+    assert client.post("/api/admin/canary/enabled?enabled=true", headers=admin_hdr).status_code == 200
+
+    rs = client.get("/fl/round_status", headers=hdr)
+    assert rs.status_code == 200 and rs.json().get("canary") is True, rs.text
+    tk = client.get("/fl/task?format=bf16&skip_weights=true", headers=hdr)
+    assert tk.status_code == 200, tk.text
+    canary_md = tk.json()
+    canary_tid = canary_md["taskId"]
+    assert srv.CANARY_RT.has_active_canary_lease_fast(client_key) is True
+
+    # Restore canonical pool so a regular upload would otherwise land if not blocked by is_aggregating!
+    with srv.pool_lock:
+        srv.pools[reg_pool_id] = saved_pool
+        srv.client_pool_map[client_key] = reg_pool_id
+
+    # 3. During canonical aggregation, EVERY regular submission attempt by this canary-leased client MUST get 503!
+    srv.round_state["is_aggregating"] = True
+    try:
+        # Direct /fl/submit without X-Task-Id -> 503
+        r_sd_nohdr = client.post("/fl/submit", headers={**hdr, "Content-Type": "application/octet-stream"}, content=reg_gz)
+        assert r_sd_nohdr.status_code == 503, r_sd_nohdr.text
+
+        # Direct /fl/submit with regular X-Task-Id -> 503
+        r_sd_reg = client.post(
+            "/fl/submit",
+            headers={**hdr, "Content-Type": "application/octet-stream", "X-Task-Id": reg_task_id},
+            content=reg_gz,
+        )
+        assert r_sd_reg.status_code == 503, r_sd_reg.text
+
+        # Direct /fl/submit with FORGED canary X-Task-Id header + regular body -> 503 (caught in process_decompressed_payload)
+        r_sd_forged = client.post(
+            "/fl/submit",
+            headers={**hdr, "Content-Type": "application/octet-stream", "X-Task-Id": canary_tid},
+            content=reg_gz,
+        )
+        assert r_sd_forged.status_code == 503, r_sd_forged.text
+
+        # Chunked /fl/submit/init with regular taskId -> 503
+        r_si_reg = client.post("/fl/submit/init", headers=hdr, json={
+            "taskId": reg_task_id, "totalBytes": len(reg_gz), "chunkSize": len(reg_gz),
+            "chunks": 1, "checksum": reg_sha, "weightFormat": "bf16", "hasEngram": False, "engramSparseCount": 0,
+        })
+        assert r_si_reg.status_code == 503, r_si_reg.text
+
+        # Chunked /fl/submit/finalize omitting taskId -> 503
+        r_sf_omit = client.post("/fl/submit/finalize", headers=hdr, json={"uploadId": reg_upload_id})
+        assert r_sf_omit.status_code == 503, r_sf_omit.text
+
+        # Chunked /fl/submit/finalize with regular taskId -> 503
+        r_sf_reg = client.post("/fl/submit/finalize", headers=hdr, json={"uploadId": reg_upload_id, "taskId": reg_task_id})
+        assert r_sf_reg.status_code == 503, r_sf_reg.text
+
+        # Chunked /fl/submit/finalize (sync & async) with FORGED canary taskId on regular uploadId -> 503
+        r_sf_forged_sync = client.post("/fl/submit/finalize", headers=hdr, json={"uploadId": reg_upload_id, "taskId": canary_tid})
+        assert r_sf_forged_sync.status_code == 503, r_sf_forged_sync.text
+        r_sf_forged_async = client.post(
+            "/fl/submit/finalize", headers=hdr, json={"uploadId": reg_upload_id, "taskId": canary_tid, "async": True},
+        )
+        assert r_sf_forged_async.status_code == 503, r_sf_forged_async.text
+
+        # Upload remained intact/open and canonical pool received ZERO deltas!
+        assert srv._active_uploads[reg_upload_id]["status"] == "open"
+        assert len(srv.pools[reg_pool_id]["deltas"]) == 0
+
+        # Toggling canary OFF while the lease entry still exists must still reject all regular submits with 503!
+        assert client.post("/api/admin/canary/enabled?enabled=false", headers=admin_hdr).status_code == 200
+        assert client.post("/fl/submit", headers={**hdr, "Content-Type": "application/octet-stream"}, content=reg_gz).status_code == 503
+        assert client.post("/fl/submit/finalize", headers=hdr, json={"uploadId": reg_upload_id, "taskId": reg_task_id}).status_code == 503
+        assert client.post("/fl/submit/finalize", headers=hdr, json={"uploadId": reg_upload_id}).status_code == 503
+
+        # 4. Meanwhile, a genuine canary direct /fl/submit WITH X-Task-Id STILL succeeds during canonical aggregation!
+        _cm, canary_gz, _csha = _make_gz(canary_tid, ticket_id=canary_md["ticket"]["ticketId"])
+        r_canary_direct = client.post(
+            "/fl/submit",
+            headers={**hdr, "Content-Type": "application/octet-stream", "X-Task-Id": canary_tid},
+            content=canary_gz,
+        )
+        assert r_canary_direct.status_code == 200, r_canary_direct.text
+        assert r_canary_direct.json()["status"] == "success", r_canary_direct.json()
+        assert len(srv.pools[reg_pool_id]["deltas"]) == 0
+    finally:
+        srv.round_state["is_aggregating"] = False
+
+    print("AGG_GATE_OK")
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+'''
+        env = dict(os.environ)
+        repo_src = str(Path(__file__).resolve().parents[1] / "src")
+        env["PYTHONPATH"] = repo_src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(
+            proc.returncode, 0,
+            f"Aggregation gate test failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("AGG_GATE_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
