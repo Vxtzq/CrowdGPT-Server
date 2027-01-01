@@ -76,7 +76,7 @@ Routes used by the client:
 
 ## Versions
 
-The server has its own version, `SERVER_VERSION` in `src/crowdgpt_server/server.py`, shown in `/health` and in `/api/stats` as `serverVersion`. Every merge into main bumps it and adds an entry at the top of [CHANGELOG.md](CHANGELOG.md), and a test fails if the two don't match.
+The server has its own version, `SERVER_VERSION` in `src/crowdgpt_server/server.py`, shown in `/health` and in `/api/stats` as `serverVersion`. A pull request brings a note in `changes/next/`, and after the merge a workflow bumps the version and adds the entry to [CHANGELOG.md](CHANGELOG.md), see [changes/README.md](changes/README.md). A test fails if the two don't match.
 
 ## Data on disk
 

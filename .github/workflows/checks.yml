@@ -35,6 +35,9 @@ jobs:
             https://raw.githubusercontent.com/Vxtzq/CrowdGPT/main/scripts/changelog.py
           python3 -I "$RUNNER_TEMP/changelog.py" server-check CHANGELOG.md
 
+      - name: Changelog notes are well formed
+        run: python3 scripts/release_notes.py check
+
   tests:
     runs-on: ubuntu-latest
     timeout-minutes: 20

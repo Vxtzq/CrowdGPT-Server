@@ -1,0 +1,43 @@
+name: version
+
+# Turns the notes that came with a merge into the next SERVER_VERSION and its CHANGELOG.md entry.
+on:
+  push:
+    branches: [main]
+    paths: [changes/next/**]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: version
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    if: github.repository == 'Vxtzq/CrowdGPT-Server'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write   # the commit on main
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - name: Bump the version and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Starts over when someone pushed to main in the meantime.
+          for try in 1 2 3; do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+            version=$(python3 scripts/release_notes.py release)
+            if [ "$version" = "no notes" ]; then echo "$version"; exit 0; fi
+            git add -A CHANGELOG.md changes/next src/crowdgpt_server/server.py
+            git commit -q -m "Server $version"
+            if git push -q origin HEAD:main; then echo "Server $version"; exit 0; fi
+            sleep 5
+          done
+          exit 1
