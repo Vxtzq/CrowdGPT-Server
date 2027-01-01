@@ -156,7 +156,84 @@ class PublicLog:
                     self.rounds = list(d.get("rounds", []))[-20000:]
                     for p in d.get("pools", [])[-2000:]: self.pools.append(p)
                     self._load_pending_rounds(d)
+                    self._sanitize_solo_history(list(d.get("pools", [])[-2000:]))
         except Exception: pass
+
+    def _sanitize_solo_history(self, raw_pools: list) -> None:
+        if not raw_pools:
+            return
+
+        def pool_n(p):
+            n = p.get("n")
+            return int(n) if type(n) is int and n > 0 else 1
+
+        raw_counts = {}
+        aggs = {}
+        for p in raw_pools:
+            if not isinstance(p, dict):
+                continue
+            rnd = p.get("round")
+            if type(rnd) is not int:
+                continue
+            raw_counts[rnd] = raw_counts.get(rnd, 0) + 1
+            if pool_n(p) < 2:
+                continue
+            loss = self._valid_loss(p.get("loss"))
+            if loss is None:
+                continue
+            tok = self._valid_tokens(p.get("tokens"))
+            lmin = self._valid_loss(p.get("lossMin"))
+            lmax = self._valid_loss(p.get("lossMax"))
+            lmin = lmin if lmin is not None else loss
+            lmax = lmax if lmax is not None else loss
+            a = aggs.setdefault(rnd, {
+                "pools": 0, "deltas": 0, "tokens": 0, "loss_sum": 0.0,
+                "loss_min": float("inf"), "loss_max": float("-inf"),
+            })
+            a["pools"] += 1
+            a["deltas"] += pool_n(p)
+            a["tokens"] += tok
+            a["loss_sum"] += loss * tok
+            a["loss_min"] = min(a["loss_min"], lmin)
+            a["loss_max"] = max(a["loss_max"], lmax)
+        self.pools = collections.deque(
+            [p for p in raw_pools if isinstance(p, dict) and pool_n(p) >= 2], maxlen=2000
+        )
+        for row in self.rounds:
+            if not isinstance(row, dict):
+                continue
+            rnd = row.get("round")
+            if type(rnd) is not int or rnd not in aggs:
+                continue
+            if row.get("pools") != raw_counts.get(rnd):
+                continue
+            a = aggs[rnd]
+            if a["tokens"] <= 0:
+                continue
+            row["loss"] = round(a["loss_sum"] / a["tokens"], 5)
+            row["lossMin"] = round(a["loss_min"], 5)
+            row["lossMax"] = round(a["loss_max"], 5)
+            row["pools"] = a["pools"]
+            row["deltas"] = a["deltas"]
+            row["tokens"] = a["tokens"]
+        for rnd, acc in list(self._pending_rounds.items()):
+            if rnd not in raw_counts or acc.get("pools") != raw_counts[rnd]:
+                continue
+            a = aggs.get(rnd)
+            if a and a["tokens"] > 0:
+                acc["pools"] = a["pools"]
+                acc["deltas"] = a["deltas"]
+                acc["tokens"] = a["tokens"]
+                acc["loss_sum"] = a["loss_sum"]
+                acc["loss_min"] = a["loss_min"]
+                acc["loss_max"] = a["loss_max"]
+            else:
+                acc["pools"] = 0
+                acc["deltas"] = 0
+                acc["tokens"] = 0
+                acc["loss_sum"] = 0.0
+                acc["loss_min"] = float("inf")
+                acc["loss_max"] = float("-inf")
 
     @staticmethod
     def _valid_loss(val) -> float | None:
@@ -417,6 +494,9 @@ class PublicLog:
             if lf is not None:
                 good.append((lf, self._valid_tokens(t)))
         if not good:
+            return
+        if len(good) < 2:
+            # Solo/power tasks are not cohort-cross-checked; keep them out of public loss stats.
             return
         rnd_key = int(rnd)
         pid_hash = self._pool_hash(pool_id)
