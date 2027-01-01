@@ -1,0 +1,39 @@
+# Labels for pull requests by the files they change, used by .github/workflows/labels.yml.
+matchmaking:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'src/crowdgpt_server/pool_policy.py'
+          - 'src/crowdgpt_server/orchestrator/scheduling.py'
+          - 'src/crowdgpt_server/orchestrator/admission.py'
+aggregation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'src/crowdgpt_server/outer_step.py'
+          - 'src/crowdgpt_server/krum_stream.py'
+          - 'src/crowdgpt_server/anchor_*.py'
+          - 'src/crowdgpt_server/spk3.py'
+          - 'src/crowdgpt_server/checkpoint_diff.py'
+          - 'src/crowdgpt_server/token_wsd.py'
+verification:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'src/crowdgpt_server/solo_check.py'
+          - 'src/crowdgpt_server/orchestrator/verification.py'
+          - 'src/crowdgpt_server/orchestrator/validation.py'
+          - 'src/crowdgpt_server/orchestrator/adversarial.py'
+deploy:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'Dockerfile'
+          - 'docker-compose.yml'
+          - 'deploy/**'
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'README.md'
+          - 'docs/**'
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '.github/**'
+          - '.githooks/**'
