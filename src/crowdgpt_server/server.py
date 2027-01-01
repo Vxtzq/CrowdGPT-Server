@@ -7810,6 +7810,16 @@ def initialize_model():
     if abs(wn - exp) > 0.5:
         log.warning(f"⚠️ G0 init check failed: ‖W‖={wn:.2f}, expected ≈{exp:.2f} for mode={INIT_MODE}")
 
+def _public_loss(loss_float) -> Optional[float]:
+    """Losses below the plausible floor (custom/admin greetings rounds) are not public training stats."""
+    try:
+        value = float(loss_float)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0.0 or not plausible_loss(value):
+        return None
+    return value
+
 def load_global_state():
     global global_step, global_stats, lora_stats
     if not GLOBAL_STATE_FILE.exists():
@@ -7819,7 +7829,10 @@ def load_global_state():
         global_step = state.get("globalStep", 0)
         if "globalStats" in state:
             global_stats.clear(); global_stats.update(state["globalStats"])
-            global_stats["lossHistory"] = global_stats.get("lossHistory", [])[-100:]
+            history = [v for v in (_public_loss(x) for x in global_stats.get("lossHistory", [])) if v is not None]
+            global_stats["lossHistory"] = history[-100:]
+            if _public_loss(global_stats.get("lastLoss")) is None:
+                global_stats["lastLoss"] = history[-1] if history else 0.0
         if "loraStats" in state:
             lora_stats.clear(); lora_stats.update(state["loraStats"])
         log.info(f"✅ Loaded state → step {global_step}, tokens {global_stats.get('totalTokens', 0):,}")
@@ -10026,9 +10039,10 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
             with stats_lock:
                 global_stats["totalTokens"] += delta_metadata["tokensProcessed"]
                 global_stats["totalSteps"] += local_steps
-                if loss_float is not None and loss_float > 0:
-                    global_stats["lastLoss"] = loss_float
-                    global_stats["lossHistory"].append(loss_float)
+                stats_loss = _public_loss(loss_float)
+                if stats_loss is not None:
+                    global_stats["lastLoss"] = stats_loss
+                    global_stats["lossHistory"].append(stats_loss)
                     global_stats["lossHistory"] = global_stats["lossHistory"][-100:]
                 lora_stats["total_submissions"] += 1
                 lora_stats["rank_distribution"][str(rank)] = lora_stats["rank_distribution"].get(str(rank), 0) + 1
