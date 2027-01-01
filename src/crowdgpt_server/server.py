@@ -5447,19 +5447,30 @@ POWER_POOL_ID = "power_solo"
 # In an ordinary cross-check pool a delta with no partner has no second opinion, so it is discarded.
 # Power solo and adaptive solo deltas are the exceptions and have their own checks.
 
+def _is_super_power_client(client_key: str) -> bool:
+    uid = _user_id_from_key(client_key)
+    if not uid: return False
+    with users_lock:
+        u = users_db["users"].get(uid)
+        return bool(u and u.get("super_power"))
+
 def _is_power_client(client_key: str) -> bool:
     uid = _user_id_from_key(client_key)
     if not uid: return False
     with users_lock:
         u = users_db["users"].get(uid)
-        return bool(u and u.get("power"))
+        return bool(u and (u.get("power") or u.get("super_power")))
 
-def _power_solo_start(client_key: str, pool: dict) -> dict:
-    """Called under pool_lock. A power user alone in a forming pool starts training right now."""
-    if (POWER["SOLO_ENABLED"] and pool["status"] == "forming"
+def _power_solo_start(client_key: str, pool: dict, super_power: bool = False) -> dict:
+    """Called under pool_lock. A power/super user alone in a forming pool starts training right now."""
+    if ((POWER["SOLO_ENABLED"] or super_power) and pool["status"] == "forming"
             and pool["clients"] == [client_key] and pools.get(pool["pool_id"]) is pool):
         pool["power"] = True
-        log.info(f"⚡ {client_key}: power user, no pool available → training solo in {pool['pool_id']}")
+        if super_power:
+            pool["super_power"] = True
+            log.info(f"⚡ {client_key}: super power user, no pool available → training solo in {pool['pool_id']} (cross-checks skipped)")
+        else:
+            log.info(f"⚡ {client_key}: power user, no pool available → training solo in {pool['pool_id']}")
         _activate_pool(pool)
     return pool
 
@@ -5987,7 +5998,7 @@ def _merge_power_solo(pool: dict, survivors: list):
     else:
         entry["deltas"] = paths_weights
         
-def _matchmake(client_key: str, power: bool = False) -> dict:
+def _matchmake(client_key: str, power: bool = False, super_power: bool = False) -> dict:
     """Strict matching, FP32-first, with solo-pool re-matching (v2.3).
 
     Locked states:
@@ -6046,6 +6057,7 @@ def _matchmake(client_key: str, power: bool = False) -> dict:
 
         _force_power_solo = bool(
             (globals().get("_custom_dataset_for_key") and _custom_dataset_for_key(client_key))
+            or (power and super_power)
             or (
                 power
                 and (globals().get("AUX_DATASET_CONFIG") or {}).get("powerSolo")
@@ -7089,7 +7101,9 @@ def _run_pool_cross_check(pool: dict) -> Optional[list]:
     pool_id = pool["pool_id"]
     client_paths = list(pool["deltas"].items())
 
-    if pool.get("power") and len(pool["clients"]) == 1:
+    if (pool.get("power") or pool.get("super_power")) and len(pool["clients"]) == 1:
+        if pool.get("super_power"):
+            log.warning(f"⚡ Pool {pool_id}: super-power solo, skipping cross-checks")
         return _run_power_solo_check(pool)
     if pool.get("adaptive_solo") and len(pool["clients"]) == 1:
         _asolo = globals().get("_run_adaptive_solo_check")
@@ -8516,7 +8530,8 @@ def update_and_save_status(push_hf: bool = True):
             "totalSteps": u["stats"].get("totalSteps", 0),
             "trustScore": compute_trust_score(u["stats"]),
             "byzantineFlags": u["stats"].get("byzantine_flags", 0),
-            "power": bool(u.get("power", False))} for u in users_db["users"].values()]
+            "power": bool(u.get("power", False) or u.get("super_power", False)),
+            "superPower": bool(u.get("super_power", False))} for u in users_db["users"].values()]
     leaderboard_sorted = sorted(users_list, key=lambda x: x["totalTokens"], reverse=True)
     with pool_lock:
         mm_snapshot = {"poolSize": MATCHMAKING["POOL_SIZE"], "activePools": len(pools),
@@ -12421,9 +12436,15 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         return Response(content=json.dumps({"status": "wait", "message": "Waiting for dataset chunks"}).encode(),
                         media_type="application/json", headers={"X-Status": "wait"})
     _custom_dataset = _custom_dataset_for_key(client_key)
-    if _is_power_client(client_key) or _custom_dataset:
+    _is_power = _is_power_client(client_key)
+    _is_super_power = _is_power and _is_super_power_client(client_key)
+    if _is_power or _custom_dataset:
         with pool_lock:      # atomic: nobody can slip into the pool between creation and solo activation
-            pool = _power_solo_start(client_key, _matchmake(client_key, power=True))
+            pool = _power_solo_start(
+                client_key,
+                _matchmake(client_key, power=True, super_power=_is_super_power),
+                super_power=_is_super_power,
+            )
     else:
         _ad_dec = globals().get("_adaptive_decide_for_client")
         _ad_lock_check = globals().get("_client_locked_in_pool")
@@ -14287,6 +14308,30 @@ def admin_power_user(request: Request = None, secret: str = "", user_id: str = "
     except Exception as e: log.error(f"status refresh after power_user: {e}")
     return {"status": "power_enabled" if enabled else "power_removed", "user_id": uid, "username": name}
 
+@app.post("/api/admin/super_power_user")
+def admin_super_power_user(request: Request = None, secret: str = "", user_id: str = "", username: str = "",
+                           enabled: bool = True, note: str = ""):
+    """Make an account a super power user (enabled=true, default) or remove it (enabled=false).
+    A super power user always trains solo and skips all cross-checks. Identify the account by
+    user_id (uuid) or username."""
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if not user_id and not username: raise HTTPException(400, "user_id or username required")
+    with users_lock:
+        uid = _find_user_uuid(user_id, username)
+        if not uid: raise HTTPException(404, "User not found")
+        u = users_db["users"][uid]
+        if enabled:
+            u["super_power"] = True; u["super_power_since"] = datetime.now(timezone.utc).isoformat()
+            if note: u["super_power_note"] = note[:200]
+        else:
+            u.pop("super_power", None); u.pop("super_power_since", None); u.pop("super_power_note", None)
+        save_users_db()
+        name = u["username"]
+    log.warning(f"🚀 Admin {'granted' if enabled else 'removed'} super power user: {name} ({uid})")
+    try: update_and_save_status(push_hf=False)       # refresh leaderboard.json so the shield shows up
+    except Exception as e: log.error(f"status refresh after super_power_user: {e}")
+    return {"status": "super_power_enabled" if enabled else "super_power_removed", "user_id": uid, "username": name}
+
 def _custom_dataset_user(user_id: str, username: str):
     with users_lock:
         uid = _find_user_uuid(user_id, username)
@@ -14348,7 +14393,9 @@ def admin_list_power_users(request: Request = None, secret: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
     with users_lock:
         out = [{"user_id": u["uuid"], "username": u["username"], "since": u.get("power_since"),
-                "note": u.get("power_note", "")} for u in users_db["users"].values() if u.get("power")]
+                "note": u.get("power_note", ""), "superPower": bool(u.get("super_power", False)),
+                "superSince": u.get("super_power_since"), "superNote": u.get("super_power_note", "")}
+               for u in users_db["users"].values() if u.get("power") or u.get("super_power")]
     return {"count": len(out), "soloWeight": POWER["SOLO_WEIGHT"], "soloEnabled": POWER["SOLO_ENABLED"], "joinAnyPool": POWER["JOIN_ANY_POOL"], "powerUsers": out}
 
 @app.get("/api/admin/adaptive_replication")
@@ -14702,7 +14749,8 @@ def get_leaderboard():
             "totalSteps": u["stats"].get("totalSteps", 0),
             "trustScore": compute_trust_score(u["stats"]),
             "byzantineFlags": u["stats"].get("byzantine_flags", 0),
-            "power": bool(u.get("power", False))} for u in users_db["users"].values()]
+            "power": bool(u.get("power", False) or u.get("super_power", False)),
+            "superPower": bool(u.get("super_power", False))} for u in users_db["users"].values()]
     return sorted(users_list, key=lambda x: x["totalTokens"], reverse=True)
 
 @app.get("/api/leaderboard/daily")
