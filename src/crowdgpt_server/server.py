@@ -209,6 +209,9 @@ DATA_DIR = STATE_DIR / "data"
 LATEST_CHECKPOINT_FILE = CHECKPOINT_DIR / "model_latest.bin"
 ENGRAM_CHECKPOINT_FILE = CHECKPOINT_DIR / "engram_latest.bin"
 GLOBAL_STATE_FILE = CHECKPOINT_DIR / "global_state.json"
+# The step *_latest.bin holds. global_state.json is written after every online update, the
+# weights only every AGG_CHECKPOINT_EVERY updates, so after a kill the two can disagree.
+WEIGHTS_STEP_FILE = CHECKPOINT_DIR / "weights_step.json"
 DATASET_CACHE_FILE = DATA_DIR / "dataset_info.json"
 USERS_DB_FILE = BASE_DIR / "users.json"
 
@@ -8003,6 +8006,57 @@ def save_engram_weights():
         return True
     except Exception as e: log.error(f"❌ Failed to save engram weights: {e}")
 
+def _latest_weights_identity():
+    # Size and mtime only, no multi-GB read: a record left from older files must not match.
+    return [[st.st_size, st.st_mtime_ns]
+            for st in (p.stat() for p in (LATEST_CHECKPOINT_FILE, ENGRAM_CHECKPOINT_FILE))]
+
+def _record_weights_step():
+    """Note which step the weights just written to *_latest.bin belong to."""
+    try:
+        _write_json_atomic(WEIGHTS_STEP_FILE, {"step": int(global_step), "weights": _latest_weights_identity(),
+                                               "savedAt": datetime.now(timezone.utc).isoformat()})
+    except Exception as e:
+        log.warning(f"⚠️ {WEIGHTS_STEP_FILE.name} not written: {e}")
+
+def _sync_step_to_weights() -> bool:
+    """Go back to the step of the weights on disk when global_state.json is ahead of them.
+
+    Returns True when updates were lost. The outer momentum on disk is dropped then too: its
+    velocity belongs to updates the weights no longer hold.
+    """
+    global global_step, _LAST_SAVED_STEP
+    try:
+        saved = json.loads(WEIGHTS_STEP_FILE.read_text(encoding="utf-8"))
+        step = saved.get("step")
+        if type(step) is not int or step < 0 or saved.get("weights") != _latest_weights_identity():
+            log.warning(f"⚠️ {WEIGHTS_STEP_FILE.name} does not describe the weight files; "
+                        f"keeping step {global_step}")
+            return False
+    except FileNotFoundError:
+        return False
+    except Exception as e:
+        log.warning(f"⚠️ {WEIGHTS_STEP_FILE.name} not read: {e}")
+        return False
+    if step > global_step:
+        log.warning(f"⚠️ Weights on disk are from step {step}, ahead of global state {global_step}; keeping {global_step}")
+        return False
+    _LAST_SAVED_STEP = step
+    if step == global_step:
+        return False
+    log.warning(f"⚠️ Weights on disk are from step {step} but global state says {global_step}: "
+                f"{global_step - step} update(s) were lost at the last stop. Going back to step {step}.")
+    global_step = step
+    _OUTER["grad"] = None
+    try:
+        if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
+        _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
+        if _om_meta.exists(): _om_meta.unlink()
+    except Exception as e:
+        log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name}: {e}")
+    save_global_state()
+    return True
+
 def save_latest_checkpoint():
     global _LAST_SAVED_STEP
     save_global_state()
@@ -8013,6 +8067,8 @@ def save_latest_checkpoint():
     if globals().get("WSD"):
         _record_wsd_checkpoint()
     _LAST_SAVED_STEP = int(global_step)
+    _rws = globals().get("_record_weights_step")
+    if callable(_rws): _rws()
 
 # ============ HUGGINGFACE UPLOAD ============
 last_hf_upload_time = 0
@@ -8808,6 +8864,8 @@ def handle_checkpoints():
             if not (base_ok and engram_ok):
                 raise OSError("Could not save both latest weight files")
         globals()["_LAST_SAVED_STEP"] = int(global_step)
+        _rws = globals().get("_record_weights_step")
+        if callable(_rws): _rws()
         if globals().get("WSD"):
             _record_wsd_checkpoint()
         _ckpt_root = os.path.normpath(os.path.abspath(str(CHECKPOINT_DIR)))
@@ -15119,6 +15177,7 @@ async def startup():
         raise RuntimeError(f"Saved state is at step {global_step} but its checkpoint could not be loaded; "
                            "refusing to continue on random weights. Restore model_latest.bin / "
                            "engram_latest.bin or reset the run.")
+    lost_updates = _sync_step_to_weights() if (weights_ok and engram_ok) else False
     _load_wsd_checkpoint()
     _release_weight_snapshot()     # lazy: built by _weight_snapshot_for on the first /fl/task that needs it
     # Registered only now: an exit before state is loaded must not overwrite real files with empty state.
@@ -15133,7 +15192,9 @@ async def startup():
     round_state["round_duration_hours"] = ROUND_CONFIG["MAX_ROUND_HOURS"]
     round_state["round_start_step"] = global_step
     if restored:
-        _restore_round_progress(round_state["current_round"])
+        # After lost updates the saved counters would count work the weights do not hold.
+        if not lost_updates:
+            _restore_round_progress(round_state["current_round"])
         _persist_round_state()
     if not restored:
         with pool_lock:
