@@ -43,6 +43,8 @@ cp .env.example .env              # docker compose requires CROWDGPT_ADMIN_SECRE
 docker compose up -d --build
 ```
 
+This needs Docker Compose 2.24 or newer.
+
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) covers systemd, reverse proxies, password recovery and backups; [Run your own server](https://crowdgpt.net/docs/run-a-server/) is a shorter guide for experiments or for training a different model with your own group.
 
 | Variable | Needed | Description |
@@ -53,7 +55,7 @@ docker compose up -d --build
 | `CROWDGPT_MIN_CLIENT_VERSION` | Optional | The highest of this setting, the saved admin minimum and (when `periodic` is enabled) the 4.56 floor applies. Periodic also requires the checkpoint diff header. The browser trainer is not held to it. |
 | `CROWDGPT_MIN_WEB_CLIENT_VERSION` | Optional | Minimum `X-Client-Version` for the browser trainer (`X-Client-Backend: WEBGPU`). Off by default. |
 | `CROWDGPT_PUBLIC_URL` | Public servers | URL the server gives to clients; default `http://localhost:5006` with Docker, `https://server.crowdgpt.net` otherwise |
-| `CROWDGPT_TRUSTED_PROXIES` | Behind a proxy or tunnel | Address range of the proxy, so per-IP limits and bans see the real client |
+| `CROWDGPT_TRUSTED_PROXIES` | Behind a proxy or tunnel | Address range of the proxy, so per-IP limits and bans see the real client. Bans and the per-network submission limit count an IPv4 /24 or an IPv6 /64 as one network |
 | `CROWDGPT_SMTP_HOST`, `_PORT`, `_FROM`, `_USERNAME`, `_PASSWORD` | For password recovery | Mail server, see [Password recovery](docs/DEPLOYMENT.md#password-recovery) |
 | `CROWDGPT_LOSS_CHECK_MODE`, `CROWDGPT_EVAL_URL` | No | External loss check and held-out evaluation; both off by default |
 
@@ -85,14 +87,14 @@ A v1.7 run keeps its state in `runs/v1.7/` under `CROWDGPT_HOME` (or the working
 
 | Path | Contents |
 |---|---|
-| `<state>/checkpoints/` | Global model, engram and `global_state.json` |
+| `<state>/checkpoints/` | Global model, engram, `global_state.json`, `weights_step.json` (the step the saved weights belong to) and `round_tokens.json` (round size estimate and the open round's progress) |
 | `<state>/checkpoints/pending_deltas/` | Deltas waiting to be applied |
 | `<state>/pending_uploads/` | Uploads in progress; dropped after 30 minutes without activity |
 | `<state>/orchestrator_state.sqlite3` | Orchestrator state (`CROWDGPT_ORCHESTRATOR_DB`) |
 | `users.json` | Accounts, statistics and flags |
 | `server.log` | Log |
 
-The open round, its training pools and the pools waiting to be applied are kept in `orchestrator_state.sqlite3` and come back after a restart, so clients in training keep their tasks. A batch that was being applied when the server stopped is not run again.
+The open round, its training pools, the pools that were being cross-checked and the pools waiting to be applied are kept in `orchestrator_state.sqlite3` and come back after a restart. Clients in training keep their tasks, and a pool that was being checked is completed again. A batch that was being applied when the server stopped is not run again. The weights are saved only every few updates, so after a hard kill the server goes back to the step those weights hold (`checkpoints/weights_step.json`), logs how many updates were lost and drops the outer momentum. When no updates were lost, the open round keeps the tokens and weight it had already applied (`checkpoints/round_tokens.json`).
 
 ## Project structure
 

@@ -44,6 +44,11 @@ docker compose logs -f orchestrator
 curl -fsS http://127.0.0.1:5006/api/stats >/dev/null && echo ok
 ```
 
+The compose file needs Docker Compose 2.24 or newer (`docker compose version`),
+because it loads `.env` with `required: false`. Every line of `.env` reaches the
+server, including the tuning variables that are not listed in the compose file.
+The entries under `environment:` take precedence and set the defaults.
+
 The compose file mounts the named volume `crowdgpt-data` on `/data`. On v1.7
 the whole run lives there (`/data/runs/v1.7/`: checkpoints, database, object
 store, uploads) and survives container recreation. `users.json`, the node key,

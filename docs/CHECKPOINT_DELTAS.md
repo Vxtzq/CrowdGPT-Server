@@ -12,6 +12,8 @@ Starting with server 3.32, a v1.7 coordinator with HF publishing enabled selects
 | `paired` (v1.7 with HF default) | Full weights plus patches when smaller | Browser, Rust and older clients read the full files. Updated Python clients (4.56+) with a matching cache can save bandwidth. **Increases publisher traffic** |
 | `periodic` | At most three patch-only watchdog commits per full base | Requires client 4.56+ and metadata-only requests with `X-Client-Checkpoint-Diff: xor-zlib-v1` for all tasks. Other clients (including unmodified browser and Rust trainers) receive HTTP 426 even on a full step |
 
+In periodic mode the coordinator never streams weights. A patch-capable client that asks for the stream (a task request without `skip_weights`, for example after a failed Hugging Face download) gets 503 with `Retry-After: 60`. While no Hugging Face revision fits its pool, `/fl/task` answers `{"status": "wait"}` with `X-Status: wait` and does not hand out the task.
+
 Set `CROWDGPT_HF_PATCH_MODE=periodic` before startup only once every active trainer supports verified checkpoint diffs, or `off` to disable patch generation. A Python client can set `CROWDGPT_CHECKPOINT_DIFF=0` for full downloads in paired mode.
 
 Periodic mode requires a version header even with `CROWDGPT_BLOCK_UNVERSIONED=0`. A higher `CROWDGPT_MIN_CLIENT_VERSION` or saved admin minimum still applies. Clearing the admin minimum leaves the automatic floor and any environment minimum in effect. The automatic floor is never written to disk.
