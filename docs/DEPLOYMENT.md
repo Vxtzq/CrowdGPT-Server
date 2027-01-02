@@ -27,7 +27,7 @@ directory on v1.6):
 | `orchestrator_node_key.pem` | node identity — losing it changes the node id |
 | `orchestrator_object_secret` | signs object-store URLs |
 | `<run>/checkpoints/` | model and engram checkpoints, pending deltas |
-| `<run>/data/` | public round records, dataset cache, object store |
+| `<run>/data/` | public round records, dataset cache, object store, `bans.json` (user, client key and subnet bans, kept per run) |
 | `<run>/public_log.json`, `<run>/public_events.jsonl`, `<run>/loss_history.json` | public log and loss history |
 | `<run>/pending_uploads/`, `<run>/work_tmp/` | in-flight deltas (expire; safe to drop when stopped) |
 | `users.json` | accounts, stats and flags |
