@@ -11297,13 +11297,15 @@ def _objective_cross_check_cohort(paths: List[str], model_size: int):
         _LAST_OBJECTIVE_CHECK = {}
         return [], [], [], []
     evaluate = _REPLAY["evaluate"]; base_loss = _REPLAY["base_loss"]
-    margin = _REPLAY["margin"] if _REPLAY["margin"] is not None else DEFAULT_FLOOR
+    # None lets select_by_objective pick max(DEFAULT_FLOOR, bf16_band) for a scalar replay.
+    margin = _REPLAY["margin"]
     kept, weights, rejected, unreadable, verdicts = select_by_objective(
         paths, open_delta=open_delta, model_size=model_size,
         evaluate=evaluate, base_loss=base_loss, margin=margin,
         base_windows=_REPLAY.get("base_windows"),
         bf16_band=_REPLAY.get("bf16_band", 0.0))
     summary = summarise(verdicts)
+    margin_used = ", ".join(str(m) for m in summary.get("margins") or []) or "none"
     summary["gate"] = _announce_gate()
     _LAST_OBJECTIVE_CHECK = summary
     if summary["gate"]["level"] == "unmeasured" and summary["accepted"]:
@@ -11313,7 +11315,7 @@ def _objective_cross_check_cohort(paths: List[str], model_size: int):
         log.error(f"Cannot open delta {p}")
     if rejected:
         log.warning(f"⚠️ Cross-check: {len(rejected)} delta(s) rejected on a measured "
-                    f"held-out regression (max {summary['max_regression']}, margin {margin})")
+                    f"held-out regression (max {summary['max_regression']}, margin {margin_used})")
     if kept:
         if evaluate is None:
             # "PASSED" used to be printed here even though nothing was measured, which made a
@@ -11323,7 +11325,7 @@ def _objective_cross_check_cohort(paths: List[str], model_size: int):
                         f"(CROWDGPT_GATE_FALLBACK={CROWDGPT_GATE_FALLBACK})")
         else:
             log.info(f"✅ Cross-check: {summary['accepted']}/{summary['submissions']} accepted by replay"
-                     f", margin {margin}")
+                     f", margin {margin_used}")
     return kept, weights, rejected, unreadable
 
 
