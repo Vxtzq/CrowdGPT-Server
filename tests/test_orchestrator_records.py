@@ -118,3 +118,17 @@ def test_node_rotation_overlap_window(tmp_path):
     assert reg.resolve(old_node.node_id, old_node.pubkey, at=now + 10) is None
     assert {n.pubkey for n in reg.active(at=now + 10)} == {new_node.pubkey}
     store.close()
+
+
+# Same numbers as the client's tests/test_ng/test_merkle_vector.py, so both sides build one tree.
+SHARED_LEAVES = ["ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb", "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d", "2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6"]
+SHARED_ROOT = "ca4d6f43563a356ecda2e7aa848c173a1b76209fa09c7dab27b6d4b1e27332e1"
+SHARED_PROOFS = [{"leaf": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb", "proof": [{"side": "right", "hash": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"}, {"side": "left", "hash": "749b7ca2a54111005e8fd558804ff78333d14b32de9bb15efb5ab282c4dadc81"}]}, {"leaf": "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d", "proof": [{"side": "left", "hash": "2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6"}, {"side": "right", "hash": "251a262291b87cb3c93a6ed71865da1f2c090c3d0196661a8f4a705b65836f71"}]}, {"leaf": "2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6", "proof": [{"side": "right", "hash": "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d"}, {"side": "right", "hash": "251a262291b87cb3c93a6ed71865da1f2c090c3d0196661a8f4a705b65836f71"}]}]
+
+
+def test_shared_vector_matches_client():
+    assert merkle_root(SHARED_LEAVES) == SHARED_ROOT
+    for step in SHARED_PROOFS:
+        i = sorted(SHARED_LEAVES).index(step["leaf"])
+        assert merkle_proof(SHARED_LEAVES, i) == step["proof"]
+        assert verify_merkle_proof(step["leaf"], step["proof"], SHARED_ROOT)
