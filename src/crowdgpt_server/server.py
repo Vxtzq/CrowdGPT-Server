@@ -12360,7 +12360,13 @@ def _reconcile_training_assignment(client_key: str, reported_kernel: str) -> boo
 @app.get("/fl/task")
 def get_task(request: Request, format: str = "bf16", skip_weights: bool = False):
     supports_patches = skip_weights and request.headers.get("X-Client-Checkpoint-Diff") == "xor-zlib-v1"
-    if getattr(globals().get("_HF_DIFF"), "mode", None) == "periodic" and not supports_patches:
+    _periodic = getattr(globals().get("_HF_DIFF"), "mode", None) == "periodic"
+    if _periodic and not supports_patches:
+        if request.headers.get("X-Client-Checkpoint-Diff") == "xor-zlib-v1":
+            # A patch-capable client asks for the stream after its HF download failed or the
+            # task had no HF weights. Periodic mode never streams, so it waits and retries.
+            raise HTTPException(status_code=503, headers={"Retry-After": "60"},
+                                detail="Coordinator weight stream disabled; waiting for Hugging Face weights")
         raise HTTPException(status_code=426, detail="This coordinator requires verified HF checkpoint diffs")
     if USE_SPK3 and request.headers.get("X-Client-SPK3") != spk3.TAG:
         raise HTTPException(status_code=426, detail="This coordinator requires Crowd v1.7 SPK3 support")
@@ -12526,9 +12532,18 @@ def get_task(request: Request, format: str = "bf16", skip_weights: bool = False)
         # A restored pool may pin a patch-only commit even after periodic mode is disabled.
         if not supports_patches and ((pool.get("pinned_hf") or {}).get("checkpointDiff") or {}).get("patchOnly"):
             raise HTTPException(status_code=426, detail="This task requires verified HF checkpoint diffs")
+        metadata = _build_task_payload(pool, client_key)
+        if _periodic and (metadata.get("weights") or {}).get("source") != "huggingface":
+            # No HF revision fits this pool yet: periodic mode would refuse the coordinator
+            # stream, so send the client back to poll instead of pointing it there.
+            return Response(
+                content=json.dumps({"status": "wait",
+                                    "message": "Waiting for Hugging Face weights for this task"}).encode(),
+                media_type="application/json", headers={"X-Status": "wait"})
         _note_task_issued(client_key, pool)
         _issue_ticket(client_key, task_id)
-        metadata = _build_task_payload(pool, client_key)
+        ticket = _ticket_info(client_key, task_id)
+        if ticket: metadata["ticket"] = ticket
     with shard_lock:
         entry = round_state["participating_clients"].get(client_key)
         if entry is None:

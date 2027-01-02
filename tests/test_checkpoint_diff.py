@@ -218,10 +218,55 @@ def test_both_roles_or_neither(tmp_path, base, monkeypatch, reason):
     assert not list(folder.glob("*.xor.bin"))
 
 
-@pytest.mark.parametrize("skip,codec", [(False, cp.CODEC), (True, ""), (True, "unknown")])
+@pytest.mark.parametrize("skip,codec", [(False, ""), (True, ""), (True, "unknown")])
 def test_periodic_gate_precedes_assignment(skip, codec):
     with patch.object(server, "_HF_DIFF", cp.Publisher("periodic")), patch.object(server, "_matchmake") as match:
         with pytest.raises(server.HTTPException) as exc:
             server.get_task(SimpleNamespace(headers={"X-Client-Checkpoint-Diff": codec}), skip_weights=skip)
         assert exc.value.status_code == 426 and "checkpoint" in exc.value.detail
         match.assert_not_called()
+
+
+def test_periodic_stream_request_from_patch_client_is_retryable():
+    # A current client falls back to the stream after an HF failure: that must not read as
+    # "update required", which both clients treat as a permanent stop.
+    with patch.object(server, "_HF_DIFF", cp.Publisher("periodic")), patch.object(server, "_matchmake") as match:
+        with pytest.raises(server.HTTPException) as exc:
+            server.get_task(SimpleNamespace(headers={"X-Client-Checkpoint-Diff": cp.CODEC}), skip_weights=False)
+        assert exc.value.status_code == 503 and exc.value.headers.get("Retry-After")
+        match.assert_not_called()
+
+
+@pytest.mark.parametrize("weights,waits", [
+    ({"source": "coordinator", "reason": "hf_unavailable_or_step_mismatch"}, True),
+    ({"source": "huggingface", "revision": "a" * 40}, False),
+])
+def test_periodic_never_points_a_client_at_the_stream(monkeypatch, weights, waits):
+    pool = {"status": "training", "clients": ["ck"], "task_id": "t1", "pool_id": "p1", "base_step": 1}
+    request = SimpleNamespace(headers={"X-Client-Checkpoint-Diff": cp.CODEC, "X-Client-SPK3": server.spk3.TAG})
+    issue = Mock()
+    monkeypatch.setitem(server.round_state, "is_aggregating", False)
+    monkeypatch.setitem(server.round_state, "last_aggregation_time", 0)
+    monkeypatch.setitem(server.dataset_info, "initialized", True)
+    with patch.multiple(server, _HF_DIFF=cp.Publisher("periodic"), _banned_reason=Mock(return_value=None),
+                        _version_gate=Mock(return_value=None), _delta_codec_gate=Mock(return_value=None),
+                        _engram_codec_gate=Mock(return_value=None), _model_version_gate=Mock(return_value=None),
+                        get_client_key=Mock(return_value="ck"), _capture_client_key=Mock(), get_client_ip=Mock(return_value="127.0.0.1"),
+                        _free_disk_bytes=Mock(return_value=10**15),
+                        _reconcile_training_assignment=Mock(return_value=True),
+                        _round_time_left_s=Mock(return_value=10**6), _custom_dataset_for_key=Mock(return_value=None),
+                        _is_power_client=Mock(return_value=False), _matchmake=Mock(return_value=pool),
+                        _adaptive_decide_for_client=Mock(return_value=("pair", None)),
+                        _client_locked_in_pool=Mock(return_value=True),
+                        _build_task_payload=Mock(return_value={"taskId": "t1", "weights": weights}),
+                        _note_task_issued=Mock(), _issue_ticket=issue, _ticket_info=Mock(return_value=None),
+                        _persist_round_state=Mock()):
+        monkeypatch.setitem(server.round_state, "participating_clients", {})
+        response = server.get_task(request, skip_weights=True)
+    if waits:
+        assert response.headers.get("X-Status") == "wait"
+        issue.assert_not_called()
+    else:
+        assert response.headers.get("X-Status") is None
+        assert json.loads(response.body)["weights"]["source"] == "huggingface"
+        issue.assert_called_once_with("ck", "t1")
