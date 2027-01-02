@@ -3295,8 +3295,12 @@ def save_bans() -> None:
         try: subnets = dict(blacklisted_subnets)
         finally:
             if _sbl is not None: _sbl.release()
-        obj = {"users": dict(banned_users), "client_keys": dict(banned_client_keys), "subnets": subnets}
-        try: _write_json_atomic(BANS_FILE, obj)
+        # Callers sit on the submit path, so a failure here (a lookup popping an expired ban while
+        # we copy, a full disk) is logged and never turns a ban into a 500.
+        try:
+            obj = {"users": {k: dict(v) for k, v in list(banned_users.items())},
+                   "client_keys": dict(list(banned_client_keys.items())), "subnets": subnets}
+            _write_json_atomic(BANS_FILE, obj)
         except Exception as e: log.error(f"❌ save_bans: {e}")
 
 def load_bans() -> None:
@@ -3307,14 +3311,17 @@ def load_bans() -> None:
         log.error(f"❌ load_bans: {e}"); return
     if not isinstance(data, dict): return
     now = time.time()
+    def section(name):
+        v = data.get(name)
+        return v if isinstance(v, dict) else {}
     def live(until, permanent_ok=True):
         u = _num(until)
         return u is not None and ((permanent_ok and u == 0) or u > now)
-    users = {k: v for k, v in (data.get("users") or {}).items()
+    users = {k: v for k, v in section("users").items()
              if isinstance(k, str) and isinstance(v, dict) and live(v.get("until", 0))}
-    keys = {k: float(v) for k, v in (data.get("client_keys") or {}).items()
+    keys = {k: float(v) for k, v in section("client_keys").items()
             if isinstance(k, str) and live(v)}
-    subnets = {k: float(v) for k, v in (data.get("subnets") or {}).items()
+    subnets = {k: float(v) for k, v in section("subnets").items()
                if isinstance(k, str) and live(v, permanent_ok=False)}
     banned_users.update(users); banned_client_keys.update(keys)
     _sbl = globals().get("_subnet_ban_lock")

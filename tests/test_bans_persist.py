@@ -107,6 +107,11 @@ class BansPersistTest(unittest.TestCase):
             ns = _ns(broken)
             ns["load_bans"]()
             self.assertEqual(ns["blacklisted_subnets"], {})
+            odd = Path(tmp) / "odd.json"
+            odd.write_text(json.dumps({"users": [], "client_keys": "x", "subnets": None}), encoding="utf-8")
+            ns = _ns(odd)
+            ns["load_bans"]()
+            self.assertEqual((ns["banned_users"], ns["banned_client_keys"], ns["blacklisted_subnets"]), ({}, {}, {}))
 
     def test_startup_loads_bans(self):
         start = next(n for n in TREE.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "startup")
