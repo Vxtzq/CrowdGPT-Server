@@ -12283,10 +12283,13 @@ def get_round_status(request: Request):
     dense_senders = sorted(_dense_liars_snapshot(_DENSE_LIAR_TTL_S).items(),
                            key=lambda kv: kv[1])[:20]
     dense_senders = [(PUB.who(k), int(age)) for k, age in dense_senders]   # anonymous / salted name, never the key
+    # Other threads add and drop participants while we count. list() copies in one step, so the
+    # count cannot fail with "dictionary changed size", and it does not wait on shard_lock.
+    participants = list(round_state["participating_clients"].values())
     return {"current_round": round_state["current_round"], "round_elapsed_hours": round_elapsed_hours,
         "max_round_hours": client_max_round, "round_duration_hours": round_state["round_duration_hours"],
-        "clients_in_round": len(round_state["participating_clients"]),
-        "submitted_clients": sum(1 for c in round_state["participating_clients"].values() if c["submitted"]),
+        "clients_in_round": len(participants),
+        "submitted_clients": sum(1 for c in participants if c["submitted"]),
         "in_cooldown": in_cooldown, "global_step": global_step, "modelVersion": MODEL_VERSION,
         "next_round_ready": not in_cooldown and round_state["last_aggregation_time"] > 0,
         "is_aggregating": round_state.get("is_aggregating", False),
