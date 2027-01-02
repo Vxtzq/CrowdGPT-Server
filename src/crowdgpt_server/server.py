@@ -6746,7 +6746,16 @@ def _weight_snapshot_for(fmt: str, target_step: Optional[int] = None):
             if _ready(pinned):
                 return pinned
         if not _ready(_WEIGHT_SNAPSHOT) or _WEIGHT_SNAPSHOT.get("step") != global_step:
-            if not _publish_weight_snapshot(): return None
+            # The copy reads the weights in many pieces, so it must not run while an aggregation
+            # changes them, or it is a mix of two steps. Don't wait: /fl/task would stall for
+            # minutes. While busy the caller streams live weights chunk by chunk instead.
+            _al = globals().get("_apply_lock")
+            if _al is not None and not _al.acquire(blocking=False):
+                return None
+            try:
+                if not _publish_weight_snapshot(): return None
+            finally:
+                if _al is not None: _al.release()
         if target_step is not None:
             pinned = _WEIGHT_SNAPSHOTS.get(int(target_step))
             if _ready(pinned):
@@ -11813,19 +11822,21 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
                     reverted_step = step_before
                     _pre_snap = _WEIGHT_SNAPSHOTS.get(int(step_before))
                     _restored_snap = False
+                    # Snapshots are bf16 copies, so this restore rounds the fp32 master weights.
+                    # Only the fp32 checkpoint reload below is exact, used when it is at step_before.
                     if CROWDGPT_AGG_MODE == "online" and _LAST_SAVED_STEP != step_before and _pre_snap is not None:
                         if _pre_snap.get("model_path") and os.path.exists(_pre_snap["model_path"]):
                             if _restore_tensor_from_bf16_file(_pre_snap["model_path"], global_weights):
                                 if global_engram_weights is not None and _pre_snap.get("engram_path") and os.path.exists(_pre_snap["engram_path"]):
                                     _restore_tensor_from_bf16_file(_pre_snap["engram_path"], global_engram_weights)
                                 _restored_snap = True
-                                log.warning(f"↩️ Restored exact pre-step weights from disk snapshot (step {step_before})")
+                                log.warning(f"↩️ Restored pre-step weights from disk snapshot (step {step_before}, rounded to bf16)")
                         elif _pre_snap.get("model") is not None:
                             global_weights.copy_(_pre_snap["model"].to(dtype=global_weights.dtype))
                             if global_engram_weights is not None and _pre_snap.get("engram") is not None:
                                 global_engram_weights.copy_(_pre_snap["engram"].to(dtype=global_engram_weights.dtype))
                             _restored_snap = True
-                            log.warning(f"↩️ Restored exact pre-step weights from in-memory snapshot (step {step_before})")
+                            log.warning(f"↩️ Restored pre-step weights from in-memory snapshot (step {step_before}, rounded to bf16)")
                     reloaded = False
                     if not _restored_snap:
                         reloaded = load_model_weights() and load_engram_weights()

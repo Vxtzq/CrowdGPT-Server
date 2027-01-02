@@ -79,6 +79,19 @@ class SnapshotRingBufferTests(unittest.TestCase):
         fallback = ns["_weight_snapshot_for"]("bf16", target_step=100)
         self.assertEqual(fallback["step"], 103)
 
+    def test_no_snapshot_is_built_while_an_aggregation_runs(self):
+        ns = self._make_ns(ring_max=1)
+        ns["_apply_lock"] = threading.Lock()
+        self.assertTrue(ns["_apply_lock"].acquire())     # an online batch is being applied
+        self.assertIsNone(ns["_weight_snapshot_for"]("bf16"))
+        self.assertEqual(ns["_WEIGHT_SNAPSHOTS"], {})
+        self.assertIsNone(ns["_WEIGHT_SNAPSHOT"]["step"])
+        ns["_apply_lock"].release()
+        snap = ns["_weight_snapshot_for"]("bf16")
+        self.assertEqual(snap["step"], 100)
+        self.assertTrue(ns["_apply_lock"].acquire(blocking=False), "the lock must be released after the copy")
+        ns["_apply_lock"].release()
+
     def test_reset_clears_stale_higher_step_snapshots(self):
         ns = self._make_ns(ring_max=3)
         ns["_publish_weight_snapshot"]()
