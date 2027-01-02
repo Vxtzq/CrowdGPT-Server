@@ -5,6 +5,11 @@ the next version here and in `SERVER_VERSION` in server.py, and the running serv
 in `/health` and in `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with
 New in place of Added.
 
+## 3.64 - 2027-01-02
+
+### Fixed
+- User, client key and subnet bans are now saved to bans.json and come back after a restart. Bans that ran out while the server was down are dropped (#222).
+
 ## 3.63 - 2027-01-02
 
 ### Fixed
