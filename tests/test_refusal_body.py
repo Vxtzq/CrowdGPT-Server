@@ -59,6 +59,17 @@ class RefusalBodyTests(unittest.TestCase):
         body = asyncio.run(self.ns["_refusal_body"](_Plain()))
         self.assertEqual(self.ns["_refusal_detail"](body), "ticket expired")
 
+    def test_asgi_message_chunks_are_passed_through(self):
+        raw = json.dumps({"detail": "Not a member of this pool"}).encode()
+        msg = {"type": "http.response.pathsend", "path": "/x"}
+        resp = _Streamed([raw, msg])
+        body = asyncio.run(self.ns["_refusal_body"](resp))
+        self.assertEqual(self.ns["_refusal_detail"](body), "Not a member of this pool")
+
+        async def _all():
+            return [c async for c in resp.body_iterator]
+        self.assertEqual(asyncio.run(_all()), [raw, msg])
+
     def test_large_body_is_left_alone(self):
         resp = _Streamed([b"{}"], headers={"content-length": str(10 * 1024 * 1024)})
         self.assertEqual(asyncio.run(self.ns["_refusal_body"](resp)), b"")

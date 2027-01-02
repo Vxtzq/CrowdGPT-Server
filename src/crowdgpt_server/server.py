@@ -1823,7 +1823,7 @@ def _pool_contains_same_actor(pool: dict, client_key: str) -> bool:
     anonymous clients (same IP across 'identities')."""
     def _actor_net(ip: str) -> str:
         # IPv6 peers get a whole /64, so any two addresses in it are one actor.
-        # IPv4 stays on the exact address so households behind one NAT still pair.
+        # IPv4 stays on the exact address, so two hosts in one ISP /24 can still pair.
         if ":" not in ip:
             return ip
         try:
@@ -12019,15 +12019,16 @@ async def _refusal_body(response) -> bytes:
             return b""
     except ValueError:
         return b""
-    chunks = []
-    async for chunk in it:
-        chunks.append(chunk if isinstance(chunk, (bytes, bytearray)) else str(chunk).encode())
-    body = b"".join(chunks)
+    # Chunks can also be ASGI messages (dicts, e.g. pathsend). Send every chunk back as it
+    # came and read the reason only from the byte chunks.
+    chunks = [chunk async for chunk in it]
 
     async def _replay():
-        yield body
+        for chunk in chunks:
+            yield chunk
     response.body_iterator = _replay()
-    return body
+    return b"".join(c.encode() if isinstance(c, str) else bytes(c)
+                    for c in chunks if isinstance(c, (bytes, bytearray, memoryview, str)))
 
 
 def _refusal_detail(body: bytes) -> str:
