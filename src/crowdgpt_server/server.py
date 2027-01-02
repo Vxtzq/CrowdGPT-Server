@@ -1821,14 +1821,26 @@ def _pool_contains_same_actor(pool: dict, client_key: str) -> bool:
     can submit N colluding or identical deltas and pass verification.
     Applies to both logged-in clients (same UUID across devices) and
     anonymous clients (same IP across 'identities')."""
+    def _actor_net(ip: str) -> str:
+        # IPv6 peers get a whole /64, so any two addresses in it are one actor.
+        # IPv4 stays on the exact address so households behind one NAT still pair.
+        if ":" not in ip:
+            return ip
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return ip
+        if addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        return get_subnet(ip)
     my_uid = _user_id_from_key(client_key)
-    my_ip  = _client_ip_for(client_key)
+    my_ip  = _actor_net(_client_ip_for(client_key))
     for c in pool.get("clients", []):
         if c == client_key:
             continue
         if my_uid and _user_id_from_key(c) == my_uid:
             return True
-        if my_ip and _client_ip_for(c) == my_ip:
+        if my_ip and _actor_net(_client_ip_for(c)) == my_ip:
             return True
     return False
 
@@ -3988,10 +4000,17 @@ def _model_version_gate(request: Request):
 
 # ============ SUBNET HELPERS ============
 def get_subnet(ip: str) -> str:
+    """The network an address belongs to: /24 for IPv4, /64 for IPv6.
+    One IPv6 host has a whole /64, so banning or counting per /128 does nothing."""
     if not ip or ip == "unknown": return "unknown"
-    parts = ip.split(".")
-    if len(parts) == 4: return ".".join(parts[:3]) + ".0/24"
-    return ip
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    prefix = 24 if addr.version == 4 else 64
+    return str(ipaddress.ip_network(f"{addr}/{prefix}", strict=False))
 def is_blacklisted(ip: str) -> bool:
     subnet = get_subnet(ip)
     _lock = globals().get("_subnet_ban_lock")
