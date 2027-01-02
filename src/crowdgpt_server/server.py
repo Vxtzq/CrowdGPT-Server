@@ -13013,7 +13013,11 @@ def _purge_finalize_results():
 
 def _finalize_entry_response(entry):
     if entry.get("result") is not None: return JSONResponse(entry["result"])
-    return JSONResponse({"detail": entry.get("error_detail")}, status_code=entry.get("error_status", 500))
+    status = entry.get("error_status", 500)
+    # A stored 503/429 is retryable: pass on how long the client should wait.
+    retry_after = entry.get("retry_after") or ("120" if status in (429, 503) else None)
+    return JSONResponse({"detail": entry.get("error_detail")}, status_code=status,
+                        headers={"Retry-After": str(retry_after)} if status in (429, 503) else None)
 
 def _upload_owner(up: Optional[dict]):
     """(user_uuid, client_key) recorded for an upload row — the ownership _finalize_upload enforces."""
@@ -13062,7 +13066,8 @@ def _run_async_finalize(request: Request, data: dict, upload_id: str):
             entry = {"done": True, "result": payload, "finished_at": time.time()}
         except HTTPException as e:
             entry = {"done": False, "result": None, "error_status": e.status_code,
-                     "error_detail": e.detail, "finished_at": time.time()}
+                     "error_detail": e.detail, "finished_at": time.time(),
+                     "retry_after": (e.headers or {}).get("Retry-After")}
         except Exception as e:
             log.error(f"❌ Async finalize failed for {upload_id}: {e}")
             entry = {"done": False, "result": None, "error_status": 500,
