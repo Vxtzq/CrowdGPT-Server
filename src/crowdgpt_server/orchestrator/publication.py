@@ -39,9 +39,10 @@ class PublicationService:
                 )
         row = self.store.query_one("SELECT * FROM publications WHERE round=?", (int(round_no),))
         result = {"round": row["round"], "record": json.loads(row["record"]),
-                  "published_at": row["published_at"]}
+                  "published_at": row["published_at"], "created": created}
         if self.jsonl_path and created:
-            line = json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            public = {k: result[k] for k in ("round", "record", "published_at")}
+            line = json.dumps(public, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
             fd = os.open(self.jsonl_path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o644)
             try:
                 os.write(fd, (line + "\n").encode("utf-8"))
@@ -56,6 +57,11 @@ class PublicationService:
             return None
         return {"round": row["round"], "record": json.loads(row["record"]),
                 "published_at": row["published_at"]}
+
+    def last_round(self) -> Optional[int]:
+        """The highest published round number, or None before the first publication."""
+        row = self.store.query_one("SELECT MAX(round) AS last FROM publications")
+        return int(row["last"]) if row and row["last"] is not None else None
 
     def all_rounds(self) -> list[dict]:
         return [{"round": r["round"], "record": json.loads(r["record"]),

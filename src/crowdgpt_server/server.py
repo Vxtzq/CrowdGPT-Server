@@ -7495,8 +7495,10 @@ def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools:
             bytes_up=max(0, CONTROL_PLANE["bytesIn"] - ROUND_BYTES_START["bytesIn"]),
             code_versions=(globals().get("SERVER_VERSION", "unknown"),))
         rec = sign_record(rec, ORCH.identity, NODE_ID or "node-unknown")
-        ORCH.publication.publish_round(rnd, rec)
-        _write_nutrition(rec, rnd, rec.get("eval"))
+        published = ORCH.publication.publish_round(rnd, rec)
+        dropped = isinstance(published, dict) and published.get("created") is False
+        if not dropped:
+            _write_nutrition(rec, rnd, rec.get("eval"))
         mirror = os.getenv("CROWDGPT_AUDIT_MIRROR", "").strip()
         if mirror:
             try:
@@ -7505,7 +7507,10 @@ def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools:
             except Exception as e:
                 log.warning(f"⚠️ audit mirror failed: {e}")
         ROUND_BYTES_START.update({k: CONTROL_PLANE[k] for k in ROUND_BYTES_START})
-        log.info(f"🧾 Signed round record {rnd} ({record_hash(rec)[:12]}…)")
+        if dropped:
+            log.warning(f"⚠️ round record {rnd} was already published, the new one was dropped")
+        else:
+            log.info(f"🧾 Signed round record {rnd} ({record_hash(rec)[:12]}…)")
     except Exception as e:
         log.warning(f"⚠️ signed round record failed: {e}")
 
@@ -14203,10 +14208,18 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
                     if isinstance(_db, dict) and isinstance(_db.get("tasks"), dict): _db["tasks"].clear()
                     _ss = globals().get("_STREAM_STEP")
                     if isinstance(_ss, dict): _ss.clear()
-                    round_state.update({"current_round": 1, "round_start_time": time.time(),
+                    # Never reuse a published round number: records are keyed by round and
+                    # publish_round keeps the first record it got for a number.
+                    _orch = globals().get("ORCH")
+                    _next_round = 1
+                    if _orch is not None:
+                        try:
+                            _last_pub = _orch.publication.last_round()
+                            if _last_pub is not None: _next_round = _last_pub + 1
+                        except Exception as e: log.warning(f"⚠️ last published round unknown: {e}")
+                    round_state.update({"current_round": _next_round, "round_start_time": time.time(),
                                         "participating_clients": {}, "last_aggregation_time": 0.0, "force_end_at": None})
                     cleared.append("pools_and_round")
-                    _orch = globals().get("ORCH")
                     if _orch is not None:
                         try: _orch.scheduling.reset_run()
                         except Exception as e: log.warning(f"⚠️ orchestrator reset_run failed: {e}")
