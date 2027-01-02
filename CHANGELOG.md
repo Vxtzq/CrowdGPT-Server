@@ -5,6 +5,16 @@ the next version here and in `SERVER_VERSION` in server.py, and the running serv
 in `/health` and in `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with
 New in place of Added.
 
+## 3.59 - 2027-01-02
+
+### Fixed
+- A weight snapshot for downloads is no longer built while an aggregation is changing the weights, so clients can't get a model that is half one step and half the next. When a failed norm check restores the weights from a bf16 snapshot, the log now says the restore is rounded to bf16 instead of calling it exact (#217).
+- The refusal counts in /fl/round_status and the public log now show the reason, and /fl/round_status no longer fails now and then while peers join or leave. A full run reset through the admin API now continues after the last published round, so the signed records of the new run are kept. Replay evaluators that return one loss now get their bf16 band, and the cleanup drops submission counters of old rounds (#218).
+- Docker Compose now passes every setting in `.env` to the server, so `CROWDGPT_HF_REPO_ID`, `CROWDGPT_DATASET_REPO_ID` and the other tuning variables are no longer ignored in silence (#220).
+
+### Security
+- Bans, per-network submission limits and the one-seat-per-actor pool rule now treat an IPv6 /64 as one network, the way an IPv4 /24 already was (#218).
+
 ## 3.58 - 2027-01-01
 
 ### Fixed
