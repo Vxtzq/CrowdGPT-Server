@@ -5,6 +5,11 @@ the next version here and in `SERVER_VERSION` in server.py, and the running serv
 in `/health` and in `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with
 New in place of Added.
 
+## 3.63 - 2027-01-02
+
+### Fixed
+- Round record roots and /api/audit proofs now use the same Merkle tree as the client's ng protocol, so they can be checked with crowdgpt.ng.protocol. Each published round says which tree its roots use in a new merkle field, and rounds published before this keep version 1 and can still be checked with the server module (#221).
+
 ## 3.62 - 2027-01-02
 
 ### Fixed
