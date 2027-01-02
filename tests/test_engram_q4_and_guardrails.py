@@ -273,6 +273,26 @@ class EngramGuardrailAndVersionGateTests(unittest.TestCase):
             self.assertIsNone(ns["_version_gate"](SimpleNamespace(headers={"X-Client-Version": "4.24"})))
             self.assertIsNone(ns["_version_gate"](SimpleNamespace(headers={"X-Client-Version": "4.25"})))
 
+    def test_web_trainer_has_its_own_version_floor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self._make_gate_ns(Path(tmp), min_ver="4.70")
+            web = {"X-Client-Backend": "WEBGPU", "X-Client-Version": "4.45"}
+            # The desktop floor does not lock out the browser.
+            self.assertIsNone(ns["_version_gate"](SimpleNamespace(headers=web)))
+            self.assertIsNone(ns["_version_gate"](SimpleNamespace(headers={**web, "X-Client-Backend": "webgpu"})))
+            # Desktop clients still get it.
+            r = ns["_version_gate"](SimpleNamespace(headers={"X-Client-Backend": "CUDA", "X-Client-Version": "4.45"}))
+            self.assertEqual(r.status_code, 426)
+            self.assertEqual(json.loads(r.content.decode())["minVersion"], "4.70")
+            # A web floor applies to the browser only.
+            ns["_min_web_client_version"] = "4.50"
+            r = ns["_version_gate"](SimpleNamespace(headers=web))
+            self.assertEqual(r.status_code, 426)
+            self.assertEqual(json.loads(r.content.decode())["minVersion"], "4.50")
+            self.assertIsNone(ns["_version_gate"](SimpleNamespace(headers={**web, "X-Client-Version": "4.50"})))
+            ns["_min_client_version"] = ""
+            self.assertIsNone(ns["_version_gate"](SimpleNamespace(headers={"X-Client-Version": "4.45"})))
+
     def test_server_source_wires_env_knobs_and_gates(self):
         self.assertIn('os.getenv("CROWDGPT_SPARSE_FRAC"', SOURCE)
         self.assertIn('os.getenv("CROWDGPT_DENSE_DELTA_POLICY"', SOURCE)
