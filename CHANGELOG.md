@@ -5,6 +5,11 @@ the next version here and in `SERVER_VERSION` in server.py, and the running serv
 in `/health` and in `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with
 New in place of Added.
 
+## 3.60 - 2027-01-02
+
+### Fixed
+- A finalize that is still waiting for a busy upload slot now tells the client how long to wait before it tries again. In periodic checkpoint-diff mode a current client is no longer told to update when it cannot get Hugging Face weights. The coordinator asks it to wait and try again instead (#219).
+
 ## 3.59 - 2027-01-02
 
 ### Fixed
