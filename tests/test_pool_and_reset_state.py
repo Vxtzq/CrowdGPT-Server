@@ -347,6 +347,46 @@ class PoolRemovalPersistenceTest(unittest.TestCase):
         self.assertEqual(client_pool_map, {})
         self.assertEqual(orch.scheduling.load_pools(round_no=1), [])
 
+    def test_admin_reset_run_clears_waiters_and_open_active_uploads(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            up_open = Path(tmp) / "up_open"; up_open.mkdir()
+            up_fin = Path(tmp) / "up_fin"; up_fin.mkdir()
+
+            ns = _load(("admin_reset_run",), {
+                "Request": object, "HTTPException": Exception,
+                "time": time, "shutil": shutil,
+                "_admin_ok": lambda s: True, "_admin_secret": lambda r, s="": s,
+                "_apply_lock": threading.Lock(), "pool_lock": threading.Lock(),
+                "shard_lock": threading.RLock(), "weights_lock": threading.RLock(),
+                "uploads_lock": threading.RLock(),
+                "round_state": {"is_aggregating": False, "current_round": 5},
+                "_reset_weights_to_init": lambda: None,
+                "pools": {"p1": {}}, "client_pool_map": {"user:u1": "p1"}, "ready_pools": [{}],
+                "_online_agg_queue": [{}], "_inflight_agg_deltas": {"x": 1},
+                "task_tickets": {"t1": {}}, "tickets_by_task": {"t1": {}},
+                "db": {"tasks": {"t1": {}}},
+                "_WAITERS": {"user:u1": {"since": 1.0, "hw": _sig(True)}},
+                "_STREAM_STEP": {"user:u1": 10},
+                "_active_uploads": {
+                    "a" * 32: {"dir": str(up_open), "status": "open"},
+                    "b" * 32: {"dir": str(up_fin), "status": "finalizing"},
+                },
+                "save_latest_checkpoint": lambda: None,
+                "update_and_save_status": lambda **k: None,
+                "global_step": 0, "users_db": {"users": {}},
+                "log": SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+            })
+
+            res = ns["admin_reset_run"](secret="ok", dataset=0, pools_and_round=1, push=0)
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(ns["_WAITERS"], {})
+            self.assertEqual(ns["_STREAM_STEP"], {})
+            self.assertEqual(list(ns["_active_uploads"].keys()), ["b" * 32])
+            self.assertFalse(up_open.exists())
+            self.assertTrue(up_fin.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

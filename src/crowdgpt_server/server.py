@@ -14428,6 +14428,8 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
                     cleared.append("dataset_position")
                 if pools_and_round:
                     pools.clear(); client_pool_map.clear(); ready_pools.clear()
+                    _w = globals().get("_WAITERS")
+                    if isinstance(_w, dict): _w.clear()
                     _oaq = globals().get("_online_agg_queue")
                     if isinstance(_oaq, list): _oaq.clear()
                     _iad = globals().get("_inflight_agg_deltas")
@@ -14458,6 +14460,21 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
                 except Exception: pass
         finally:
             if _pl is not None: _pl.release()
+        if pools_and_round:
+            _au = globals().get("_active_uploads")
+            if isinstance(_au, dict):
+                _ul = globals().get("uploads_lock")
+                _sh = globals().get("shutil")
+                if _ul is not None: _ul.acquire()
+                try:
+                    for _uid, _up in list(_au.items()):
+                        if _up.get("status") == "finalizing": continue
+                        if _sh is not None and _up.get("dir"):
+                            try: _sh.rmtree(_up["dir"], ignore_errors=True)
+                            except Exception: pass
+                        del _au[_uid]
+                finally:
+                    if _ul is not None: _ul.release()
         save_latest_checkpoint()
     finally:
         if _al is not None: _al.release()
@@ -14835,6 +14852,7 @@ def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "",
                     purged += 1
                 else: kept.append(p)
             round_state["pending_deltas"] = kept
+        dropped_online = []
         with pool_lock:
             for pid, pool in list(pools.items()):
                 if pool["status"] == "forming":
@@ -14852,6 +14870,73 @@ def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "",
                         except Exception: pass
                         del pool["deltas"][ck]
                         purged += 1
+            _dm = globals().get("_delta_metadata")
+            _iad = globals().get("_inflight_agg_deltas")
+            if callable(_dm):
+                for _qname, _is_online in (("ready_pools", False), ("_online_agg_queue", True)):
+                    _q = globals().get(_qname)
+                    if not isinstance(_q, list): continue
+                    kept_entries = []
+                    for entry in _q:
+                        deltas = list(entry.get("deltas") or ())
+                        if not deltas:
+                            kept_entries.append(entry); continue
+                        total_before = sum(float(w) for _p, w in deltas)
+                        kept_deltas = []
+                        removed_any = False
+                        for p, w in deltas:
+                            m = _dm(p)
+                            if m and _user_id_from_key(m.get("nodeKey", "")) == user_id:
+                                removed_any = True
+                                purged += 1
+                                still_pinned = False
+                                if _is_online and isinstance(_iad, dict):
+                                    cnt = _iad.get(str(p), 0) - 1
+                                    if cnt <= 0:
+                                        _iad.pop(str(p), None)
+                                    else:
+                                        _iad[str(p)] = cnt
+                                        still_pinned = True
+                                if not still_pinned:
+                                    try: os.remove(p)
+                                    except Exception: pass
+                                if isinstance(entry.get("_tokens"), dict):
+                                    entry["_tokens"].pop(p, None)
+                                    entry["_tokens"].pop(str(p), None)
+                            else:
+                                kept_deltas.append((p, w))
+                        if not removed_any:
+                            kept_entries.append(entry)
+                        elif kept_deltas:
+                            total_after = sum(float(w) for _p, w in kept_deltas)
+                            if total_after > 0 and total_before > 0:
+                                scale = total_before / total_after
+                                kept_deltas = [(p, float(w) * scale) for p, w in kept_deltas]
+                            entry["deltas"] = kept_deltas
+                            if isinstance(entry.get("_tokens"), dict):
+                                entry["tokens"] = sum(entry["_tokens"].values())
+                            kept_entries.append(entry)
+                        elif _is_online:
+                            dropped_online.append(entry)
+                    _q[:] = kept_entries
+        if dropped_online:
+            _paf = globals().get("_persist_agg_finished")
+            if callable(_paf): _paf(dropped_online)
+        _au = globals().get("_active_uploads")
+        if isinstance(_au, dict):
+            _ul = globals().get("uploads_lock")
+            _sh = globals().get("shutil")
+            if _ul is not None: _ul.acquire()
+            try:
+                for _uid, _up in list(_au.items()):
+                    if _up.get("status") == "finalizing": continue
+                    if _up.get("user_uuid") == user_id or _user_id_from_key(_up.get("client_key", "")) == user_id:
+                        if _sh is not None and _up.get("dir"):
+                            try: _sh.rmtree(_up["dir"], ignore_errors=True)
+                            except Exception: pass
+                        del _au[_uid]
+            finally:
+                if _ul is not None: _ul.release()
     PUB.event("admin_ban", user=PUB.who(user_id), hours=hours, reason=reason)
     log.warning(f"🔨 Admin banned {user['username']} ({user_id}) for {hours or 'permanent'}h — {reason} (ips={list(ips)}, purged={purged})")
     return {"status": "banned", "user_id": user_id, "username": user["username"],
