@@ -5,6 +5,11 @@ the next version here and in `SERVER_VERSION` in server.py, and the running serv
 in `/health` and in `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with
 New in place of Added.
 
+## 3.61 - 2027-01-02
+
+### Fixed
+- After a hard kill the server now goes back to the step of the weights it saved, instead of counting updates those weights do not hold, and drops the outer momentum of the lost updates. A pool whose deltas were being checked when the server restarted is now completed again after the restart, instead of losing its work. A restart in the middle of a round keeps the tokens and weight that round already applied, so the round no longer ends as if no pool had completed (#216).
+
 ## 3.60 - 2027-01-02
 
 ### Fixed
