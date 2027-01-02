@@ -16,7 +16,7 @@ Paths are relative to `src/crowdgpt_server/`.
 | `orchestrator/publication.py` | append-only round publications + JSONL mirror |
 | `orchestrator/service.py` | `Orchestrator` facade that wires the services |
 | `orchestrator/identity.py`, `nodes.py` | node key, node registry with key rotation |
-| `orchestrator/records.py`, `audit.py` | canonical signed round records, Merkle roots, audit view |
+| `orchestrator/records.py`, `audit.py` | canonical signed round records, Merkle roots (ng protocol tree; published rounds carry `merkle`, 1 for rounds from older servers), audit view |
 | `orchestrator/objects.py` | presigned object store (`LocalObjectStore`) |
 | `orchestrator/leaderboard.py`, `proposals.py` | verified ledger, proposals and votes |
 | `orchestrator/receipts.py`, `fingerprints.py`, `validation.py` | signed step receipts, activation fingerprints, sampled replay |

@@ -4,14 +4,17 @@ This mirrors the ``ng-1`` wire objects in ``crowdgpt_ng/protocol.py`` without
 importing the client package: the server must be deployable on its own.
 Hashes are SHA-256 over sorted-key compact JSON; losses are decimal strings.
 
-The Merkle tree here is not the one in ``crowdgpt_ng/protocol.py``. It hashes
-every leaf string once more before the first level and names the proof key
-``position``, so its roots and proofs can only be checked with this module.
+Merkle roots and proofs use the ng protocol tree (``MERKLE_V2``), so they can be
+checked with ``crowdgpt_ng/protocol.py``. Servers before it used another tree
+(``MERKLE_V1``: each leaf hashed once more, proof key ``position``). Published
+rounds carry a ``merkle`` version next to the record; a row without one was
+built with version 1, and this module can still check it.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Iterable, Optional, Sequence
 
 from .identity import NodeIdentity
@@ -28,48 +31,107 @@ def digest_of(value) -> str:
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
 
 
-def merkle_root(leaves: Iterable[str]) -> str:
+MERKLE_V1 = 1
+MERKLE_V2 = 2
+# Construction used for new roots and proofs. Version 2 is the one in
+# crowdgpt_ng/protocol.py. Version 1 is what servers before it wrote; it is kept
+# so that rounds already published can still be checked.
+MERKLE_VERSION = MERKLE_V2
+
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_EMPTY_ROOT = hashlib.sha256(b"").hexdigest()
+
+
+def _node(left: str, right: str) -> str:
+    return hashlib.sha256(bytes.fromhex(left) + bytes.fromhex(right)).hexdigest()
+
+
+def _hex_leaf(value) -> str:
+    if not isinstance(value, str) or not _HEX64.fullmatch(value):
+        raise ValueError("merkle leaf must be 64 lowercase hex characters")
+    return value
+
+
+def _first_level(leaves: Iterable[str], version: int) -> list[str]:
+    if version == MERKLE_V2:
+        return sorted(_hex_leaf(x) for x in leaves)
+    if version == MERKLE_V1:
+        nodes = sorted(str(x).lower() for x in leaves)
+        return [hashlib.sha256(x.encode("utf-8")).hexdigest() for x in nodes]
+    raise ValueError(f"unknown merkle version {version!r}")
+
+
+def merkle_root(leaves: Iterable[str], version: int = MERKLE_VERSION) -> str:
     """Sorted-leaf Merkle root with duplicate-last.
 
-    Each leaf is lower-cased and hashed with SHA-256 as a UTF-8 string before the
-    first level. ng protocol uses the hex leaves directly, so the roots differ.
+    Version 2 (the default) matches ng protocol: the leaves must be SHA-256 hex
+    digests and are sorted and used as the first level as they are. Version 1
+    lower-cases each leaf and hashes it once more as a UTF-8 string first; it
+    is only here to check rounds published before version 2.
     """
-    nodes = sorted(str(x).lower() for x in leaves)
-    if not nodes:
-        return hashlib.sha256(b"").hexdigest()
-    level = [hashlib.sha256(x.encode("utf-8")).hexdigest() for x in nodes]
+    level = _first_level(leaves, version)
+    if not level:
+        return _EMPTY_ROOT
     while len(level) > 1:
         if len(level) % 2: level.append(level[-1])
-        level = [hashlib.sha256(bytes.fromhex(level[i] + level[i + 1])).hexdigest()
-                 for i in range(0, len(level), 2)]
+        level = [_node(level[i], level[i + 1]) for i in range(0, len(level), 2)]
     return level[0]
 
 
-def merkle_proof(leaves: Iterable[str], index: int) -> list[dict]:
-    nodes = sorted(str(x).lower() for x in leaves)
-    if not nodes: raise ValueError("empty tree")
-    if not 0 <= index < len(nodes): raise ValueError("index out of range")
-    level = [hashlib.sha256(x.encode("utf-8")).hexdigest() for x in nodes]
+def merkle_proof(leaves: Iterable[str], index: int,
+                 version: int = MERKLE_VERSION) -> list[dict]:
+    """Inclusion proof for the leaf at ``index`` of the sorted leaves.
+
+    Version 2 steps are ``{"side", "hash"}`` as in ng protocol, where side says
+    where the sibling sits. Version 1 steps are ``{"position", "hash"}``, where
+    position says where the current node sits.
+    """
+    level = _first_level(leaves, version)
+    if not level: raise ValueError("empty tree")
+    if not 0 <= index < len(level): raise ValueError("index out of range")
     pos = index
     proof = []
     while len(level) > 1:
         if len(level) % 2: level.append(level[-1])
         sibling = pos ^ 1
-        proof.append({"position": "right" if pos % 2 == 0 else "left",
-                      "hash": level[sibling]})
-        level = [hashlib.sha256(bytes.fromhex(level[i] + level[i + 1])).hexdigest()
-                 for i in range(0, len(level), 2)]
+        if version == MERKLE_V2:
+            proof.append({"side": "left" if sibling < pos else "right",
+                          "hash": level[sibling]})
+        else:
+            proof.append({"position": "right" if pos % 2 == 0 else "left",
+                          "hash": level[sibling]})
+        level = [_node(level[i], level[i + 1]) for i in range(0, len(level), 2)]
         pos //= 2
     return proof
 
 
-def verify_merkle_proof(leaf: str, proof: Sequence[dict], root: str) -> bool:
-    cur = hashlib.sha256(str(leaf).lower().encode("utf-8")).hexdigest()
-    for step in proof:
-        h = step["hash"]
-        cur = (hashlib.sha256(bytes.fromhex(cur + h)).hexdigest()
-               if step["position"] == "right"
-               else hashlib.sha256(bytes.fromhex(h + cur)).hexdigest())
+def verify_merkle_proof(leaf: str, proof: Sequence[dict], root: str,
+                        version: Optional[int] = None) -> bool:
+    """Check an inclusion proof against a root.
+
+    Without ``version`` the proof's keys decide: ``side`` steps are version 2,
+    ``position`` steps are version 1. A proof with no steps is checked as
+    version 2 unless a version is given.
+    """
+    try:
+        if version is None:
+            version = MERKLE_V1 if proof and "position" in proof[0] else MERKLE_V2
+        if version == MERKLE_V2:
+            cur = _hex_leaf(leaf)
+            for step in proof:
+                h = _hex_leaf(step["hash"])
+                if step["side"] == "left": cur = _node(h, cur)
+                elif step["side"] == "right": cur = _node(cur, h)
+                else: return False
+        elif version == MERKLE_V1:
+            cur = hashlib.sha256(str(leaf).lower().encode("utf-8")).hexdigest()
+            for step in proof:
+                h = step["hash"]
+                cur = _node(cur, h) if step["position"] == "right" else _node(h, cur)
+        else:
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
     return cur == root
 
 
@@ -157,7 +219,7 @@ def verify_client_receipt(receipt: dict, pubkey: str, signature: str) -> bool:
 
 
 __all__ = [
-    "SCHEMA", "ZERO_ROOT", "build_node_record", "build_round_record",
+    "MERKLE_V1", "MERKLE_V2", "MERKLE_VERSION", "SCHEMA", "ZERO_ROOT", "build_node_record", "build_round_record",
     "build_step_receipt", "canonical_json", "digest_of", "merkle_root",
     "merkle_proof", "record_hash", "sign_record", "signing_payload",
     "verify_certificate", "verify_client_receipt", "verify_merkle_proof",
