@@ -2238,22 +2238,38 @@ def _restore_orchestrator_state() -> bool:
             log.info(f"🗄️ Not restoring round {rnd.round} (state={rnd.state}, "
                      f"savedStep={rnd.global_step}, globalStep={global_step})")
             return False
+        # A pool that was completing (cross-check running, not yet queued) comes back as training
+        # with its deltas, and the first cleanup pass completes it again.
         pools_view = ORCH.scheduling.load_pools(round_no=rnd.round,
-                                                statuses=("forming", "training"))
+                                                statuses=("forming", "training", "completing"))
         tickets = ORCH.admission.load_all(rnd.round)
         submissions = ORCH.submission.load_submissions(round_no=rnd.round)
         by_pool = {}
         for sub in submissions:
             if sub.pool_id and sub.delta_path and os.path.exists(sub.delta_path):
                 by_pool.setdefault(sub.pool_id, {})[sub.client_key] = sub.delta_path
+        queued_paths = set()
+        if any(pv.status == "completing" for pv in pools_view):
+            # Queued before the row was removed: _restore_agg_queue brings it back, not this.
+            for _state in ("queued", "applying"):
+                for _entry in ORCH.scheduling.load_aggregation_queue(_state):
+                    queued_paths.update(str(_d[0]) for _d in _entry.get("deltas") or ())
+        stale_completing = []
         with pool_lock:
             pools.clear(); client_pool_map.clear(); ready_pools.clear()
             for pv in pools_view:
+                completing = pv.status == "completing"
+                if completing:
+                    _done = by_pool.get(pv.pool_id, {})
+                    if not _done or queued_paths & set(_done.values()):
+                        stale_completing.append(pv.pool_id)
+                        continue
                 _restored_lr = pv.target_lr if pv.target_lr is not None else LEGACY_CLIENT_LR
                 _restored_warmup = int(pv.target_warmup_steps) if pv.target_warmup_steps is not None else 0
                 p = {
                     "pool_id": pv.pool_id, "clients": list(pv.clients),
-                    "hardware_sig": tuple(pv.hardware_sig), "status": pv.status,
+                    "hardware_sig": tuple(pv.hardware_sig),
+                    "status": "training" if completing else pv.status,
                     "created_at": pv.created_at, "last_activity": pv.last_activity,
                     "chunk_idx": pv.chunk_idx, "task_id": pv.task_id,
                     "target_seed": pv.target_seed, "target_autocast": pv.target_autocast,
@@ -2269,6 +2285,7 @@ def _restore_orchestrator_state() -> bool:
                     "adaptive_solo": bool(getattr(pv, "adaptive_solo", False)),
                 }
                 if pv.activated_at: p["activated_at"] = pv.activated_at
+                if completing: p["resume_completion"] = True
                 recovery = pv.recovery or {}
                 if recovery.get("version") == 1:
                     p["recovery_known"] = True
@@ -2282,7 +2299,7 @@ def _restore_orchestrator_state() -> bool:
                     # Nobody could poll while the server was down. Count the silence from now, or
                     # the first cleanup pass evicts every member.
                     active_clients[c] = time.time()
-                    if c not in p["deltas"]: client_pool_map[c] = pv.pool_id
+                    if c not in p["deltas"] and not completing: client_pool_map[c] = pv.pool_id
                 if pv.task_id:
                     db["tasks"][pv.task_id] = {
                         "poolId": pv.pool_id, "shardId": pv.pool_id,
@@ -2315,7 +2332,9 @@ def _restore_orchestrator_state() -> bool:
             round_state["force_end_at"] = rnd.force_end_at
             round_state["participating_clients"] = dict(rnd.participating)
             round_state["is_aggregating"] = False
-        log.info(f"🗄️ Restored round {rnd.round}: {len(pools_view)} pool(s), "
+        for _pid in stale_completing:
+            _persist_pool_removed(_pid)
+        log.info(f"🗄️ Restored round {rnd.round}: {len(pools_view) - len(stale_completing)} pool(s), "
                  f"{len(task_tickets)} live ticket(s), {len(submissions)} submission record(s)")
         return True
     except Exception as e:
@@ -7724,8 +7743,15 @@ def _pool_cleanup_tick():
                     _persist_pool_removed(pid)
 
             elif pool["status"] == "training":
-                # Both submissions can be durable before the completion worker starts.
-                if (pool.get("restored") and len(pool["deltas"]) >= MATCHMAKING["POOL_SIZE"]
+                # Was completing when the server stopped: its members are done, finish it now.
+                if pool.pop("resume_completion", False) and pool["deltas"]:
+                    pool["status"] = "completing"
+                    to_spawn.append(pool)
+                    continue
+                # Both submissions can be durable before the completion worker starts. A solo
+                # or power pool has only one member, so one delta is all of them.
+                if (pool.get("restored") and pool["deltas"]
+                        and len(pool["deltas"]) >= min(MATCHMAKING["POOL_SIZE"], len(pool["clients"]))
                         and _maybe_complete_pool(pool)):
                     to_spawn.append(pool)
                     continue
