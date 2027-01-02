@@ -3,6 +3,10 @@
 This mirrors the ``ng-1`` wire objects in ``crowdgpt_ng/protocol.py`` without
 importing the client package: the server must be deployable on its own.
 Hashes are SHA-256 over sorted-key compact JSON; losses are decimal strings.
+
+The Merkle tree here is not the one in ``crowdgpt_ng/protocol.py``. It hashes
+every leaf string once more before the first level and names the proof key
+``position``, so its roots and proofs can only be checked with this module.
 """
 from __future__ import annotations
 
@@ -25,7 +29,11 @@ def digest_of(value) -> str:
 
 
 def merkle_root(leaves: Iterable[str]) -> str:
-    """Sorted-leaf Merkle root with duplicate-last, matching ng protocol."""
+    """Sorted-leaf Merkle root with duplicate-last.
+
+    Each leaf is lower-cased and hashed with SHA-256 as a UTF-8 string before the
+    first level. ng protocol uses the hex leaves directly, so the roots differ.
+    """
     nodes = sorted(str(x).lower() for x in leaves)
     if not nodes:
         return hashlib.sha256(b"").hexdigest()
