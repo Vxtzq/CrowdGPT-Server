@@ -175,6 +175,38 @@ class CleanupTickLocksAndLiveDeltaTests(unittest.TestCase):
             self.assertTrue(live_old.exists(), "delta referenced by live pool must survive >5h")
             self.assertFalse(orphan_old.exists(), "unreferenced >30m delta should be deleted")
 
+    def test_cleanup_tick_prunes_submit_counters_of_old_rounds(self):
+        # Keys are (round, client_key) and (round, subnet): the round is the first field.
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp) / "pending_deltas"
+            ddir.mkdir()
+            log = logging.getLogger("test_cleanup_tick_counts")
+            log.addHandler(logging.NullHandler())
+            per_client = {(5, "user:a"): 3, (8, "user:a"): 1, (10, "user:a"): 2}
+            per_subnet = {(5, "1.2.3.0/24"): 3, (10, "1.2.3.0/24"): 2}
+            ns = {
+                "os": os, "gc": SimpleNamespace(collect=lambda: 0), "time": time,
+                "threading": threading, "Path": Path, "log": log, "DELTA_TEMP_DIR": ddir,
+                "pool_lock": threading.RLock(), "shard_lock": threading.RLock(),
+                "pools": {}, "ready_pools": [], "_inflight_agg_deltas": {},
+                "round_state": {"current_round": 10},
+                "submit_counts_client": per_client, "submit_counts_subnet": per_subnet,
+                "_auth_rate_lock": threading.Lock(),
+                "_register_attempts": {}, "_login_attempts": {},
+                "_reset_requests": {}, "_reset_attempts": {}, "_proposal_create_attempts": {}, "_proposal_vote_attempts": {},
+                "active_clients": {}, "_WAITERS": {},
+                "client_hardware": {}, "client_last_submit": {},
+                "blacklisted_subnets": {}, "banned_client_keys": {}, "banned_users": {},
+                "db": {"tasks": {}, "shardMeta": {}, "pendingSubmissions": {}},
+                "FL_CONFIG": {"IP_TIMEOUT_S": 900, "SHARD_TIMEOUT_S": 1800},
+                "_cleanup_expired_uploads": lambda: None, "_sweep_orphans": lambda: None,
+                "_pool_cleanup_tick": lambda: None, "_trim_heap": lambda: 0.0,
+            }
+            _load_funcs(("_cleanup_tick",), ns)
+            ns["_cleanup_tick"]()
+            self.assertEqual(sorted(per_client), [(8, "user:a"), (10, "user:a")])
+            self.assertEqual(sorted(per_subnet), [(10, "1.2.3.0/24")])
+
 
 class RoundWatchdogParticipatingPersistTests(unittest.TestCase):
     def test_closed_round_persists_participating_clients_before_clear(self):

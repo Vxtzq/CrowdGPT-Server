@@ -9231,7 +9231,7 @@ def _cleanup_tick():
         for _sc in (globals().get("submit_counts_client"), globals().get("submit_counts_subnet")):
             if isinstance(_sc, dict):
                 for k in list(_sc.keys()):
-                    if isinstance(k, tuple) and len(k) >= 2 and isinstance(k[1], int) and k[1] < _cur_round - 2:
+                    if isinstance(k, tuple) and len(k) >= 2 and isinstance(k[0], int) and k[0] < _cur_round - 2:
                         _sc.pop(k, None)
     stale_shards = [sid for sid, meta in list(db["shardMeta"].items()) if now_ms - meta.get("createdAt", 0) > FL_CONFIG["SHARD_TIMEOUT_S"] * 1000]
     for sid in stale_shards:
