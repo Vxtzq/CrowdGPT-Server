@@ -13,7 +13,7 @@ try:  # the CI job is standard-library only
     import torch  # noqa: F401
     from crowdgpt_server import server
     from starlette.requests import Request
-    from starlette.responses import JSONResponse
+    from starlette.responses import JSONResponse, StreamingResponse
 except ImportError as _missing:  # pragma: no cover
     raise unittest.SkipTest(f"needs torch and server: {_missing}")
 
@@ -72,6 +72,16 @@ class RoundStatusPrivacy(unittest.TestCase):
 
     def test_other_refusal_reasons_keep_their_text(self):
         self._refuse("Not a member of this pool", path="/fl/submit/init")
+        refusals = json.loads(self._status_text())["refusals"]
+        self.assertIn("/fl/submit/init|403|Not a member of this pool", refusals)
+
+    def test_streamed_refusal_keeps_its_reason(self):
+        # call_next behind @app.middleware("http") returns a streamed response with no .body.
+        async def call_next(_request):
+            async def _body():
+                yield json.dumps({"detail": "Not a member of this pool"}).encode()
+            return StreamingResponse(_body(), status_code=403, media_type="application/json")
+        asyncio.run(server._count_refusals(_request("/fl/submit/init"), call_next))
         refusals = json.loads(self._status_text())["refusals"]
         self.assertIn("/fl/submit/init|403|Not a member of this pool", refusals)
 

@@ -289,6 +289,42 @@ class AdminResetRunDurableCleanupTests(unittest.TestCase):
             finally:
                 orch.close()
 
+    def test_admin_reset_run_continues_after_the_last_published_round(self):
+        # Records are keyed by round and the first one wins, so a reset must not reuse numbers.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            orch = Orchestrator.open(base / "state.sqlite3", identity_path=base / "node.pem")
+            try:
+                orch.publication.publish_round(41, {"round": 41})
+                first = orch.publication.publish_round(42, {"round": 42, "run": "old"})
+                self.assertTrue(first["created"])
+                again = orch.publication.publish_round(42, {"round": 42, "run": "new"})
+                self.assertFalse(again["created"])
+                self.assertEqual(orch.publication.last_round(), 42)
+                ns = {
+                    "time": time, "Request": object, "HTTPException": _HTTPException,
+                    "log": logging.getLogger("test_reset_run_rounds"),
+                    "_admin_secret": lambda req, sec="": sec, "_admin_ok": lambda sec: sec == "ok",
+                    "_apply_lock": threading.Lock(), "pool_lock": threading.RLock(),
+                    "shard_lock": threading.RLock(), "weights_lock": threading.RLock(),
+                    "ORCH": orch,
+                    "round_state": {"is_aggregating": False, "current_round": 43},
+                    "global_step": 99, "data_position": {}, "dataset_stats": {},
+                    "pools": {}, "client_pool_map": {}, "ready_pools": [], "task_tickets": {},
+                    "users_db": {"users": {}},
+                    "_reset_weights_to_init": lambda: ns.__setitem__("global_step", 0),
+                    "save_dataset_state": lambda: None,
+                    "_persist_round_state": lambda state="open": None,
+                    "save_latest_checkpoint": lambda: None,
+                    "sync_huggingface_state": lambda: None,
+                    "update_and_save_status": lambda push_hf=False: None,
+                }
+                _load(("admin_reset_run",), ns)
+                ns["admin_reset_run"](secret="ok", dataset=0, pools_and_round=1, push=0)
+                self.assertEqual(ns["round_state"]["current_round"], 43)
+            finally:
+                orch.close()
+
 
 class AdminRestoreFromHfResetTests(unittest.TestCase):
     def test_restore_from_hf_resets_outer_ema_ratchet_snapshot_and_frees_old_weights_before_reload(self):

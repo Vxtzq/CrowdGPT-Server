@@ -1821,14 +1821,26 @@ def _pool_contains_same_actor(pool: dict, client_key: str) -> bool:
     can submit N colluding or identical deltas and pass verification.
     Applies to both logged-in clients (same UUID across devices) and
     anonymous clients (same IP across 'identities')."""
+    def _actor_net(ip: str) -> str:
+        # IPv6 peers get a whole /64, so any two addresses in it are one actor.
+        # IPv4 stays on the exact address, so two hosts in one ISP /24 can still pair.
+        if ":" not in ip:
+            return ip
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return ip
+        if addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        return get_subnet(ip)
     my_uid = _user_id_from_key(client_key)
-    my_ip  = _client_ip_for(client_key)
+    my_ip  = _actor_net(_client_ip_for(client_key))
     for c in pool.get("clients", []):
         if c == client_key:
             continue
         if my_uid and _user_id_from_key(c) == my_uid:
             return True
-        if my_ip and _client_ip_for(c) == my_ip:
+        if my_ip and _actor_net(_client_ip_for(c)) == my_ip:
             return True
     return False
 
@@ -3988,10 +4000,17 @@ def _model_version_gate(request: Request):
 
 # ============ SUBNET HELPERS ============
 def get_subnet(ip: str) -> str:
+    """The network an address belongs to: /24 for IPv4, /64 for IPv6.
+    One IPv6 host has a whole /64, so banning or counting per /128 does nothing."""
     if not ip or ip == "unknown": return "unknown"
-    parts = ip.split(".")
-    if len(parts) == 4: return ".".join(parts[:3]) + ".0/24"
-    return ip
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    prefix = 24 if addr.version == 4 else 64
+    return str(ipaddress.ip_network(f"{addr}/{prefix}", strict=False))
 def is_blacklisted(ip: str) -> bool:
     subnet = get_subnet(ip)
     _lock = globals().get("_subnet_ban_lock")
@@ -7485,8 +7504,10 @@ def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools:
             bytes_up=max(0, CONTROL_PLANE["bytesIn"] - ROUND_BYTES_START["bytesIn"]),
             code_versions=(globals().get("SERVER_VERSION", "unknown"),))
         rec = sign_record(rec, ORCH.identity, NODE_ID or "node-unknown")
-        ORCH.publication.publish_round(rnd, rec)
-        _write_nutrition(rec, rnd, rec.get("eval"))
+        published = ORCH.publication.publish_round(rnd, rec)
+        dropped = isinstance(published, dict) and published.get("created") is False
+        if not dropped:
+            _write_nutrition(rec, rnd, rec.get("eval"))
         mirror = os.getenv("CROWDGPT_AUDIT_MIRROR", "").strip()
         if mirror:
             try:
@@ -7495,7 +7516,10 @@ def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools:
             except Exception as e:
                 log.warning(f"⚠️ audit mirror failed: {e}")
         ROUND_BYTES_START.update({k: CONTROL_PLANE[k] for k in ROUND_BYTES_START})
-        log.info(f"🧾 Signed round record {rnd} ({record_hash(rec)[:12]}…)")
+        if dropped:
+            log.warning(f"⚠️ round record {rnd} was already published, the new one was dropped")
+        else:
+            log.info(f"🧾 Signed round record {rnd} ({record_hash(rec)[:12]}…)")
     except Exception as e:
         log.warning(f"⚠️ signed round record failed: {e}")
 
@@ -9221,7 +9245,7 @@ def _cleanup_tick():
         for _sc in (globals().get("submit_counts_client"), globals().get("submit_counts_subnet")):
             if isinstance(_sc, dict):
                 for k in list(_sc.keys()):
-                    if isinstance(k, tuple) and len(k) >= 2 and isinstance(k[1], int) and k[1] < _cur_round - 2:
+                    if isinstance(k, tuple) and len(k) >= 2 and isinstance(k[0], int) and k[0] < _cur_round - 2:
                         _sc.pop(k, None)
     stale_shards = [sid for sid, meta in list(db["shardMeta"].items()) if now_ms - meta.get("createdAt", 0) > FL_CONFIG["SHARD_TIMEOUT_S"] * 1000]
     for sid in stale_shards:
@@ -11282,13 +11306,15 @@ def _objective_cross_check_cohort(paths: List[str], model_size: int):
         _LAST_OBJECTIVE_CHECK = {}
         return [], [], [], []
     evaluate = _REPLAY["evaluate"]; base_loss = _REPLAY["base_loss"]
-    margin = _REPLAY["margin"] if _REPLAY["margin"] is not None else DEFAULT_FLOOR
+    # None lets select_by_objective pick max(DEFAULT_FLOOR, bf16_band) for a scalar replay.
+    margin = _REPLAY["margin"]
     kept, weights, rejected, unreadable, verdicts = select_by_objective(
         paths, open_delta=open_delta, model_size=model_size,
         evaluate=evaluate, base_loss=base_loss, margin=margin,
         base_windows=_REPLAY.get("base_windows"),
         bf16_band=_REPLAY.get("bf16_band", 0.0))
     summary = summarise(verdicts)
+    margin_used = ", ".join(str(m) for m in summary.get("margins") or []) or "none"
     summary["gate"] = _announce_gate()
     _LAST_OBJECTIVE_CHECK = summary
     if summary["gate"]["level"] == "unmeasured" and summary["accepted"]:
@@ -11298,7 +11324,7 @@ def _objective_cross_check_cohort(paths: List[str], model_size: int):
         log.error(f"Cannot open delta {p}")
     if rejected:
         log.warning(f"⚠️ Cross-check: {len(rejected)} delta(s) rejected on a measured "
-                    f"held-out regression (max {summary['max_regression']}, margin {margin})")
+                    f"held-out regression (max {summary['max_regression']}, margin {margin_used})")
     if kept:
         if evaluate is None:
             # "PASSED" used to be printed here even though nothing was measured, which made a
@@ -11308,7 +11334,7 @@ def _objective_cross_check_cohort(paths: List[str], model_size: int):
                         f"(CROWDGPT_GATE_FALLBACK={CROWDGPT_GATE_FALLBACK})")
         else:
             log.info(f"✅ Cross-check: {summary['accepted']}/{summary['submissions']} accepted by replay"
-                     f", margin {margin}")
+                     f", margin {margin_used}")
     return kept, weights, rejected, unreadable
 
 
@@ -11987,10 +12013,39 @@ _REFUSED: Dict[str, int] = {}
 _REFUSED_LOCK = threading.Lock()
 
 
-def _refusal_detail(response) -> str:
+_REFUSAL_BODY_MAX = 64 * 1024
+
+
+async def _refusal_body(response) -> bytes:
+    """The bytes of an error response. Behind @app.middleware("http") call_next hands back a
+    streaming response with no .body, so read its iterator and put the same bytes back."""
+    body = getattr(response, "body", None)
+    if isinstance(body, (bytes, bytearray)):
+        return bytes(body)
+    it = getattr(response, "body_iterator", None)
+    if it is None:
+        return b""
+    try:
+        if int(response.headers.get("content-length") or 0) > _REFUSAL_BODY_MAX:
+            return b""
+    except ValueError:
+        return b""
+    # Chunks can also be ASGI messages (dicts, e.g. pathsend). Send every chunk back as it
+    # came and read the reason only from the byte chunks.
+    chunks = [chunk async for chunk in it]
+
+    async def _replay():
+        for chunk in chunks:
+            yield chunk
+    response.body_iterator = _replay()
+    return b"".join(c.encode() if isinstance(c, str) else bytes(c)
+                    for c in chunks if isinstance(c, (bytes, bytearray, memoryview, str)))
+
+
+def _refusal_detail(body: bytes) -> str:
     """The machine-readable reason out of an error response body, if there is one."""
     try:
-        body = getattr(response, "body", b"") or b""
+        body = body or b""
         if body[:1] != b"{": return ""
         detail = json.loads(body).get("detail")
         if isinstance(detail, dict):
@@ -12014,8 +12069,12 @@ async def _count_refusals(request: Request, call_next):
     response = await call_next(request)
     if response.status_code < 400 or not request.url.path.startswith("/fl/"):
         return response
+    try:
+        body = await _refusal_body(response)
+    except Exception:
+        body = b""
     def _record_refusal():
-        detail = _public_refusal_detail(_refusal_detail(response))
+        detail = _public_refusal_detail(_refusal_detail(body))
         key = f"{request.url.path}|{response.status_code}|{detail}"
         with _REFUSED_LOCK:
             n = _REFUSED.get(key, 0) + 1
@@ -12238,10 +12297,13 @@ def get_round_status(request: Request):
     dense_senders = sorted(_dense_liars_snapshot(_DENSE_LIAR_TTL_S).items(),
                            key=lambda kv: kv[1])[:20]
     dense_senders = [(PUB.who(k), int(age)) for k, age in dense_senders]   # anonymous / salted name, never the key
+    # Other threads add and drop participants while we count. list() copies in one step, so the
+    # count cannot fail with "dictionary changed size", and it does not wait on shard_lock.
+    participants = list(round_state["participating_clients"].values())
     return {"current_round": round_state["current_round"], "round_elapsed_hours": round_elapsed_hours,
         "max_round_hours": client_max_round, "round_duration_hours": round_state["round_duration_hours"],
-        "clients_in_round": len(round_state["participating_clients"]),
-        "submitted_clients": sum(1 for c in round_state["participating_clients"].values() if c["submitted"]),
+        "clients_in_round": len(participants),
+        "submitted_clients": sum(1 for c in participants if c["submitted"]),
         "in_cooldown": in_cooldown, "global_step": global_step, "modelVersion": MODEL_VERSION,
         "next_round_ready": not in_cooldown and round_state["last_aggregation_time"] > 0,
         "is_aggregating": round_state.get("is_aggregating", False),
@@ -14163,10 +14225,18 @@ def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1,
                     if isinstance(_db, dict) and isinstance(_db.get("tasks"), dict): _db["tasks"].clear()
                     _ss = globals().get("_STREAM_STEP")
                     if isinstance(_ss, dict): _ss.clear()
-                    round_state.update({"current_round": 1, "round_start_time": time.time(),
+                    # Never reuse a published round number: records are keyed by round and
+                    # publish_round keeps the first record it got for a number.
+                    _orch = globals().get("ORCH")
+                    _next_round = 1
+                    if _orch is not None:
+                        try:
+                            _last_pub = _orch.publication.last_round()
+                            if _last_pub is not None: _next_round = _last_pub + 1
+                        except Exception as e: log.warning(f"⚠️ last published round unknown: {e}")
+                    round_state.update({"current_round": _next_round, "round_start_time": time.time(),
                                         "participating_clients": {}, "last_aggregation_time": 0.0, "force_end_at": None})
                     cleared.append("pools_and_round")
-                    _orch = globals().get("ORCH")
                     if _orch is not None:
                         try: _orch.scheduling.reset_run()
                         except Exception as e: log.warning(f"⚠️ orchestrator reset_run failed: {e}")
