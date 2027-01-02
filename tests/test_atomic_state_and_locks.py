@@ -163,6 +163,7 @@ class AtomicStateAndLocksTests(unittest.TestCase):
                     with (mock.patch.object(server, "CHECKPOINT_DIR", ckpt),
                           mock.patch.object(server, "LATEST_CHECKPOINT_FILE", ckpt / "model_latest.bin"),
                           mock.patch.object(server, "ENGRAM_CHECKPOINT_FILE", ckpt / "engram_latest.bin"),
+                          mock.patch.object(server, "WEIGHTS_STEP_FILE", ckpt / "weights_step.json"),
                           mock.patch.object(server, "MODEL_SIZE", 4),
                           mock.patch.object(server, "ENG_PARAMS", 2),
                           mock.patch.object(server, "global_weights", server.torch.zeros(4)),
@@ -178,8 +179,11 @@ class AtomicStateAndLocksTests(unittest.TestCase):
                     self.assertEqual(data["globalStep"], step)
                     self.assertEqual(list(ckpt.glob("*.tmp")), [])
                     if use_wja:
-                        self.assertEqual(len(calls), 1)
-                        self.assertEqual(calls[0].resolve(), meta.resolve())
+                        # The step metadata is written once, atomically. The only other atomic
+                        # write is the weights step record, also inside the checkpoint dir.
+                        self.assertEqual([c.resolve() for c in calls].count(meta.resolve()), 1)
+                        self.assertEqual({c.resolve() for c in calls},
+                                         {meta.resolve(), (ckpt / "weights_step.json").resolve()})
 
 
 if __name__ == "__main__":
