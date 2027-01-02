@@ -3279,6 +3279,51 @@ def _is_client_banned(client_key: str) -> bool:
         banned_client_keys.pop(client_key, None); return False
     return True
 
+# Admin and automatic bans live in memory; bans.json keeps them across restarts. A missing file
+# (older servers never wrote one) means no bans. Entries that expired while the server was down are
+# dropped on load. Lazy expiry on lookup doesn't rewrite the file, the load and the cleanup prune do.
+BANS_FILE = DATA_DIR / "bans.json"
+_bans_save_lock = threading.Lock()
+
+def _num(v) -> Optional[float]:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+def save_bans() -> None:
+    with _bans_save_lock:
+        _sbl = globals().get("_subnet_ban_lock")
+        if _sbl is not None: _sbl.acquire()
+        try: subnets = dict(blacklisted_subnets)
+        finally:
+            if _sbl is not None: _sbl.release()
+        obj = {"users": dict(banned_users), "client_keys": dict(banned_client_keys), "subnets": subnets}
+        try: _write_json_atomic(BANS_FILE, obj)
+        except Exception as e: log.error(f"❌ save_bans: {e}")
+
+def load_bans() -> None:
+    if not BANS_FILE.exists(): return
+    try:
+        with open(BANS_FILE, "r", encoding="utf-8") as f: data = json.load(f)
+    except Exception as e:
+        log.error(f"❌ load_bans: {e}"); return
+    if not isinstance(data, dict): return
+    now = time.time()
+    def live(until, permanent_ok=True):
+        u = _num(until)
+        return u is not None and ((permanent_ok and u == 0) or u > now)
+    users = {k: v for k, v in (data.get("users") or {}).items()
+             if isinstance(k, str) and isinstance(v, dict) and live(v.get("until", 0))}
+    keys = {k: float(v) for k, v in (data.get("client_keys") or {}).items()
+            if isinstance(k, str) and live(v)}
+    subnets = {k: float(v) for k, v in (data.get("subnets") or {}).items()
+               if isinstance(k, str) and live(v, permanent_ok=False)}
+    banned_users.update(users); banned_client_keys.update(keys)
+    _sbl = globals().get("_subnet_ban_lock")
+    if _sbl is not None: _sbl.acquire()
+    try: blacklisted_subnets.update(subnets)
+    finally:
+        if _sbl is not None: _sbl.release()
+    log.info(f"🔨 Loaded bans: {len(users)} users, {len(keys)} client keys, {len(subnets)} subnets")
+
 def _session_token(request: Request) -> str:
     auth_header = request.headers.get("authorization") or ""
     return auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
@@ -4077,6 +4122,8 @@ def ban_subnet(ip: str, reason: str, hours: int = 24):
         blacklisted_subnets[subnet] = time.time() + hours * 3600
     finally:
         if _lock is not None: _lock.release()
+    _save = globals().get("save_bans")
+    if _save is not None: _save()
     log.warning(f"🔨 BANNED {subnet} for {hours}h — {reason}")
 
 def _flag_byzantine(client_key: str, client_ip: str, reason: str):
@@ -9279,15 +9326,18 @@ def _cleanup_tick():
         if now - client_last_submit[k] > 24 * 3600: del client_last_submit[k]
     _sbl = globals().get("_subnet_ban_lock")
     if _sbl is not None: _sbl.acquire()
+    bans_pruned = 0
     try:
         for sn in list(blacklisted_subnets.keys()):
-            if now > blacklisted_subnets[sn]: del blacklisted_subnets[sn]
+            if now > blacklisted_subnets[sn]: del blacklisted_subnets[sn]; bans_pruned += 1
     finally:
         if _sbl is not None: _sbl.release()
     for k in list(banned_client_keys.keys()):
-        if banned_client_keys[k] and banned_client_keys[k] < now: del banned_client_keys[k]
+        if banned_client_keys[k] and banned_client_keys[k] < now: del banned_client_keys[k]; bans_pruned += 1
     for k, ban in list(banned_users.items()):
-        if ban.get("until") and ban["until"] < now: banned_users.pop(k, None)
+        if ban.get("until") and ban["until"] < now: banned_users.pop(k, None); bans_pruned += 1
+    _save_bans = globals().get("save_bans")
+    if bans_pruned and _save_bans is not None: _save_bans()
     task_timeout_ms = 72 * 60 * 60 * 1000
     expired_tasks = [tid for tid, meta in list(db["tasks"].items()) if now_ms - meta.get("createdAt", now_ms) > task_timeout_ms]
     expired_set = set(expired_tasks)
@@ -14737,6 +14787,8 @@ def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "",
         if ban_ip:
             for ip in ips: ban_subnet(ip, f"user {user['username']} banned", hours or 24)
         save_users_db()
+    _save_bans = globals().get("save_bans")
+    if _save_bans is not None: _save_bans()
     if purge_pending:
         with shard_lock:
             kept = []
@@ -14778,6 +14830,8 @@ def admin_unban_user(request: Request = None, secret: str = "", user_id: str = "
     with users_lock:
         had = banned_users.pop(user_id, None)
         banned_client_keys.pop(f"user:{user_id}", None)
+    _save_bans = globals().get("save_bans")
+    if _save_bans is not None: _save_bans()
     if had: PUB.event("admin_unban", user=PUB.who(user_id))
     return {"status": "unbanned" if had else "not_banned", "user_id": user_id}
 
@@ -14791,14 +14845,18 @@ def admin_ban_ip(request: Request = None, secret: str = "", ip: str = "", reason
 @app.post("/api/admin/clear_subnet_bans")
 def admin_clear_subnet_bans(request: Request = None, secret: str = "", subnet: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    _save_bans = globals().get("save_bans")
     with _subnet_ban_lock:
         if subnet:
             n = 1 if blacklisted_subnets.pop(subnet, None) else 0
             byzantine_flag_counts.pop(subnet, None)
-            return {"status": "cleared_one" if n else "not_found", "subnet": subnet}
-        count = len(blacklisted_subnets)
-        blacklisted_subnets.clear()
-        byzantine_flag_counts.clear()
+        else:
+            count = len(blacklisted_subnets)
+            blacklisted_subnets.clear()
+            byzantine_flag_counts.clear()
+    if _save_bans is not None: _save_bans()
+    if subnet:
+        return {"status": "cleared_one" if n else "not_found", "subnet": subnet}
     log.warning(f"🔧 Admin cleared {count} subnet ban(s) + all flag counters")
     try: update_and_save_status(push_hf=False)
     except Exception: pass
@@ -15270,7 +15328,7 @@ async def startup():
     # Set here because the limiter only exists inside the running event loop.
     anyio.to_thread.current_default_thread_limiter().total_tokens = int(os.environ.get("CROWDGPT_REQUEST_THREADS", "24"))
     log.info(f"🔧 Request thread pool: {anyio.to_thread.current_default_thread_limiter().total_tokens}")
-    load_dataset_state(); load_users_db(); load_global_state(); _load_loss_state()
+    load_dataset_state(); load_users_db(); load_bans(); load_global_state(); _load_loss_state()
     initialize_model()
     weights_ok = load_model_weights()
     engram_ok = load_engram_weights()
