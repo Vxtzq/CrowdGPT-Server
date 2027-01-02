@@ -4,7 +4,7 @@ This feature changes the coordinator-to-Hugging Face publication and the subsequ
 
 ## Rollout
 
-Starting with server 3.32, a v1.7 coordinator with HF publishing enabled selects `paired` automatically so updated Python clients (4.56+) can download smaller verified patches while unmodified WebGPU browser, Rust and older clients keep reading full weights. Check `hfPatchMode` and `minClientVersion` in `/fl/round_status`. Other models and servers without HF publishing stay in `off` mode.
+Starting with server 3.32, a v1.7 coordinator with HF publishing enabled selects `paired` automatically so updated Python clients (4.56+) can download smaller verified patches while unmodified WebGPU browser, Rust and older clients keep reading full weights. Check `hfPatchMode`, `minClientVersion` and `minWebClientVersion` in `/fl/round_status`. The browser trainer is held only to `minWebClientVersion` (`CROWDGPT_MIN_WEB_CLIENT_VERSION`, off by default), but periodic mode still refuses it at `/fl/task`. Other models and servers without HF publishing stay in `off` mode.
 
 | Mode | HF publication | Compatibility |
 | --- | --- | --- |
