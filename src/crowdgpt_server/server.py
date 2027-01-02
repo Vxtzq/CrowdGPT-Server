@@ -11995,10 +11995,38 @@ _REFUSED: Dict[str, int] = {}
 _REFUSED_LOCK = threading.Lock()
 
 
-def _refusal_detail(response) -> str:
+_REFUSAL_BODY_MAX = 64 * 1024
+
+
+async def _refusal_body(response) -> bytes:
+    """The bytes of an error response. Behind @app.middleware("http") call_next hands back a
+    streaming response with no .body, so read its iterator and put the same bytes back."""
+    body = getattr(response, "body", None)
+    if isinstance(body, (bytes, bytearray)):
+        return bytes(body)
+    it = getattr(response, "body_iterator", None)
+    if it is None:
+        return b""
+    try:
+        if int(response.headers.get("content-length") or 0) > _REFUSAL_BODY_MAX:
+            return b""
+    except ValueError:
+        return b""
+    chunks = []
+    async for chunk in it:
+        chunks.append(chunk if isinstance(chunk, (bytes, bytearray)) else str(chunk).encode())
+    body = b"".join(chunks)
+
+    async def _replay():
+        yield body
+    response.body_iterator = _replay()
+    return body
+
+
+def _refusal_detail(body: bytes) -> str:
     """The machine-readable reason out of an error response body, if there is one."""
     try:
-        body = getattr(response, "body", b"") or b""
+        body = body or b""
         if body[:1] != b"{": return ""
         detail = json.loads(body).get("detail")
         if isinstance(detail, dict):
@@ -12022,8 +12050,12 @@ async def _count_refusals(request: Request, call_next):
     response = await call_next(request)
     if response.status_code < 400 or not request.url.path.startswith("/fl/"):
         return response
+    try:
+        body = await _refusal_body(response)
+    except Exception:
+        body = b""
     def _record_refusal():
-        detail = _public_refusal_detail(_refusal_detail(response))
+        detail = _public_refusal_detail(_refusal_detail(body))
         key = f"{request.url.path}|{response.status_code}|{detail}"
         with _REFUSED_LOCK:
             n = _REFUSED.get(key, 0) + 1
