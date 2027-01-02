@@ -3842,8 +3842,19 @@ def _set_min_client_version(v: str) -> None:
 
 _min_client_version = _load_min_client_version()
 
+# The browser trainer sends its own fixed X-Client-Version, and its users cannot install a
+# desktop release, so the desktop floor (force_update, periodic HF patches) does not apply to it.
+# It gets its own floor, off by default. Periodic patch mode still keeps it out at /fl/task,
+# which asks for X-Client-Checkpoint-Diff the browser never sends.
+_min_web_client_version = os.getenv("CROWDGPT_MIN_WEB_CLIENT_VERSION", "").strip()
+if not _vtuple(_min_web_client_version): _min_web_client_version = ""
+
 def _version_gate(request: Request):
-    if not _min_client_version: return None
+    if (request.headers.get("X-Client-Backend") or "").strip().upper() == "WEBGPU":
+        floor = globals().get("_min_web_client_version", "")
+    else:
+        floor = _min_client_version
+    if not floor: return None
     hdr = request.headers.get("X-Client-Version")
     if hdr is None:
         if not _block_unversioned: return None
@@ -3851,9 +3862,9 @@ def _version_gate(request: Request):
     else:
         cv = _vtuple(hdr)
         if not cv: cv = (0,)
-    if cv >= _vtuple(_min_client_version): return None
-    return Response(content=json.dumps({"status": "update_required", "minVersion": _min_client_version,
-                                        "message": f"Client {hdr or 'unknown'} is too old; update to {_min_client_version}+"}).encode(),
+    if cv >= _vtuple(floor): return None
+    return Response(content=json.dumps({"status": "update_required", "minVersion": floor,
+                                        "message": f"Client {hdr or 'unknown'} is too old; update to {floor}+"}).encode(),
                     status_code=426, media_type="application/json", headers={"X-Status": "update"})
 
 # ============ DELTA CODEC GATE ============
@@ -12437,6 +12448,7 @@ def get_round_status(request: Request):
                      "hfLag": max(0, int(global_step) - int(hf_revision_global_step)) if current_hf_revision else None,
                      "hfStaleSteps": HF_STALE_STEPS},
         "minClientVersion": _min_client_version or None, "hfPatchMode": _HF_DIFF.mode,
+        "minWebClientVersion": _min_web_client_version or None,
         "cohortSize": MATCHMAKING["POOL_SIZE"],
         "maxCohortSize": POOL_POLICY.hard_cap(MATCHMAKING["POOL_SIZE"], MATCHMAKING["POOL_OVERFLOW_MAX"]),
         "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
@@ -14427,7 +14439,8 @@ def admin_force_update(request: Request = None, secret: str = "", min_version: s
 @app.get("/api/admin/force_update")
 def admin_force_update_status(request: Request = None, secret: str = ""):
     if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
-    return {"minClientVersion": _min_client_version or None, "blockUnversioned": _block_unversioned}
+    return {"minClientVersion": _min_client_version or None, "blockUnversioned": _block_unversioned,
+            "minWebClientVersion": _min_web_client_version or None}
 
 def _delta_metadata(path: str) -> Optional[dict]:
     try:
