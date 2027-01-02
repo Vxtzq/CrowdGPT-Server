@@ -5,6 +5,11 @@ the next version here and in `SERVER_VERSION` in server.py, and the running serv
 in `/health` and in `/api/stats` (`serverVersion`). The format follows Keep a Changelog 1.1.0, with
 New in place of Added.
 
+## 3.65 - 2027-01-02
+
+### Fixed
+- Raising the desktop minimum client version, with force_update or periodic HF patches, no longer locks every browser tab out with "Update required". The browser trainer has its own floor in `CROWDGPT_MIN_WEB_CLIENT_VERSION`, off by default (#223).
+
 ## 3.64 - 2027-01-02
 
 ### Fixed
