@@ -203,6 +203,7 @@ class GetTaskPoolSizeAndLockTests(unittest.TestCase):
             "_matchmake": lambda _ck, **_kw: pool,
             "_note_task_issued": lambda *_a: None,
             "_issue_ticket": lambda *_a: None,
+            "_ticket_info": lambda *_a: None,
             "_build_task_payload": _build_payload,
             "_persist_round_state": lambda: None,
             "_stream_task_weights": lambda *_a, **_kw: iter(()),
