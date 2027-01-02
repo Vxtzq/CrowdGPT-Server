@@ -68,8 +68,13 @@ the round stays open. Restore rebuilds:
 
 - `round_state` (number, start time, duration, last aggregation, participating
   clients)
-- `pools` with their member lists and the steps their weights came from
-  (`base_step`, `weight_step`), which the staleness damping needs
+- `pools` in state `forming`, `training` or `completing`, with their member
+  lists and the steps their weights came from (`base_step`, `weight_step`),
+  which the staleness damping needs. A pool that was completing (cross-check
+  running, not yet queued) comes back as training with its deltas, and the
+  first cleanup pass completes it again. A completing pool with no deltas left,
+  or whose deltas are already in the aggregation queue, is dropped here.
+  `_restore_agg_queue()` brings the queued ones back
 - `client_pool_map` for the members that still owe a delta
 - `active_clients` for every member, so the first cleanup pass counts their
   silence from the restart
@@ -79,6 +84,14 @@ the round stays open. Restore rebuilds:
 
 The legacy sweeping of `checkpoints/pending_deltas` is skipped when a round was
 restored, so the reconstructed delta paths remain valid.
+
+Before the restore, `startup()` calls `_sync_step_to_weights()`. It compares
+`checkpoints/weights_step.json` to `global_state.json`. The first is written
+with every save of `*_latest.bin` and holds the step plus the size and mtime of
+both weight files. When the weights are older, `global_step` goes back to their
+step and the outer momentum files are deleted. Only when no updates were lost
+does a restored round get back its applied tokens and weight from
+`checkpoints/round_tokens.json` (`_restore_round_progress()`).
 
 `_restore_agg_queue()` runs on every boot, whether or not the round was restored. Pools in
 state `queued` go back to the aggregation queue and their deltas are kept. Pools in state
