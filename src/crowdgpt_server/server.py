@@ -209,6 +209,9 @@ DATA_DIR = STATE_DIR / "data"
 LATEST_CHECKPOINT_FILE = CHECKPOINT_DIR / "model_latest.bin"
 ENGRAM_CHECKPOINT_FILE = CHECKPOINT_DIR / "engram_latest.bin"
 GLOBAL_STATE_FILE = CHECKPOINT_DIR / "global_state.json"
+# The step *_latest.bin holds. global_state.json is written after every online update, the
+# weights only every AGG_CHECKPOINT_EVERY updates, so after a kill the two can disagree.
+WEIGHTS_STEP_FILE = CHECKPOINT_DIR / "weights_step.json"
 DATASET_CACHE_FILE = DATA_DIR / "dataset_info.json"
 USERS_DB_FILE = BASE_DIR / "users.json"
 
@@ -483,6 +486,8 @@ _ROUND_WEIGHT = {"applied": 0.0}
 # `est` started memory-only, so a restart reset it to the 200 M default.  That divided every
 # pool weight by ~26 and flattened `moved` from +0.3531 % to +0.0000 % of ||W|| for identical
 # deltas — a restart silently multiplied the learning rate by 1/26.  It is now on disk.
+# `seen` and `applied` are saved with the round they belong to: a restart keeps the open round,
+# and without them it ended as "no completed pools" and got a fresh weight budget.
 _ROUND_TOKENS_FILE = str(CHECKPOINT_DIR / "round_tokens.json")
 
 
@@ -490,8 +495,12 @@ def _save_round_tokens():
     try:
         os.makedirs(os.path.dirname(_ROUND_TOKENS_FILE), exist_ok=True)
         _tmp = _ROUND_TOKENS_FILE + ".tmp"
+        _rs = globals().get("round_state") or {}
         with open(_tmp, "w", encoding="utf-8") as fh:
             json.dump({"est": float(_ROUND_TOKENS["est"]),
+                       "round": _rs.get("current_round"),
+                       "seen": int(_ROUND_TOKENS["seen"]),
+                       "applied": float(_ROUND_WEIGHT["applied"]),
                        "savedAt": datetime.now(timezone.utc).isoformat()}, fh)
         os.replace(_tmp, _ROUND_TOKENS_FILE)
     except Exception as e:
@@ -509,6 +518,24 @@ def _load_round_tokens():
         log.info(f"🔢 No {_ROUND_TOKENS_FILE}; est starts at {TARGET_TOKENS_PER_ROUND:,.0f}")
     except Exception as e:
         log.warning(f"round_tokens: not restored ({e})")
+
+
+def _restore_round_progress(round_no) -> None:
+    """Give a restored round back the tokens and weight it applied before the restart."""
+    try:
+        with open(_ROUND_TOKENS_FILE, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        if round_no is None or saved.get("round") != round_no:
+            return
+        _ROUND_TOKENS["seen"] = max(0, int(saved.get("seen") or 0))
+        _ROUND_WEIGHT["applied"] = max(0.0, float(saved.get("applied") or 0.0))
+        if _ROUND_TOKENS["seen"]:
+            log.info(f"🔢 Round {round_no} progress restored: {_ROUND_TOKENS['seen']:,} tokens, "
+                     f"{_ROUND_WEIGHT['applied']:.3f} weight applied")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning(f"round_tokens: round progress not restored ({e})")
 
 
 _load_round_tokens()
@@ -2250,22 +2277,38 @@ def _restore_orchestrator_state() -> bool:
             log.info(f"🗄️ Not restoring round {rnd.round} (state={rnd.state}, "
                      f"savedStep={rnd.global_step}, globalStep={global_step})")
             return False
+        # A pool that was completing (cross-check running, not yet queued) comes back as training
+        # with its deltas, and the first cleanup pass completes it again.
         pools_view = ORCH.scheduling.load_pools(round_no=rnd.round,
-                                                statuses=("forming", "training"))
+                                                statuses=("forming", "training", "completing"))
         tickets = ORCH.admission.load_all(rnd.round)
         submissions = ORCH.submission.load_submissions(round_no=rnd.round)
         by_pool = {}
         for sub in submissions:
             if sub.pool_id and sub.delta_path and os.path.exists(sub.delta_path):
                 by_pool.setdefault(sub.pool_id, {})[sub.client_key] = sub.delta_path
+        queued_paths = set()
+        if any(pv.status == "completing" for pv in pools_view):
+            # Queued before the row was removed: _restore_agg_queue brings it back, not this.
+            for _state in ("queued", "applying"):
+                for _entry in ORCH.scheduling.load_aggregation_queue(_state):
+                    queued_paths.update(str(_d[0]) for _d in _entry.get("deltas") or ())
+        stale_completing = []
         with pool_lock:
             pools.clear(); client_pool_map.clear(); ready_pools.clear()
             for pv in pools_view:
+                completing = pv.status == "completing"
+                if completing:
+                    _done = by_pool.get(pv.pool_id, {})
+                    if not _done or queued_paths & set(_done.values()):
+                        stale_completing.append(pv.pool_id)
+                        continue
                 _restored_lr = pv.target_lr if pv.target_lr is not None else LEGACY_CLIENT_LR
                 _restored_warmup = int(pv.target_warmup_steps) if pv.target_warmup_steps is not None else 0
                 p = {
                     "pool_id": pv.pool_id, "clients": list(pv.clients),
-                    "hardware_sig": tuple(pv.hardware_sig), "status": pv.status,
+                    "hardware_sig": tuple(pv.hardware_sig),
+                    "status": "training" if completing else pv.status,
                     "created_at": pv.created_at, "last_activity": pv.last_activity,
                     "chunk_idx": pv.chunk_idx, "task_id": pv.task_id,
                     "target_seed": pv.target_seed, "target_autocast": pv.target_autocast,
@@ -2281,6 +2324,7 @@ def _restore_orchestrator_state() -> bool:
                     "adaptive_solo": bool(getattr(pv, "adaptive_solo", False)),
                 }
                 if pv.activated_at: p["activated_at"] = pv.activated_at
+                if completing: p["resume_completion"] = True
                 recovery = pv.recovery or {}
                 if recovery.get("version") == 1:
                     p["recovery_known"] = True
@@ -2294,7 +2338,7 @@ def _restore_orchestrator_state() -> bool:
                     # Nobody could poll while the server was down. Count the silence from now, or
                     # the first cleanup pass evicts every member.
                     active_clients[c] = time.time()
-                    if c not in p["deltas"]: client_pool_map[c] = pv.pool_id
+                    if c not in p["deltas"] and not completing: client_pool_map[c] = pv.pool_id
                 if pv.task_id:
                     db["tasks"][pv.task_id] = {
                         "poolId": pv.pool_id, "shardId": pv.pool_id,
@@ -2327,7 +2371,9 @@ def _restore_orchestrator_state() -> bool:
             round_state["force_end_at"] = rnd.force_end_at
             round_state["participating_clients"] = dict(rnd.participating)
             round_state["is_aggregating"] = False
-        log.info(f"🗄️ Restored round {rnd.round}: {len(pools_view)} pool(s), "
+        for _pid in stale_completing:
+            _persist_pool_removed(_pid)
+        log.info(f"🗄️ Restored round {rnd.round}: {len(pools_view) - len(stale_completing)} pool(s), "
                  f"{len(task_tickets)} live ticket(s), {len(submissions)} submission record(s)")
         return True
     except Exception as e:
@@ -7757,8 +7803,15 @@ def _pool_cleanup_tick():
                     _persist_pool_removed(pid)
 
             elif pool["status"] == "training":
-                # Both submissions can be durable before the completion worker starts.
-                if (pool.get("restored") and len(pool["deltas"]) >= MATCHMAKING["POOL_SIZE"]
+                # Was completing when the server stopped: its members are done, finish it now.
+                if pool.pop("resume_completion", False) and pool["deltas"]:
+                    pool["status"] = "completing"
+                    to_spawn.append(pool)
+                    continue
+                # Both submissions can be durable before the completion worker starts. A solo
+                # or power pool has only one member, so one delta is all of them.
+                if (pool.get("restored") and pool["deltas"]
+                        and len(pool["deltas"]) >= min(MATCHMAKING["POOL_SIZE"], len(pool["clients"]))
                         and _maybe_complete_pool(pool)):
                     to_spawn.append(pool)
                     continue
@@ -7986,6 +8039,57 @@ def save_engram_weights():
         return True
     except Exception as e: log.error(f"❌ Failed to save engram weights: {e}")
 
+def _latest_weights_identity():
+    # Size and mtime only, no multi-GB read: a record left from older files must not match.
+    return [[st.st_size, st.st_mtime_ns]
+            for st in (p.stat() for p in (LATEST_CHECKPOINT_FILE, ENGRAM_CHECKPOINT_FILE))]
+
+def _record_weights_step():
+    """Note which step the weights just written to *_latest.bin belong to."""
+    try:
+        _write_json_atomic(WEIGHTS_STEP_FILE, {"step": int(global_step), "weights": _latest_weights_identity(),
+                                               "savedAt": datetime.now(timezone.utc).isoformat()})
+    except Exception as e:
+        log.warning(f"⚠️ {WEIGHTS_STEP_FILE.name} not written: {e}")
+
+def _sync_step_to_weights() -> bool:
+    """Go back to the step of the weights on disk when global_state.json is ahead of them.
+
+    Returns True when updates were lost. The outer momentum on disk is dropped then too: its
+    velocity belongs to updates the weights no longer hold.
+    """
+    global global_step, _LAST_SAVED_STEP
+    try:
+        saved = json.loads(WEIGHTS_STEP_FILE.read_text(encoding="utf-8"))
+        step = saved.get("step")
+        if type(step) is not int or step < 0 or saved.get("weights") != _latest_weights_identity():
+            log.warning(f"⚠️ {WEIGHTS_STEP_FILE.name} does not describe the weight files; "
+                        f"keeping step {global_step}")
+            return False
+    except FileNotFoundError:
+        return False
+    except Exception as e:
+        log.warning(f"⚠️ {WEIGHTS_STEP_FILE.name} not read: {e}")
+        return False
+    if step > global_step:
+        log.warning(f"⚠️ Weights on disk are from step {step}, ahead of global state {global_step}; keeping {global_step}")
+        return False
+    _LAST_SAVED_STEP = step
+    if step == global_step:
+        return False
+    log.warning(f"⚠️ Weights on disk are from step {step} but global state says {global_step}: "
+                f"{global_step - step} update(s) were lost at the last stop. Going back to step {step}.")
+    global_step = step
+    _OUTER["grad"] = None
+    try:
+        if OUTER_MOMENTUM_FILE.exists(): OUTER_MOMENTUM_FILE.unlink()
+        _om_meta = OUTER_MOMENTUM_FILE.with_suffix(".meta.json")
+        if _om_meta.exists(): _om_meta.unlink()
+    except Exception as e:
+        log.warning(f"could not remove {OUTER_MOMENTUM_FILE.name}: {e}")
+    save_global_state()
+    return True
+
 def save_latest_checkpoint():
     global _LAST_SAVED_STEP
     save_global_state()
@@ -7996,6 +8100,8 @@ def save_latest_checkpoint():
     if globals().get("WSD"):
         _record_wsd_checkpoint()
     _LAST_SAVED_STEP = int(global_step)
+    _rws = globals().get("_record_weights_step")
+    if callable(_rws): _rws()
 
 # ============ HUGGINGFACE UPLOAD ============
 last_hf_upload_time = 0
@@ -8791,6 +8897,8 @@ def handle_checkpoints():
             if not (base_ok and engram_ok):
                 raise OSError("Could not save both latest weight files")
         globals()["_LAST_SAVED_STEP"] = int(global_step)
+        _rws = globals().get("_record_weights_step")
+        if callable(_rws): _rws()
         if globals().get("WSD"):
             _record_wsd_checkpoint()
         _ckpt_root = os.path.normpath(os.path.abspath(str(CHECKPOINT_DIR)))
@@ -9424,9 +9532,9 @@ def round_watchdog():
                                 _floor = max(1.0, 0.1 * float(TARGET_TOKENS_PER_ROUND))
                                 _ema = 0.5 * float(_ROUND_TOKENS["est"]) + 0.5 * float(_seen_tokens)
                                 _ROUND_TOKENS["est"] = max(_floor, _ema)
-                                _save_round_tokens()
                             _ROUND_TOKENS["seen"] = 0
                             _ROUND_WEIGHT["applied"] = 0.0
+                            _save_round_tokens()
                             if ONLINE_STEP_TOKENS > 0:
                                 log.info(f"🔢 Round outer steps: {_spent:.2f} DiLoCo step(s) applied "
                                          f"(unit={ONLINE_STEP_TOKENS:,} tokens, round={_seen_tokens:,} tokens)")
@@ -11961,6 +12069,8 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     # update actually moved. 0.3%/round over 3h is what v1.5 was doing; the LR is the knob.
     drel = ((norm - pre_norm) / pre_norm) if pre_norm > 0 else 0.0
     _ROUND_TOKENS["seen"] += total_tokens
+    _srt = globals().get("_save_round_tokens")
+    if callable(_srt): _srt()
     log.info(f"✅ SGD step {global_step}: applied {total_applied}, rejected {rejected_count}, "
              f"tokens={total_tokens:,}, norm={norm:.2f}, moved={drel * 100:+.4f}% of ||W||, "
              f"lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
@@ -15168,6 +15278,7 @@ async def startup():
         raise RuntimeError(f"Saved state is at step {global_step} but its checkpoint could not be loaded; "
                            "refusing to continue on random weights. Restore model_latest.bin / "
                            "engram_latest.bin or reset the run.")
+    lost_updates = _sync_step_to_weights() if (weights_ok and engram_ok) else False
     _load_wsd_checkpoint()
     _release_weight_snapshot()     # lazy: built by _weight_snapshot_for on the first /fl/task that needs it
     # Registered only now: an exit before state is loaded must not overwrite real files with empty state.
@@ -15182,6 +15293,9 @@ async def startup():
     round_state["round_duration_hours"] = ROUND_CONFIG["MAX_ROUND_HOURS"]
     round_state["round_start_step"] = global_step
     if restored:
+        # After lost updates the saved counters would count work the weights do not hold.
+        if not lost_updates:
+            _restore_round_progress(round_state["current_round"])
         _persist_round_state()
     if not restored:
         with pool_lock:

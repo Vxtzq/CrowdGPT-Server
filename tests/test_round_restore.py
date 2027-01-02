@@ -20,7 +20,7 @@ from server_source import SERVER_PY
 TREE = ast.parse(SERVER_PY.read_text(encoding="utf-8"))
 FUNCS = ("_round_time_left_s", "_persist_rescue", "_pool_network_tag", "_client_ip_for", "_rescue_seat_fits",
          "_take_rescue_seat", "_pool_contains_same_actor", "_user_id_from_key", "_persist_round_state", "_persist_pool_created", "_persist_pool_join", "_persist_pool_activated",
-         "_persist_pool_weight_step", "_persist_pool_removed", "_persist_submission",
+         "_persist_pool_weight_step", "_persist_pool_removed", "_persist_submission", "_persist_pool_status",
          "_restore_orchestrator_state", "_build_task_payload", "_maybe_complete_pool", "_pool_cleanup_tick",
          "_task_alive_for", "_stale_pool_scale", "_after_member_left", "_open_rescue_seat", "_rescue_deadline")
 A, B, C = "user:a:dev:1", "user:b:dev:1", "user:c:dev:1"
@@ -280,6 +280,61 @@ def test_two_results_saved_before_restart_complete_on_first_cleanup(tmp_path):
     new = restart(old, step=101)
     new._pool_cleanup_tick()
     assert [pool["pool_id"] for pool in new.completed] == ["p1"]
+
+
+def test_pool_completing_at_restart_is_completed_again(tmp_path):
+    """The row says completing while the cross-check runs; a restart there must not drop the deltas."""
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    pool = old.train("p1", A, B, base_step=100)
+    for client in (A, B):
+        old.deliver(pool, client)
+    old._persist_pool_status(pool, "completing")
+
+    new = restart(old, step=101)
+    assert new.pools["p1"]["status"] == "training"
+    assert set(new.pools["p1"]["deltas"]) == {A, B}
+    assert new.client_pool_map == {}
+    new._pool_cleanup_tick()
+    assert [p["pool_id"] for p in new.completed] == ["p1"]
+
+
+def test_completing_duo_closed_with_one_delta_is_completed_again(tmp_path):
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    pool = old.train("p1", A, B, base_step=100)
+    old.deliver(pool, A)
+    old._persist_pool_status(pool, "completing")
+
+    new = restart(old, step=101)
+    assert B not in new.client_pool_map
+    new._pool_cleanup_tick()
+    assert [p["pool_id"] for p in new.completed] == ["p1"]
+
+
+def test_completing_pool_already_queued_is_not_restored_twice(tmp_path):
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    pool = old.train("p1", A, B, base_step=100)
+    for client in (A, B):
+        old.deliver(pool, client)
+    old._persist_pool_status(pool, "completing")
+    old.orch.scheduling.enqueue_aggregation(
+        {"pool_id": "p1", "deltas": [[path, 0.5] for path in pool["deltas"].values()]})
+
+    new = restart(old, step=101)
+    assert "p1" not in new.pools
+    assert new.orch.scheduling.load_pools(statuses=("completing",)) == []
+
+
+def test_restored_solo_pool_with_its_delta_completes_on_first_cleanup(tmp_path):
+    old = Server(tmp_path, step=100)
+    old._persist_round_state()
+    old.deliver(old.train("p1", A, base_step=100), A)
+
+    new = restart(old, step=101)
+    new._pool_cleanup_tick()
+    assert [p["pool_id"] for p in new.completed] == ["p1"]
 
 
 @pytest.mark.parametrize("member_left", [False, True])
