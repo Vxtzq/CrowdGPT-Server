@@ -6,6 +6,12 @@ services:
     init: true
     ports:
       - "5006:5006"
+    # Every setting in .env reaches the server, including the ones that are not
+    # listed below (CROWDGPT_HF_REPO_ID, CROWDGPT_DATASET_REPO_ID, the pool and
+    # pairing knobs). The environment entries below take precedence and set defaults.
+    env_file:
+      - path: .env
+        required: false
     environment:
       CROWDGPT_ADMIN_SECRET: "${CROWDGPT_ADMIN_SECRET:?set CROWDGPT_ADMIN_SECRET}"
       CROWDGPT_MODEL_VERSION: "${CROWDGPT_MODEL_VERSION:-v1.7}"

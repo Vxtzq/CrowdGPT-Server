@@ -39,7 +39,7 @@ Without `CROWDGPT_ADMIN_SECRET` the `/api/admin/*` routes refuse every call, and
 With Docker:
 
 ```bash
-cp .env.example .env              # docker compose requires CROWDGPT_ADMIN_SECRET and CROWDGPT_PUBLIC_URL
+cp .env.example .env              # docker compose requires CROWDGPT_ADMIN_SECRET; set CROWDGPT_PUBLIC_URL for a public server
 docker compose up -d --build
 ```
 
@@ -51,12 +51,12 @@ docker compose up -d --build
 | `HF_TOKEN` | To publish | Hugging Face write token for the weight uploads |
 | `CROWDGPT_HF_PATCH_MODE` | Optional | [Verified checkpoint patches](docs/CHECKPOINT_DELTAS.md). Defaults to `paired` for v1.7 with HF uploads (keeps full weights for browser, Rust and older clients), otherwise `off`. Set `periodic` (requires client 4.56+ with patch support) or `off` to override. |
 | `CROWDGPT_MIN_CLIENT_VERSION` | Optional | The highest of this setting, the saved admin minimum and (when `periodic` is enabled) the 4.56 floor applies. Periodic also requires the checkpoint diff header. |
-| `CROWDGPT_PUBLIC_URL` | Public servers | URL the server gives to clients; default `https://server.crowdgpt.net` |
+| `CROWDGPT_PUBLIC_URL` | Public servers | URL the server gives to clients; default `http://localhost:5006` with Docker, `https://server.crowdgpt.net` otherwise |
 | `CROWDGPT_TRUSTED_PROXIES` | Behind a proxy or tunnel | Address range of the proxy, so per-IP limits and bans see the real client |
 | `CROWDGPT_SMTP_HOST`, `_PORT`, `_FROM`, `_USERNAME`, `_PASSWORD` | For password recovery | Mail server, see [Password recovery](docs/DEPLOYMENT.md#password-recovery) |
 | `CROWDGPT_LOSS_CHECK_MODE`, `CROWDGPT_EVAL_URL` | No | External loss check and held-out evaluation; both off by default |
 
-Pools, rounds, verification and limits are tuned with further variables read in `server.py` (`_env_int`, `_env_float`). Logs go to stdout and to `server.log`, rotated at 50 MB with 5 files kept.
+Pools, rounds, verification and limits are tuned with further variables read in `server.py` (`_env_int`, `_env_float`). Docker Compose passes every line of `.env` to the server. Logs go to stdout and to `server.log`, rotated at 50 MB with 5 files kept.
 
 ## API
 
