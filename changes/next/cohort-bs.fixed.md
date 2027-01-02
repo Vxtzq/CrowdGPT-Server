@@ -1,0 +1,1 @@
+With a target batch size of 0 (per-client batch sizes), a cross-check submission now matches its ticket whatever batch size the client used, so those clients are no longer held to the minimum training time and submit interval.
