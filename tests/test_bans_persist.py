@@ -118,6 +118,73 @@ class BansPersistTest(unittest.TestCase):
         called = {c.func.id for c in ast.walk(start) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
         self.assertIn("load_bans", called)
 
+    def test_ban_purge_cleans_online_queue_ready_pools_and_active_uploads(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d_u1_online = root / "u1_online.bin"; d_u1_online.write_bytes(b"bad1")
+            d_u1_mixed = root / "u1_mixed.bin"; d_u1_mixed.write_bytes(b"bad2")
+            d_u2_mixed = root / "u2_mixed.bin"; d_u2_mixed.write_bytes(b"good")
+            d_u1_ready = root / "u1_ready.bin"; d_u1_ready.write_bytes(b"bad3")
+            d_u2_ready = root / "u2_ready.bin"; d_u2_ready.write_bytes(b"good2")
+            up_u1_dir = root / "up_u1"; up_u1_dir.mkdir()
+            up_u2_dir = root / "up_u2"; up_u2_dir.mkdir()
+
+            owners = {
+                str(d_u1_online): {"nodeKey": "user:u1"},
+                str(d_u1_mixed): {"nodeKey": "user:u1"},
+                str(d_u2_mixed): {"nodeKey": "user:u2"},
+                str(d_u1_ready): {"nodeKey": "user:u1"},
+                str(d_u2_ready): {"nodeKey": "user:u2"},
+            }
+            finished = []
+            ns = _ns(root / "bans.json")
+            ns["shutil"] = shutil
+            ns["_delta_metadata"] = lambda p: owners.get(str(p))
+            ns["_persist_agg_finished"] = lambda entries: finished.extend(e["pool_id"] for e in entries)
+            ns["uploads_lock"] = threading.RLock()
+            ns["_inflight_agg_deltas"] = {
+                str(d_u1_online): 1,
+                str(d_u1_mixed): 1,
+                str(d_u2_mixed): 1,
+            }
+            ns["_online_agg_queue"] = [
+                {"pool_id": "p-solo-u1", "deltas": [(str(d_u1_online), 1.0)]},
+                {"pool_id": "p-mixed", "deltas": [(str(d_u1_mixed), 0.5), (str(d_u2_mixed), 0.5)]},
+            ]
+            ns["ready_pools"] = [
+                {
+                    "pool_id": "power_solo",
+                    "deltas": [(str(d_u1_ready), 0.4), (str(d_u2_ready), 0.6)],
+                    "_tokens": {str(d_u1_ready): 400, str(d_u2_ready): 600},
+                    "tokens": 1000,
+                },
+            ]
+            ns["_active_uploads"] = {
+                "a" * 32: {"dir": str(up_u1_dir), "status": "open", "client_key": "user:u1", "user_uuid": "u1"},
+                "b" * 32: {"dir": str(up_u2_dir), "status": "open", "client_key": "user:u2", "user_uuid": "u2"},
+            }
+
+            res = ns["admin_ban_user"](secret="ok", user_id="u1", hours=0, ban_ip=False, purge_pending=True)
+
+            self.assertEqual(res["pending_deltas_purged"], 3)
+            self.assertEqual([e["pool_id"] for e in ns["_online_agg_queue"]], ["p-mixed"])
+            self.assertEqual(ns["_online_agg_queue"][0]["deltas"], [(str(d_u2_mixed), 1.0)])
+            self.assertEqual(finished, ["p-solo-u1"])
+            self.assertEqual(len(ns["ready_pools"]), 1)
+            self.assertEqual(ns["ready_pools"][0]["deltas"], [(str(d_u2_ready), 1.0)])
+            self.assertEqual(ns["ready_pools"][0]["_tokens"], {str(d_u2_ready): 600})
+            self.assertEqual(ns["ready_pools"][0]["tokens"], 600)
+            self.assertEqual(ns["_inflight_agg_deltas"], {str(d_u2_mixed): 1})
+            self.assertFalse(d_u1_online.exists())
+            self.assertFalse(d_u1_mixed.exists())
+            self.assertFalse(d_u1_ready.exists())
+            self.assertTrue(d_u2_mixed.exists())
+            self.assertTrue(d_u2_ready.exists())
+            self.assertEqual(list(ns["_active_uploads"].keys()), ["b" * 32])
+            self.assertFalse(up_u1_dir.exists())
+            self.assertTrue(up_u2_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
