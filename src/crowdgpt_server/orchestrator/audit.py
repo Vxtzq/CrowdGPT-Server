@@ -1,10 +1,15 @@
-"""Append-only audit view over published round records."""
+"""Append-only audit view over published round records.
+
+Checkpoint roots and inclusion proofs are built fresh with ``MERKLE_VERSION``
+(the ng protocol tree) and say so in ``merkle``.
+"""
 from __future__ import annotations
 
 from typing import Optional
 
 from .publication import PublicationService
-from .records import merkle_proof, merkle_root, record_hash, verify_merkle_proof
+from .records import (MERKLE_VERSION, merkle_proof, merkle_root, record_hash,
+                      verify_merkle_proof)
 
 
 class AuditService:
@@ -21,6 +26,7 @@ class AuditService:
         return {"from_round": rows[0]["round"] if rows else None,
                 "to_round": rows[-1]["round"] if rows else None,
                 "count": len(rows), "root": merkle_root(leaves),
+                "merkle": MERKLE_VERSION,
                 "record_hashes": leaves}
 
     def inclusion(self, round_no: int) -> dict:
@@ -34,6 +40,7 @@ class AuditService:
         root = merkle_root(leaves)
         proof = merkle_proof(leaves, idx)
         return {"round": round_no, "leaf": leaf, "root": root, "proof": proof,
+                "merkle": MERKLE_VERSION,
                 "valid": verify_merkle_proof(leaf, proof, root)}
 
     def verify_chain(self) -> dict:

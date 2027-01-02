@@ -1,0 +1,1 @@
+Round record roots and /api/audit proofs now use the same Merkle tree as the client's ng protocol, so they can be checked with crowdgpt.ng.protocol. Each published round says which tree its roots use in a new merkle field, and rounds published before this keep version 1 and can still be checked with the server module.

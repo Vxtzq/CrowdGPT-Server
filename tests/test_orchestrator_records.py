@@ -1,11 +1,14 @@
+import hashlib
 import time
 
 import pytest
 
 from crowdgpt_server.orchestrator.identity import NodeIdentity
 from crowdgpt_server.orchestrator.nodes import NodeRegistry, local_node_record, node_id_for
-from crowdgpt_server.orchestrator.records import (ZERO_ROOT, build_round_record, merkle_root,
-                                  record_hash, sign_record, verify_certificate)
+from crowdgpt_server.orchestrator.records import (MERKLE_V1, MERKLE_V2, MERKLE_VERSION, ZERO_ROOT,
+                                                  build_round_record, merkle_proof, merkle_root,
+                                                  record_hash, sign_record, verify_certificate,
+                                                  verify_merkle_proof)
 from crowdgpt_server.orchestrator.state import StateStore
 
 
@@ -50,11 +53,51 @@ def test_ticket_and_round_record_hash_stability():
 
 def test_merkle_root_duplicate_last():
     assert merkle_root([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    a = merkle_root(["a"])
-    ab = merkle_root(["a", "b"])
-    assert a != ab
+    a, b = "a" * 64, "b" * 64
+    assert merkle_root([a]) == a  # one leaf is its own root, as in ng protocol
+    ab = merkle_root([a, b])
+    assert ab != merkle_root([a])
     # sorted leaves: order does not matter
-    assert merkle_root(["b", "a"]) == ab
+    assert merkle_root([b, a]) == ab
+    # old rounds: version 1 still gives what servers before version 2 wrote
+    assert merkle_root(["a"], MERKLE_V1) == hashlib.sha256(b"a").hexdigest()
+    assert merkle_root(["b", "a"], MERKLE_V1) == merkle_root(["a", "b"], MERKLE_V1)
+
+
+# Shared vector: the same leaves, root and proof are in the client's ng
+# protocol tests. Leaves are sha256("leaf-0") .. sha256("leaf-4").
+VECTOR_LEAVES = [hashlib.sha256(f"leaf-{i}".encode()).hexdigest() for i in range(5)]
+VECTOR_ROOT = "67598a361b65f06bc4863f2dc60b138a1239ce9f818a4864a9f73ef65da9e1a9"
+VECTOR_LEAF = VECTOR_LEAVES[2]
+VECTOR_PROOF = [
+    {"side": "left", "hash": "4140bf0e8569ed03ec838871ff2f190e9b3ea86bc083d7e9901049f75f00e855"},
+    {"side": "right", "hash": "c6d5c441eb6be54098c9de771a7f1a4c2edbb81e85d0fadf338a7eeac5640009"},
+    {"side": "right", "hash": "756bfa18e2d607e5c61d26a13cdd8802d917eb8ad418049147788c088f955e44"},
+]
+VECTOR_V1_ROOT = "864aea8e5f35bd14ee4e7225300a628a75427233a4a377dfabb111ed7ae04d2f"
+
+
+def test_merkle_shared_vector_matches_ng_protocol():
+    assert MERKLE_VERSION == MERKLE_V2
+    assert merkle_root(VECTOR_LEAVES) == VECTOR_ROOT
+    idx = sorted(VECTOR_LEAVES).index(VECTOR_LEAF)
+    assert merkle_proof(VECTOR_LEAVES, idx) == VECTOR_PROOF
+    assert verify_merkle_proof(VECTOR_LEAF, VECTOR_PROOF, VECTOR_ROOT) is True
+    assert verify_merkle_proof(VECTOR_LEAVES[0], VECTOR_PROOF, VECTOR_ROOT) is False
+    bad = [dict(VECTOR_PROOF[0], side="up")] + VECTOR_PROOF[1:]
+    assert verify_merkle_proof(VECTOR_LEAF, bad, VECTOR_ROOT) is False
+    with pytest.raises(ValueError):
+        merkle_root(["not-a-digest"])
+
+
+def test_merkle_v1_proofs_still_verify():
+    assert merkle_root(VECTOR_LEAVES, MERKLE_V1) == VECTOR_V1_ROOT
+    for idx, leaf in enumerate(sorted(VECTOR_LEAVES)):
+        proof = merkle_proof(VECTOR_LEAVES, idx, MERKLE_V1)
+        assert all(set(step) == {"position", "hash"} for step in proof)
+        assert verify_merkle_proof(leaf, proof, VECTOR_V1_ROOT) is True
+        assert verify_merkle_proof(leaf, proof, VECTOR_V1_ROOT, MERKLE_V1) is True
+        assert verify_merkle_proof(leaf, proof, VECTOR_ROOT, MERKLE_V2) is False
 
 
 def test_node_rotation_overlap_window(tmp_path):

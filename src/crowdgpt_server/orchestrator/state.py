@@ -135,7 +135,8 @@ CREATE TABLE IF NOT EXISTS verifications (
 CREATE TABLE IF NOT EXISTS publications (
     round INTEGER PRIMARY KEY,
     record TEXT NOT NULL,
-    published_at REAL NOT NULL
+    published_at REAL NOT NULL,
+    merkle INTEGER
 );
 CREATE TABLE IF NOT EXISTS client_keys (
     client_key TEXT PRIMARY KEY,
@@ -229,6 +230,7 @@ class StateStore:
             "tickets": {"base_weights": "TEXT", "signature": "TEXT", "public_key": "TEXT"},
             "uploads": {"result": "TEXT"},
             "submissions": {"user_uuid": "TEXT"},
+            "publications": {"merkle": "INTEGER"},
         }
         for table, columns in wanted.items():
             have = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
