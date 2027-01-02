@@ -483,6 +483,8 @@ _ROUND_WEIGHT = {"applied": 0.0}
 # `est` started memory-only, so a restart reset it to the 200 M default.  That divided every
 # pool weight by ~26 and flattened `moved` from +0.3531 % to +0.0000 % of ||W|| for identical
 # deltas — a restart silently multiplied the learning rate by 1/26.  It is now on disk.
+# `seen` and `applied` are saved with the round they belong to: a restart keeps the open round,
+# and without them it ended as "no completed pools" and got a fresh weight budget.
 _ROUND_TOKENS_FILE = str(CHECKPOINT_DIR / "round_tokens.json")
 
 
@@ -490,8 +492,12 @@ def _save_round_tokens():
     try:
         os.makedirs(os.path.dirname(_ROUND_TOKENS_FILE), exist_ok=True)
         _tmp = _ROUND_TOKENS_FILE + ".tmp"
+        _rs = globals().get("round_state") or {}
         with open(_tmp, "w", encoding="utf-8") as fh:
             json.dump({"est": float(_ROUND_TOKENS["est"]),
+                       "round": _rs.get("current_round"),
+                       "seen": int(_ROUND_TOKENS["seen"]),
+                       "applied": float(_ROUND_WEIGHT["applied"]),
                        "savedAt": datetime.now(timezone.utc).isoformat()}, fh)
         os.replace(_tmp, _ROUND_TOKENS_FILE)
     except Exception as e:
@@ -509,6 +515,24 @@ def _load_round_tokens():
         log.info(f"🔢 No {_ROUND_TOKENS_FILE}; est starts at {TARGET_TOKENS_PER_ROUND:,.0f}")
     except Exception as e:
         log.warning(f"round_tokens: not restored ({e})")
+
+
+def _restore_round_progress(round_no) -> None:
+    """Give a restored round back the tokens and weight it applied before the restart."""
+    try:
+        with open(_ROUND_TOKENS_FILE, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        if round_no is None or saved.get("round") != round_no:
+            return
+        _ROUND_TOKENS["seen"] = max(0, int(saved.get("seen") or 0))
+        _ROUND_WEIGHT["applied"] = max(0.0, float(saved.get("applied") or 0.0))
+        if _ROUND_TOKENS["seen"]:
+            log.info(f"🔢 Round {round_no} progress restored: {_ROUND_TOKENS['seen']:,} tokens, "
+                     f"{_ROUND_WEIGHT['applied']:.3f} weight applied")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning(f"round_tokens: round progress not restored ({e})")
 
 
 _load_round_tokens()
@@ -9417,9 +9441,9 @@ def round_watchdog():
                                 _floor = max(1.0, 0.1 * float(TARGET_TOKENS_PER_ROUND))
                                 _ema = 0.5 * float(_ROUND_TOKENS["est"]) + 0.5 * float(_seen_tokens)
                                 _ROUND_TOKENS["est"] = max(_floor, _ema)
-                                _save_round_tokens()
                             _ROUND_TOKENS["seen"] = 0
                             _ROUND_WEIGHT["applied"] = 0.0
+                            _save_round_tokens()
                             if ONLINE_STEP_TOKENS > 0:
                                 log.info(f"🔢 Round outer steps: {_spent:.2f} DiLoCo step(s) applied "
                                          f"(unit={ONLINE_STEP_TOKENS:,} tokens, round={_seen_tokens:,} tokens)")
@@ -11950,6 +11974,8 @@ def apply_round_aggregation(ready_pool_list: List[dict]):
     # update actually moved. 0.3%/round over 3h is what v1.5 was doing; the LR is the knob.
     drel = ((norm - pre_norm) / pre_norm) if pre_norm > 0 else 0.0
     _ROUND_TOKENS["seen"] += total_tokens
+    _srt = globals().get("_save_round_tokens")
+    if callable(_srt): _srt()
     log.info(f"✅ SGD step {global_step}: applied {total_applied}, rejected {rejected_count}, "
              f"tokens={total_tokens:,}, norm={norm:.2f}, moved={drel * 100:+.4f}% of ||W||, "
              f"lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
@@ -15107,6 +15133,7 @@ async def startup():
     round_state["round_duration_hours"] = ROUND_CONFIG["MAX_ROUND_HOURS"]
     round_state["round_start_step"] = global_step
     if restored:
+        _restore_round_progress(round_state["current_round"])
         _persist_round_state()
     if not restored:
         with pool_lock:
