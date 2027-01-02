@@ -370,7 +370,7 @@ class StreamingEngramSubmitTests(unittest.TestCase):
         }
         _load_server_funcs(
             ("_engram_q4_row_bytes", "_encode_engram_q4_rows", "_decode_engram_q4_rows",
-             "_write_engram_tail_from_file", "process_decompressed_payload"),
+             "_write_engram_tail_from_file", "_cc_matches_ticket", "process_decompressed_payload"),
             ns,
         )
         # We want to verify everything up to writing the final delta file; intercept

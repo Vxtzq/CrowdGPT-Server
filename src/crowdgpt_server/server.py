@@ -9665,6 +9665,30 @@ def _implausible_loss_bypass(client_key: str, request: Optional[Request]) -> boo
         pass
     return False
 
+def _cc_matches_ticket(task_meta: dict, actual_steps, actual_bs, actual_seed) -> bool:
+    """True when a cross-check submission ran the steps, batch size and seed its task asked for.
+
+    A target batch size of 0 is the per_client_bs mode: every client trains with its own
+    batch size, so any positive batch size matches.
+    """
+    tgt_steps = task_meta.get("targetLocalSteps")
+    tgt_bs = task_meta.get("targetBatchSize")
+    tgt_seed = task_meta.get("targetSeed")
+    if tgt_steps is None or tgt_bs is None or tgt_seed is None:
+        return False
+    if actual_steps is None or actual_bs is None or actual_seed is None:
+        return False
+    try:
+        if int(actual_steps) != int(tgt_steps) or int(actual_seed) != int(tgt_seed):
+            return False
+        tgt_bs_i, actual_bs_i = int(tgt_bs), int(actual_bs)
+    except (TypeError, ValueError):
+        return False
+    if tgt_bs_i == 0:
+        return actual_bs_i > 0
+    return actual_bs_i == tgt_bs_i
+
+
 def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
     _ticket_reason = _ticket_rejection(client_key,
         task_id=((init_meta or {}).get("taskId")),
@@ -9970,16 +9994,7 @@ def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str,
                 log.warning(f"⚠️ {client_key}: optimizer mismatch actual={_norm_opt(cc_actual_opt)} target={tgt_opt_n}")
             cc_matches_ticket = False
             if cc_used and CROSS_CHECK["ENABLED"]:
-                tgt_steps = task_meta.get("targetLocalSteps")
-                tgt_bs = task_meta.get("targetBatchSize")
-                tgt_seed = task_meta.get("targetSeed")
-                try:
-                    cc_matches_ticket = (
-                        tgt_steps is not None and cc_actual_steps is not None and int(cc_actual_steps) == int(tgt_steps)
-                        and tgt_bs is not None and cc_actual_bs is not None and int(cc_actual_bs) == int(tgt_bs)
-                        and tgt_seed is not None and cc_actual_seed is not None and int(cc_actual_seed) == int(tgt_seed)
-                    )
-                except (TypeError, ValueError): cc_matches_ticket = False
+                cc_matches_ticket = _cc_matches_ticket(task_meta, cc_actual_steps, cc_actual_bs, cc_actual_seed)
             if HARDEN["MIN_TRAIN_TIME_S"] > 0 and not cc_matches_ticket:
                 t = task_tickets.get(client_key)
                 if t and t.get("taskId") == task_id:
